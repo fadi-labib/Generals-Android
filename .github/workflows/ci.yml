@@ -37,6 +37,7 @@ jobs:
           filters: |
             zh-should-build:
               - 'GeneralsMD/**'
+              - 'references/fadi-labib-dxvk'
               - 'Core/**'
               - 'Dependencies/**'
               - 'cmake/**'

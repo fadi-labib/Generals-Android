@@ -25,7 +25,7 @@ jobs:
       - uses: actions/checkout@v4
 
       # Only the two submodules the Android build needs (references/ holds more).
-      # cmake inits fbraz3-dxvk's nested submodules and applies the Android patch itself.
+      # cmake inits fbraz3-dxvk's nested submodules itself.
       - name: Init required submodules
         run: |
           git submodule update --init --recursive references/libadrenotools

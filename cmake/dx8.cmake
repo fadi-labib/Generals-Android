@@ -293,9 +293,9 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "Android" OR ANDROID)
 
   include(ExternalProject)
 
-  # Android must build from the local fbraz3 fork: it carries the macOS/iOS DXVK
-  # work and receives Patches/dxvk-android.patch. A remote clone cannot be patched
-  # idempotently here, so require the submodule (never build an unpatched tree).
+  # Android must build from the local fork submodule: its pinned commit carries the
+  # Android changes (Turnip loader, Android WSI, portability guards). A stock remote
+  # clone lacks them, so require the submodule.
   set(DXVK_LOCAL_FORK_DIR "${CMAKE_SOURCE_DIR}/references/fadi-labib-dxvk")
   if(NOT EXISTS "${DXVK_LOCAL_FORK_DIR}/.git")
     message(FATAL_ERROR "Android DXVK requires the local fork submodule. Run: git submodule update --init --recursive references/fadi-labib-dxvk")
@@ -313,23 +313,12 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "Android" OR ANDROID)
     message(WARNING "DXVK Android: 'git submodule update --init --recursive' on the fork returned ${DXVK_ANDROID_SUBMOD_RESULT}; nested submodules may be missing")
   endif()
 
-  # Apply Patches/dxvk-android.patch idempotently: skip when the working tree
-  # already carries it (reverse-check passes), fail the configure otherwise so an
-  # unpatched DXVK (portability-subset use sites unguarded) can never build silently.
-  execute_process(
-    COMMAND git -C "${DXVK_LOCAL_FORK_DIR}" apply --reverse --check "${CMAKE_SOURCE_DIR}/Patches/dxvk-android.patch"
-    RESULT_VARIABLE DXVK_ANDROID_PATCH_ALREADY_APPLIED
-    ERROR_QUIET)
-  if(NOT DXVK_ANDROID_PATCH_ALREADY_APPLIED EQUAL 0)
-    execute_process(
-      COMMAND git -C "${DXVK_LOCAL_FORK_DIR}" apply "${CMAKE_SOURCE_DIR}/Patches/dxvk-android.patch"
-      RESULT_VARIABLE DXVK_ANDROID_PATCH_RESULT)
-    if(NOT DXVK_ANDROID_PATCH_RESULT EQUAL 0)
-      message(FATAL_ERROR "Failed to apply Patches/dxvk-android.patch to references/fadi-labib-dxvk — the Android DXVK build requires it.")
-    endif()
-    message(STATUS "DXVK Android: applied Patches/dxvk-android.patch")
-  else()
-    message(STATUS "DXVK Android: Patches/dxvk-android.patch already applied")
+  # Fail the configure if the checkout predates the Android changes, so a DXVK
+  # without them can never build silently.
+  file(STRINGS "${DXVK_LOCAL_FORK_DIR}/src/vulkan/vulkan_loader.cpp" DXVK_ANDROID_LOADER
+    REGEX "dxvkAndroidOpenTurnip")
+  if(NOT DXVK_ANDROID_LOADER)
+    message(FATAL_ERROR "references/fadi-labib-dxvk lacks the Android changes. Run: git submodule update --init references/fadi-labib-dxvk")
   endif()
 
   # Generate the meson cross file from the template, filling in the NDK bin dir
