@@ -116,8 +116,8 @@ cd GeneralsX
 git submodule update --init --recursive references/fadi-labib-dxvk references/libadrenotools
 ```
 
-`references/fadi-labib-dxvk` is the DXVK fork that gets `Patches/dxvk-android.patch` applied at
-build time (Turnip loader + Android WSI surface path); `references/libadrenotools` is the
+`references/fadi-labib-dxvk` is the DXVK fork whose pinned commit carries
+the Android changes (Turnip loader + Android WSI surface path); `references/libadrenotools` is the
 rootless custom-Vulkan-driver loader.
 
 ### Configure and Build
@@ -130,7 +130,7 @@ cmake --build build/android-vulkan --target z_generals -j$(nproc --ignore=1)
 The `android-vulkan` preset (`CMakePresets.json`) builds arm64-v8a, API 29+, against the
 `arm64-android` overlay vcpkg triplet, with SDL3 + OpenAL + FFmpeg enabled. The DXVK
 cross-build (meson, `libdxvk_d3d8.so`/`libdxvk_d3d9.so`) is driven from `cmake/dx8.cmake` as
-part of this build; it applies `Patches/dxvk-android.patch` idempotently to the submodule.
+part of this build, from the submodule sources as pinned.
 
 ### Renderer support libraries (one-time per checkout)
 
@@ -353,8 +353,7 @@ check.
 
 ```
 Game (DirectX 8 calls)
-  → libdxvk_d3d8.so / libdxvk_d3d9.so        (DXVK 2.6 fork, meson cross-build,
-                                               Patches/dxvk-android.patch)
+  → libdxvk_d3d8.so / libdxvk_d3d9.so        (DXVK 2.6 fork, meson cross-build)
   → Vulkan 1.3 via Mesa Turnip               (bundled libvulkan_freedreno.so,
                                                loaded rootlessly by libadrenotools —
                                                stock Adreno 650 driver only exposes 1.1)
@@ -423,15 +422,13 @@ adb logcat -c && adb shell am start -n com.generalsx.generalszh/.GeneralsXZHActi
 |---|---|
 | `GeneralsMD/Code/Main/SDL3Main.cpp` | Entry point: Turnip staging, env setup (`DXVK_WSI_DRIVER`, `DXVK_CONFIG`, adrenotools vars), SDL init, window creation |
 | `GeneralsMD/Code/GameEngineDevice/Source/SDL3GameEngine.cpp` | Event loop; `GX_TOUCH_UI` guards the touch→mouse gesture translator + background render-pause (shared with iOS). Full design/debugging doc: [`docs/port/TOUCH_CONTROLS.md`](../port/TOUCH_CONTROLS.md) |
-| `Patches/dxvk-android.patch` | ALL DXVK changes (loader, WSI, meson, portability guards). Applied idempotently by `cmake/dx8.cmake` to the `references/fadi-labib-dxvk` submodule |
+| `references/fadi-labib-dxvk` | DXVK fork submodule with all Android DXVK changes (loader, WSI, meson, portability guards) |
 | `cmake/dx8.cmake` | Drives the DXVK meson cross-build inside the cmake build |
 | `scripts/build/android/*.sh` | env check, adrenotools build, Turnip fetch, APK packaging, asset push, headless replay harness |
 | `android/app/` | Gradle shell app (SDLActivity subclass `GeneralsXZHActivity`) |
 
-**Rule: the DXVK submodule working tree must stay byte-identical to the patch.** If you
-edit DXVK code, regenerate: `cd references/fadi-labib-dxvk && git diff >
-../../Patches/dxvk-android.patch`, and verify `diff <(git diff)
-../../Patches/dxvk-android.patch` says identical.
+**Rule: DXVK changes are commits in the fork.** Commit them on its `generalsx-android-v2.6`
+branch, push, then bump the submodule pointer here.
 
 ### Debugging toolbox (earned the hard way)
 
