@@ -18,12 +18,27 @@
 
 #include "PreRTS.h"
 #include "Common/FrameRateLimit.h"
+#include "PlatformClock.h"
 
 // GeneralsX @build BenderAI 12/02/2026 Platform-specific high-resolution timing
 #ifndef _WIN32
-#include <time.h>    // clock_gettime, nanosleep
-#include <unistd.h>  // usleep (fallback)
+#include <time.h>    // nanosleep
 #endif
+#if defined(__i386__) || defined(__x86_64__)
+#include <immintrin.h>
+#endif
+
+static inline void cpuSpinRelax()
+{
+	// GeneralsX @performance Mr. Meeseeks 24/12/2026 Yield CPU pipeline during frame limiter spin wait.
+#if defined(_WIN32)
+	YieldProcessor();
+#elif defined(__i386__) || defined(__x86_64__)
+	_mm_pause();
+#elif defined(__aarch64__)
+	__asm__ __volatile__("yield");
+#endif
+}
 
 FrameRateLimit::FrameRateLimit()
 {
@@ -35,11 +50,9 @@ FrameRateLimit::FrameRateLimit()
 	m_freq = freq.QuadPart;
 	m_start = start.QuadPart;
 #else
-	// Linux: Use CLOCK_MONOTONIC for high-resolution timing
-	struct timespec start;
-	clock_gettime(CLOCK_MONOTONIC, &start);
+	// GeneralsX @refactor felipebraz 18/12/2026 Use platform layer monotonic nanosecond helper
 	m_freq = 1000000000; // nanoseconds per second
-	m_start = static_cast<Int64>(start.tv_sec) * 1000000000 + start.tv_nsec;
+	m_start = Platform::GetMonotonicNanoseconds();
 #endif
 }
 
@@ -49,7 +62,7 @@ Real FrameRateLimit::wait(UnsignedInt maxFps)
 
 	// GeneralsX @bugfix BenderAI 11/05/2026 Validate FPS limit to prevent division by zero and underflow
 	// Skip limiting if maxFps is 0 or extremely high (uncapped mode)
-	if (maxFps == 0 || maxFps > 1000000)
+	if (maxFps == 0 || maxFps >= 1000000)
 	{
 		// Uncapped or invalid: just return elapsed time without limiting
 #ifdef _WIN32
@@ -59,9 +72,7 @@ Real FrameRateLimit::wait(UnsignedInt maxFps)
 		m_start = tick.QuadPart;
 		return (Real)elapsedSeconds;
 #else
-		struct timespec tick;
-		clock_gettime(CLOCK_MONOTONIC, &tick);
-		Int64 tickValue = static_cast<Int64>(tick.tv_sec) * 1000000000 + tick.tv_nsec;
+		const Int64 tickValue = Platform::GetMonotonicNanoseconds();
 		double elapsedSeconds = static_cast<double>(tickValue - m_start) / static_cast<double>(m_freq);
 		m_start = tickValue;
 		return static_cast<Real>(elapsedSeconds);
@@ -73,7 +84,8 @@ Real FrameRateLimit::wait(UnsignedInt maxFps)
 	QueryPerformanceCounter(&tick);
 	double elapsedSeconds = static_cast<double>(tick.QuadPart - m_start) / m_freq;
 	const double targetSeconds = 1.0 / maxFps;
-	const double sleepSeconds = targetSeconds - elapsedSeconds - 0.002; // leave ~2ms for spin wait
+	// GeneralsX @performance Mr. Meeseeks 24/12/2026 Tighten Windows spin-wait margin from 2.0 ms to 1.0 ms.
+	const double sleepSeconds = targetSeconds - elapsedSeconds - 0.001;
 
 	if (sleepSeconds > 0.0)
 	{
@@ -85,6 +97,7 @@ Real FrameRateLimit::wait(UnsignedInt maxFps)
 	// Busy wait for remaining time
 	do
 	{
+		cpuSpinRelax();
 		QueryPerformanceCounter(&tick);
 		elapsedSeconds = static_cast<double>(tick.QuadPart - m_start) / m_freq;
 	}
@@ -93,13 +106,11 @@ Real FrameRateLimit::wait(UnsignedInt maxFps)
 	m_start = tick.QuadPart;
 	return (Real)elapsedSeconds;
 #else
-	// Linux: Use CLOCK_MONOTONIC for high-resolution timing
-	struct timespec tick;
-	clock_gettime(CLOCK_MONOTONIC, &tick);
-	Int64 tickValue = static_cast<Int64>(tick.tv_sec) * 1000000000 + tick.tv_nsec;
+	Int64 tickValue = Platform::GetMonotonicNanoseconds();
 	double elapsedSeconds = static_cast<double>(tickValue - m_start) / static_cast<double>(m_freq);
 	const double targetSeconds = 1.0 / maxFps;
-	const double sleepSeconds = targetSeconds - elapsedSeconds - 0.002; // leave ~2ms for spin wait
+	// GeneralsX @performance Mr. Meeseeks 24/12/2026 Tighten POSIX spin-wait margin from 2.0 ms to 0.5 ms.
+	const double sleepSeconds = targetSeconds - elapsedSeconds - 0.0005;
 
 	if (sleepSeconds > 0.0)
 	{
@@ -113,8 +124,8 @@ Real FrameRateLimit::wait(UnsignedInt maxFps)
 	// Busy wait for remaining time
 	do
 	{
-		clock_gettime(CLOCK_MONOTONIC, &tick);
-		tickValue = static_cast<Int64>(tick.tv_sec) * 1000000000 + tick.tv_nsec;
+		cpuSpinRelax();
+		tickValue = Platform::GetMonotonicNanoseconds();
 		elapsedSeconds = static_cast<double>(tickValue - m_start) / static_cast<double>(m_freq);
 	}
 	while (elapsedSeconds < targetSeconds);
@@ -124,11 +135,31 @@ Real FrameRateLimit::wait(UnsignedInt maxFps)
 #endif
 }
 
+void FrameRateLimit::reset()
+{
+#ifdef _WIN32
+	LARGE_INTEGER tick;
+	QueryPerformanceCounter(&tick);
+	m_start = tick.QuadPart;
+#else
+	// GeneralsX @bugfix fullhead 18/12/2026 Anchor in nanoseconds like wait(), the QueryPerformanceCounter shim counts 100 ns units.
+	m_start = Platform::GetMonotonicNanoseconds();
+#endif
+}
 
+
+// GeneralsX @doc These are the selectable RENDER frame-rate cap presets (the "FPS Limit"
+// option in the UI). The configured simulation profile sets the native logic rate.
+//
+// IMPORTANT for input responsiveness: the main loop services input (SDL poll ->
+// GameClient::UPDATE message processing) exactly ONCE PER RENDER FRAME, and FramePacer::update()
+// then sleeps to hold this cap. Consequently the render FPS cap also sets how often the mouse is
+// sampled: a low cap (e.g. 30) makes mouse selection/dragging feel laggy and can make fast-moving
+// units hard to click, because input is only polled ~cap times/second -- while the simulation
+// advances on its own clock. A higher cap (60/120/...) does not speed up the game; it only
+// makes input more responsive. (Root cause of a long "mouse input is delayed" investigation.)
 const UnsignedInt RenderFpsPreset::s_fpsValues[] = {
 	30, 50, 56, 60, 65, 70, 72, 75, 80, 85, 90, 100, 110, 120, 144, 240, 480, UncappedFpsValue };
-
-static_assert(LOGICFRAMES_PER_SECOND <= 30, "Min FPS values need to be revisited!");
 
 UnsignedInt RenderFpsPreset::getNextFpsValue(UnsignedInt value)
 {
@@ -176,7 +207,8 @@ UnsignedInt LogicTimeScaleFpsPreset::getNextFpsValue(UnsignedInt value)
 
 UnsignedInt LogicTimeScaleFpsPreset::getPrevFpsValue(UnsignedInt value)
 {
-	if (value - StepFpsValue < MinFpsValue)
+	// GeneralsX @fix Codex 26/11/2026 Guard the unsigned decrement for very low experimental game speeds.
+	if ((LOGICFRAMES_PER_SECOND != BaseFps && value < StepFpsValue) || value - StepFpsValue < MinFpsValue)
 	{
 		return MinFpsValue;
 	}

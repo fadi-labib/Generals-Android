@@ -172,13 +172,16 @@ static void restartMissionMenu()
 	// destroy the quit menu
 	destroyQuitMenu();
 
-	Int gameMode = TheGameLogic->getGameMode();
+	GameMode gameMode = TheGameLogic->getGameMode();
+	// GeneralsX @feature Captain97r 12/12/2026 Restart a loaded mission or skirmish at its original simulation rate.
+	const Int simulationRate = getSimulationRate();
 	AsciiString mapName = TheGlobalData->m_mapName;
 
 	// TheSuperHackers @bugfix Caball009 07/02/2026 Reuse the previous seed value for the new skirmish match to prevent mismatches.
 	// Campaign, challenge, and skirmish single-player scenarios all use GAME_SINGLE_PLAYER and are expected to use 0 as seed value.
-	DEBUG_ASSERTCRASH((TheSkirmishGameInfo != nullptr) == (gameMode == GAME_SKIRMISH), ("Unexpected game mode on map / mission restart"));
-	const Int seed = TheSkirmishGameInfo ? TheSkirmishGameInfo->getSeed() : 0;
+	const Bool isSkirmish = gameMode == GAME_SKIRMISH;
+	DEBUG_ASSERTCRASH(!isSkirmish || TheSkirmishGameInfo, ("Missing game info on skirmish restart"));
+	const Int seed = isSkirmish && TheSkirmishGameInfo ? TheSkirmishGameInfo->getSeed() : 0;
 
 	//
 	// if the map name was from a save game it will have "Save/" at the front of it,
@@ -207,14 +210,24 @@ static void restartMissionMenu()
 	}
 	else
 	{
+		// clearGameData resets the one-shot override, so queue it only after that reset.
+		if (gameMode == GAME_SINGLE_PLAYER || gameMode == GAME_SKIRMISH)
+			TheGameState->queueOfflineSimulationRate(simulationRate);
+
+		// Restore the original setup before the recorder writes the replay header in response to MSG_NEW_GAME.
+		if (isSkirmish && TheSkirmishGameInfo)
+		{
+			TheSkirmishGameInfo->restoreOriginalSetup();
+		}
+
 		// send a message to the logic for a new game
 		TheWritableGlobalData->m_pendingFile = mapName;
 		GameMessage *msg = TheMessageStream->appendMessage( GameMessage::MSG_NEW_GAME );
-		msg->appendIntegerArgument(gameMode);
+		msg->appendIntegerArgument((Int)gameMode);
 		msg->appendIntegerArgument(diff);
 		msg->appendIntegerArgument(rankPointsStartedWith);
 		msg->appendIntegerArgument(fps);
-		DEBUG_LOG(("Restarting game mode %d, Diff=%d, RankPoints=%d", gameMode,
+		DEBUG_LOG(("Restarting game mode %d, Diff=%d, RankPoints=%d", (Int)gameMode,
 																																		TheScriptEngine->getGlobalDifficulty(),
 																																		rankPointsStartedWith)
 							);
@@ -253,13 +266,13 @@ void HideQuitMenu()
 
 Bool canOpenQuitMenu()
 {
-	return (TheGameEngine != nullptr && TheGameEngine->isActive() 
-		&& TheGameLogic != nullptr
-		&& (!TheInGameUI || !TheInGameUI->isQuitMenuVisible()) 
-		&& !TheGameLogic->isLoadingMap() 
-		&& !TheGameLogic->isLoadingSave() 
-		&& !TheGameLogic->isIntroMoviePlaying() 
-		&& (TheScriptEngine == nullptr || !TheScriptEngine->isGameEnding()));
+	return (TheGameEngine != nullptr && TheGameEngine->isActive() &&
+		TheGameLogic != nullptr &&
+		(!TheInGameUI || !TheInGameUI->isQuitMenuVisible()) &&
+		!TheGameLogic->isLoadingMap() &&
+		!TheGameLogic->isLoadingSave() &&
+		!TheGameLogic->isIntroMoviePlaying() &&
+		(TheScriptEngine == nullptr || !TheScriptEngine->isGameEnding()));
 }
 
 //-------------------------------------------------------------------------------------------------
@@ -280,7 +293,7 @@ void ToggleQuitMenu()
 	// BGC- this is kind of hackish, but its the safest way to do it I think.
 	// Basically we're seeing if either the save/load window or the options window is up
 	// and if one of them is, we quit out of them rather than toggle the quit menu.
-	if (TheShell->getOptionsLayout(FALSE) != FALSE) {
+	if (TheShell->getOptionsLayout(FALSE) != nullptr) {
 		WindowLayout *optLayout = TheShell->getOptionsLayout(FALSE);
 		GameWindow *optionsParent = optLayout->getFirstWindow();
 		DEBUG_ASSERTCRASH(optionsParent != nullptr, ("Not able to get the options layout parent window"));

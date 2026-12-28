@@ -24,8 +24,6 @@
 
 #include "PreRTS.h"	// This must go first in EVERY cpp file in the GameEngine
 
-#define WIN32_LEAN_AND_MEAN  // only bare bones windows stuff wanted
-
 #include "Common/crc.h"
 #include "Common/GameState.h"
 #include "Common/Registry.h"
@@ -36,12 +34,16 @@
 #include "GameClient/GameText.h"
 #include "GameClient/MapUtil.h"
 #include "Common/UserPreferences.h"
+#include "Common/OptionPreferences.h"
 #include "GameLogic/GameLogic.h"
 
+#include "GameNetwork/LANInterfaceDevice.h"
 
 static const UnsignedShort lobbyPort = 8086; ///< This is the UDP port used by all LANAPI communication
 
 AsciiString GetMessageTypeString(UnsignedInt type);
+
+
 
 const UnsignedInt LANAPI::s_resendDelta = 10 * 1000;	///< This is how often we announce ourselves to the world
 /*
@@ -85,6 +87,7 @@ LANAPI::LANAPI() : m_transport(nullptr)
 	m_directConnectRemoteIP = 0;
 	m_actionTimeout = 5000; // ms
 	m_lastUpdate = 0;
+	m_lastPeerProbeTime = 0;
 	m_transport = new Transport;
 	m_isActive = TRUE;
 }
@@ -100,7 +103,12 @@ void LANAPI::init()
 	m_gameStartTime = 0;
 	m_gameStartSeconds = 0;
 	m_transport->reset();
+#ifdef _WIN32
 	m_transport->init(m_localIP, lobbyPort);
+#else
+	// GeneralsX @feature Mr. Meesseeks 11/07/2026 Bind to INADDR_ANY on POSIX to reliably receive broadcasts across interfaces.
+	m_transport->init(INADDR_ANY, lobbyPort);
+#endif
 	m_transport->allowBroadcasts(true);
 
 	m_pendingAction = ACT_NONE;
@@ -111,6 +119,10 @@ void LANAPI::init()
 	m_directConnectRemoteIP = 0;
 
 	m_lastGameopt = "";
+
+	// GeneralsX @feature sam27697 20/12/2026 Pick up the discovery peer list every time the LAN menus are entered,
+	// so an edit of Options.ini applies without restarting the game.
+	loadDiscoveryPeers();
 
 #if TELL_COMPUTER_IDENTITY_IN_LAN_LOBBY
 	char userName[UNLEN + 1];
@@ -183,25 +195,148 @@ void LANAPI::sendMessage(LANMessage *msg, UnsignedInt ip /* = 0 */)
 {
 	if (ip != 0)
 	{
-		m_transport->queueSend(ip, lobbyPort, (unsigned char *)msg, sizeof(LANMessage) /*, 0, 0 */);
+		// GeneralsX @build GitHubCopilot 11/04/2026 Instrument direct LAN sends for cross-platform diagnostics.
+		Bool queued = m_transport->queueSend(ip, lobbyPort, (unsigned char *)msg, msg->wireSize());
+		DEBUG_LOG(("LANAPI::sendMessage - direct type=%s dst=%d.%d.%d.%d:%d queued=%d",
+			GetMessageTypeString(msg->messageType).str(), PRINTF_IP_AS_4_INTS(ip), lobbyPort, queued));
+		(void)queued;
+		/* 		fprintf(stderr, "[LAN86] send direct type=%u dst=%d.%d.%d.%d:%d queued=%d\n",
+			msg->messageType, PRINTF_IP_AS_4_INTS(ip), lobbyPort, queued); */
 	}
-	else if ((m_currentGame != nullptr) && (m_currentGame->getIsDirectConnect()))
+	// GeneralsX @bugfix GitHubCopilot 12/04/2026 Prefer directed fan-out for in-game state/control packets to avoid cross-platform broadcast loss.
+	const Bool shouldUseDirectedFanout = (m_currentGame != nullptr)
+		&& ((m_currentGame->getIsDirectConnect())
+			|| (!m_inLobby && msg != nullptr && (
+				msg->messageType == LANMessage::MSG_GAME_OPTIONS
+				|| msg->messageType == LANMessage::MSG_GAME_START
+				|| msg->messageType == LANMessage::MSG_GAME_START_TIMER
+				|| msg->messageType == LANMessage::MSG_REQUEST_GAME_LEAVE
+				|| msg->messageType == LANMessage::MSG_SET_ACCEPT
+				|| msg->messageType == LANMessage::MSG_MAP_AVAILABILITY
+				|| msg->messageType == LANMessage::MSG_CHAT
+				|| msg->messageType == LANMessage::MSG_INACTIVE)));
+
+	if (shouldUseDirectedFanout)
 	{
 		Int localSlot = m_currentGame->getLocalSlotNum();
+		Bool sentAny = FALSE;
 		for (Int i = 0; i < MAX_SLOTS; ++i)
 		{
 			if (i != localSlot) {
 				GameSlot *slot = m_currentGame->getSlot(i);
 				if ((slot != nullptr) && (slot->isHuman())) {
-					m_transport->queueSend(slot->getIP(), lobbyPort, (unsigned char *)msg, sizeof(LANMessage) /*, 0, 0 */);
+					// GeneralsX @build GitHubCopilot 11/04/2026 Instrument direct-connect fan-out sends.
+					Bool queued = m_transport->queueSend(slot->getIP(), lobbyPort, (unsigned char *)msg, msg->wireSize());
+					sentAny = TRUE;
+					(void)queued;
+					/* 					fprintf(stderr, "[LAN86] send directed-fanout type=%s dst=%d.%d.%d.%d:%d queued=%d\n",
+						GetMessageTypeString(msg->messageType).str(), PRINTF_IP_AS_4_INTS(slot->getIP()), lobbyPort, queued);
+					fflush(stderr); */
 				}
 			}
+		}
+
+		if (!sentAny)
+		{
+			Bool queued = m_transport->queueSend(m_broadcastAddr, lobbyPort, (unsigned char *)msg, msg->wireSize());
+			(void)queued;
+			/* 			fprintf(stderr, "[LAN86] send directed-fanout-fallback-broadcast type=%s dst=%d.%d.%d.%d:%d local=%d.%d.%d.%d queued=%d\n",
+				GetMessageTypeString(msg->messageType).str(), PRINTF_IP_AS_4_INTS(m_broadcastAddr), lobbyPort, PRINTF_IP_AS_4_INTS(m_localIP), queued);
+			fflush(stderr); */
 		}
 	}
 	else
 	{
-		m_transport->queueSend(m_broadcastAddr, lobbyPort, (unsigned char *)msg, sizeof(LANMessage) /*, 0, 0 */);
+		// GeneralsX @feature GitHubCopilot 12/04/2026 Send discovery/control broadcast packets to interface subnet broadcast addresses before global broadcast.
+		// GeneralsX @bugfix Mr. Meesseeks 29/09/2026 Fan out discovery broadcasts (locations/announcements) to ALL active subnets
+		// so games can be discovered regardless of which interface (Ethernet or Wi-Fi) is selected.
+		UnsignedInt broadcastFilterIP = m_localIP;
+		if (msg != nullptr && (
+			msg->messageType == LANMessage::MSG_REQUEST_LOCATIONS
+			|| msg->messageType == LANMessage::MSG_GAME_ANNOUNCE
+			|| msg->messageType == LANMessage::MSG_LOBBY_ANNOUNCE))
+		{
+			broadcastFilterIP = 0; // Gather broadcast addrs for all active subnets
+		}
+
+		Bool sentAny = FALSE;
+		UnsignedInt subnetBroadcasts[8];
+		Int subnetCount = LANInterfaceDevice::getSubnetBroadcastAddresses(broadcastFilterIP, subnetBroadcasts, ARRAY_SIZE(subnetBroadcasts));
+		for (Int i = 0; i < subnetCount; ++i)
+		{
+			UnsignedInt dst = subnetBroadcasts[i];
+			Bool queued = m_transport->queueSend(dst, lobbyPort, (unsigned char *)msg, msg->wireSize());
+			sentAny = TRUE;
+			(void)queued;
+			/* 			fprintf(stderr, "[LAN86] send subnet-broadcast type=%s dst=%d.%d.%d.%d:%d local=%d.%d.%d.%d queued=%d\n",
+				GetMessageTypeString(msg->messageType).str(), PRINTF_IP_AS_4_INTS(dst), lobbyPort, PRINTF_IP_AS_4_INTS(m_localIP), queued);
+			fflush(stderr); */
+		}
+		if (!sentAny)
+		{
+			Bool queued = m_transport->queueSend(m_broadcastAddr, lobbyPort, (unsigned char *)msg, msg->wireSize());
+			(void)queued;
+			/* 			fprintf(stderr, "[LAN86] send broadcast type=%s dst=%d.%d.%d.%d:%d local=%d.%d.%d.%d queued=%d\n",
+				GetMessageTypeString(msg->messageType).str(), PRINTF_IP_AS_4_INTS(m_broadcastAddr), lobbyPort, PRINTF_IP_AS_4_INTS(m_localIP), queued);
+			fflush(stderr); */
+		}
+
+		// GeneralsX @feature sam27697 20/12/2026 Broadcasts do not cross layer 3 tunnels (WireGuard, Tailscale),
+		// so every broadcast lobby packet also goes to the configured discovery peers by unicast (issue #432).
+		sendToDiscoveryPeers(msg, ip);
 	}
+}
+
+// GeneralsX @feature sam27697 20/12/2026 Read the discovery peer list from the user options (issue #432).
+void LANAPI::loadDiscoveryPeers()
+{
+	OptionPreferences optionPrefs;
+	const AsciiString peerList = optionPrefs.getLANDiscoveryPeers();
+	const Int count = m_discoveryPeers.parse(peerList.str());
+	m_lastPeerProbeTime = 0;
+	DEBUG_LOG(("LANAPI::loadDiscoveryPeers - %d discovery peer(s) from '%s'", count, peerList.str()));
+	(void)count;
+}
+
+// GeneralsX @feature sam27697 20/12/2026 Send a lobby packet to each discovery peer by unicast (issue #432).
+// skipIP is a destination that already got this packet directly; our own addresses are never a peer.
+void LANAPI::sendToDiscoveryPeers(LANMessage *msg, UnsignedInt skipIP)
+{
+	if (msg == nullptr)
+	{
+		return;
+	}
+
+	const Int peerCount = m_discoveryPeers.getCount();
+	for (Int i = 0; i < peerCount; ++i)
+	{
+		const UnsignedInt peerIP = m_discoveryPeers.getPeer(i);
+		if (peerIP == skipIP || peerIP == m_localIP || LANInterfaceDevice::isLocalHostAddress(peerIP))
+		{
+			continue;
+		}
+
+		Bool queued = m_transport->queueSend(peerIP, lobbyPort, (unsigned char *)msg, msg->wireSize());
+		DEBUG_LOG(("LANAPI::sendToDiscoveryPeers - type=%s dst=%d.%d.%d.%d:%d queued=%d",
+			GetMessageTypeString(msg->messageType).str(), PRINTF_IP_AS_4_INTS(peerIP), lobbyPort, queued));
+		(void)queued;
+	}
+}
+
+// GeneralsX @feature sam27697 20/12/2026 Ask each discovery peer where it is (issue #432). The peer answers the
+// sender directly, so its lobby presence or hosted game stays listed here even when the peer has no peer list
+// of its own and its periodic announcements only go out as broadcasts.
+void LANAPI::probeDiscoveryPeers()
+{
+	if (m_discoveryPeers.getCount() == 0)
+	{
+		return;
+	}
+
+	LANMessage msg;
+	msg.messageType = LANMessage::MSG_REQUEST_LOCATIONS;
+	fillInLANMessage( &msg );
+	sendToDiscoveryPeers(&msg, 0);
 }
 
 
@@ -219,6 +354,9 @@ AsciiString GetMessageTypeString(UnsignedInt type)
 			break;
 		case LANMessage::MSG_LOBBY_ANNOUNCE:
 			returnString.format("Lobby Announce (%d)",type);
+			break;
+		case LANMessage::MSG_REQUEST_JOIN_60HZ:
+			returnString = "REQUEST_JOIN_60HZ";
 			break;
 		case LANMessage::MSG_REQUEST_JOIN:
 			returnString.format("Request Join (%d)",type);
@@ -337,24 +475,54 @@ void LANAPI::update()
 	if ((m_transport->update() == FALSE) && (LANSocketErrorDetected == FALSE)) {
 		if (m_isInLANMenu == TRUE) {
 			LANSocketErrorDetected = TRUE;
+			/* 			fprintf(stderr, "[LAN86] LANAPI::update transport update failed while in LAN menu local=%d.%d.%d.%d\n",
+				PRINTF_IP_AS_4_INTS(m_localIP));
+			fflush(stderr); */
 		}
 	}
 
 	// Handle any new messages
-	int i;
-	for (i=0; i<MAX_MESSAGES && !LANbuttonPushed; ++i)
+	for (size_t i = 0; i < ARRAY_SIZE(m_transport->m_inBuffer) && !LANbuttonPushed; ++i)
 	{
 		if (m_transport->m_inBuffer[i].length > 0)
 		{
 			// Process the new message
 			UnsignedInt senderIP = m_transport->m_inBuffer[i].addr;
-			if (senderIP == m_localIP)
+			// GeneralsX @bugfix Mr. Meesseeks 29/09/2026 Ignore self-echo from any active local interface on multi-homed hosts
+			// (prevents creating duplicate local ghost players and 'Duplicate name already in game' errors).
+			if (senderIP == m_localIP || LANInterfaceDevice::isLocalHostAddress(senderIP))
 			{
+				/* 				fprintf(stderr, "[LAN86] recv self-echo type=%u (%s) from %d.%d.%d.%d ignored\n",
+					((LANMessage *)(m_transport->m_inBuffer[i].data))->messageType,
+					GetMessageTypeString(((LANMessage *)(m_transport->m_inBuffer[i].data))->messageType).str(),
+					PRINTF_IP_AS_4_INTS(senderIP));
+				fflush(stderr); */
 				m_transport->m_inBuffer[i].length = 0;
 				continue;
 			}
 
+			// GeneralsX @feature Captain97r 12/12/2026 Decode the profile by datagram length, never by stale bytes in the receive buffer.
+			const Int length = m_transport->m_inBuffer[i].length;
+			if (length != LANMessage::legacySize() && length != sizeof(LANMessage))
+			{
+				m_transport->m_inBuffer[i].length = 0;
+				continue;
+			}
 			LANMessage *msg = (LANMessage *)(m_transport->m_inBuffer[i].data);
+			const Int rate = msg->advertisedSimulationRate(length);
+			if (m_currentGame && rate != m_currentGame->getSimulationRate() &&
+				(msg->messageType == LANMessage::MSG_SET_ACCEPT || msg->messageType == LANMessage::MSG_MAP_AVAILABILITY ||
+				 msg->messageType == LANMessage::MSG_GAME_OPTIONS || msg->messageType == LANMessage::MSG_GAME_START_TIMER ||
+				 msg->messageType == LANMessage::MSG_GAME_START || msg->messageType == LANMessage::MSG_REQUEST_GAME_LEAVE ||
+				 msg->messageType == LANMessage::MSG_INACTIVE))
+			{
+				m_transport->m_inBuffer[i].length = 0;
+				continue;
+			}
+			/* 			fprintf(stderr, "[LAN86] recv type=%s (%u) len=%d from %d.%d.%d.%d local=%d.%d.%d.%d\n",
+				GetMessageTypeString(msg->messageType).str(), msg->messageType, m_transport->m_inBuffer[i].length,
+				PRINTF_IP_AS_4_INTS(senderIP), PRINTF_IP_AS_4_INTS(m_localIP));
+			fflush(stderr); */
 			//DEBUG_LOG(("LAN message type %s from %ls (%s@%s)", GetMessageTypeString(msg->messageType).str(),
 			//	msg->name, msg->userName, msg->hostName));
 			switch (msg->messageType)
@@ -366,7 +534,7 @@ void LANAPI::update()
 				break;
 			case LANMessage::MSG_GAME_ANNOUNCE:				// Here someone is, and here's his game info!
 				DEBUG_LOG(("LANAPI::update - got a MSG_GAME_ANNOUNCE from %d.%d.%d.%d", PRINTF_IP_AS_4_INTS(senderIP)));
-				handleGameAnnounce( msg, senderIP );
+				handleGameAnnounce(msg, senderIP, rate);
 				break;
 			case LANMessage::MSG_LOBBY_ANNOUNCE:			// Hey, I'm in the lobby!
 				DEBUG_LOG(("LANAPI::update - got a MSG_LOBBY_ANNOUNCE from %d.%d.%d.%d", PRINTF_IP_AS_4_INTS(senderIP)));
@@ -378,13 +546,14 @@ void LANAPI::update()
 				break;
 
 				// Joining games
+			case LANMessage::MSG_REQUEST_JOIN_60HZ:
 			case LANMessage::MSG_REQUEST_JOIN:				// Let me in!  Let me in!
 				DEBUG_LOG(("LANAPI::update - got a MSG_REQUEST_JOIN from %d.%d.%d.%d", PRINTF_IP_AS_4_INTS(senderIP)));
-				handleRequestJoin( msg, senderIP );
+				handleRequestJoin(msg, senderIP, rate);
 				break;
 			case LANMessage::MSG_JOIN_ACCEPT:					// Okay, you can join.
 				DEBUG_LOG(("LANAPI::update - got a MSG_JOIN_ACCEPT from %d.%d.%d.%d", PRINTF_IP_AS_4_INTS(senderIP)));
-				handleJoinAccept( msg, senderIP );
+				handleJoinAccept(msg, senderIP, rate);
 				break;
 			case LANMessage::MSG_JOIN_DENY:						// Go away!  We don't want any!
 				DEBUG_LOG(("LANAPI::update - got a MSG_JOIN_DENY from %d.%d.%d.%d", PRINTF_IP_AS_4_INTS(senderIP)));
@@ -427,10 +596,16 @@ void LANAPI::update()
 
 			default:
 				DEBUG_LOG(("Unknown LAN message type %d", msg->messageType));
+				/* 				fprintf(stderr, "[LAN86] recv unknown type=%u from %d.%d.%d.%d\n",
+					msg->messageType, PRINTF_IP_AS_4_INTS(senderIP)); */
 			}
 
 			// Mark it as read
 			m_transport->m_inBuffer[i].length = 0;
+		}
+		else
+		{
+			break;
 		}
 	}
 	if(LANbuttonPushed)
@@ -439,20 +614,25 @@ void LANAPI::update()
 	if (now > s_resendDelta + m_lastResendTime)
 	{
 		m_lastResendTime = now;
+		/* 		fprintf(stderr, "[LAN86] periodic resend tick local=%d.%d.%d.%d inLobby=%d currentGame=%d amHost=%d\n",
+			PRINTF_IP_AS_4_INTS(m_localIP), m_inLobby, (m_currentGame != nullptr), AmIHost()); */
 
 		if (m_inLobby)
 		{
+			/* 			fprintf(stderr, "[LAN86] periodic action=RequestSetName lobby\n"); */
 			RequestSetName(m_name);
 		}
 		else if (m_currentGame && !m_currentGame->isGameInProgress())
 		{
 			if (AmIHost())
 			{
+				/* 				fprintf(stderr, "[LAN86] periodic action=host-announce/options\n"); */
 				RequestGameOptions( GenerateGameOptionsString(), true );
 				RequestGameAnnounce();
 			}
 			else
 			{
+				/* 				fprintf(stderr, "[LAN86] periodic action=joiner-hello\n"); */
 #if TELL_COMPUTER_IDENTITY_IN_LAN_LOBBY
 				AsciiString text;
 				text.format("User=%s", m_userName.str());
@@ -468,6 +648,15 @@ void LANAPI::update()
 			// game is in progress - RequestGameAnnounce will check if we should send it
 			RequestGameAnnounce();
 		}
+	}
+
+	// GeneralsX @feature sam27697 20/12/2026 While in the lobby, keep asking the discovery peers where they are.
+	// This runs on its own timer because handleRequestLocations() restarts m_lastResendTime (issue #432).
+	if (m_inLobby && m_pendingAction == ACT_NONE && m_discoveryPeers.getCount() > 0
+		&& now > s_resendDelta + m_lastPeerProbeTime)
+	{
+		m_lastPeerProbeTime = now;
+		probeDiscoveryPeers();
 	}
 
 	Bool playerListChanged = false;
@@ -499,6 +688,9 @@ void LANAPI::update()
 		if (game != m_currentGame && game->getLastHeard() + s_resendDelta*2 < now)
 		{
 			// He's gone!
+			// GeneralsX @build GitHubCopilot 12/04/2026 Trace lobby-game pruning to verify whether hosts disappear due to hearbeat expiry.
+			/* 			fprintf(stderr, "[LAN86] prune game host=%d.%d.%d.%d name=%ls lastHeard=%u now=%u delta=%u\n",
+				PRINTF_IP_AS_4_INTS(game->getHostIP()), game->getName().str(), game->getLastHeard(), now, s_resendDelta * 2); */
 			removeGame(game);
 			LANGameInfo *nextGame = game->getNext();
 			delete game;
@@ -563,6 +755,10 @@ void LANAPI::update()
 		switch (m_pendingAction)
 		{
 		case ACT_JOIN:
+			// GeneralsX @build GitHubCopilot 12/04/2026 Surface join timeout details to stderr for LAN/direct-connect diagnostics.
+			/* 			fprintf(stderr, "[LAN86] action timeout action=ACT_JOIN local=%d.%d.%d.%d remote=%d.%d.%d.%d currentGame=%ls\n",
+				PRINTF_IP_AS_4_INTS(m_localIP), PRINTF_IP_AS_4_INTS(m_directConnectRemoteIP),
+				(m_currentGame != nullptr) ? m_currentGame->getName().str() : L"<null>"); */
 			OnGameJoin(RET_TIMEOUT, nullptr);
 			m_pendingAction = ACT_NONE;
 			m_currentGame = nullptr;
@@ -575,6 +771,8 @@ void LANAPI::update()
 			m_inLobby = true;
 			break;
 		case ACT_JOINDIRECTCONNECT:
+			/* 			fprintf(stderr, "[LAN86] action timeout action=ACT_JOINDIRECTCONNECT local=%d.%d.%d.%d remote=%d.%d.%d.%d\n",
+				PRINTF_IP_AS_4_INTS(m_localIP), PRINTF_IP_AS_4_INTS(m_directConnectRemoteIP)); */
 			OnGameJoin(RET_TIMEOUT, nullptr);
 			m_pendingAction = ACT_NONE;
 			m_currentGame = nullptr;
@@ -616,6 +814,10 @@ void LANAPI::RequestLocations()
 	LANMessage msg;
 	msg.messageType = LANMessage::MSG_REQUEST_LOCATIONS;
 	fillInLANMessage( &msg );
+	// GeneralsX @build GitHubCopilot 11/04/2026 Trace LAN discovery probes emitted by this client.
+	/* 	fprintf(stderr, "[LAN86] RequestLocations local=%d.%d.%d.%d broadcast=%d.%d.%d.%d port=%d\n",
+		PRINTF_IP_AS_4_INTS(m_localIP), PRINTF_IP_AS_4_INTS(m_broadcastAddr), lobbyPort);
+	fflush(stderr); */
 	sendMessage(&msg);
 }
 
@@ -633,9 +835,23 @@ void LANAPI::RequestGameJoin( LANGameInfo *game, UnsignedInt ip /* = 0 */ )
 		return;
 	}
 
+	// GeneralsX @feature Captain97r 12/12/2026 The local preference affects hosting only.
+	if (!game->getSimulationRate())
+	{
+		m_pendingAction = ACT_NONE;
+		m_expiration = 0;
+		m_directConnectRemoteIP = 0;
+		OnGameJoin(RET_SIMULATION_MISMATCH, nullptr);
+		return;
+	}
+
 	LANMessage msg;
-	msg.messageType = LANMessage::MSG_REQUEST_JOIN;
+	m_joinName = game->getName();
+	m_joinHost = game->getHostIP();
+	m_joinRate = game->getSimulationRate();
+	msg.messageType = LANMessage::joinRequest(m_joinRate);
 	fillInLANMessage( &msg );
+	msg.setSimulationRate(m_joinRate);
 	msg.GameToJoin.gameIP = game->getSlot(0)->getIP();
 	msg.GameToJoin.exeCRC = TheGlobalData->m_exeCRC;
 	msg.GameToJoin.iniCRC = TheGlobalData->m_iniCRC;
@@ -643,6 +859,18 @@ void LANAPI::RequestGameJoin( LANGameInfo *game, UnsignedInt ip /* = 0 */ )
 	AsciiString s;
 	GetStringFromRegistry("\\ergc", "", s);
 	strlcpy(msg.GameToJoin.serial, s.str(), ARRAY_SIZE(msg.GameToJoin.serial));
+	// GeneralsX @build GitHubCopilot 12/04/2026 Trace REQUEST_JOIN targets and pending-action transitions for LAN/direct-connect joins.
+	/* 	fprintf(stderr, "[LAN86] RequestGameJoin local=%d.%d.%d.%d hostIP=%d.%d.%d.%d sendIP=%d.%d.%d.%d prevPending=%d game=%ls direct=%d\n",
+		PRINTF_IP_AS_4_INTS(m_localIP), PRINTF_IP_AS_4_INTS(game->getSlot(0)->getIP()), PRINTF_IP_AS_4_INTS(ip),
+		m_pendingAction, game->getName().str(), game->getIsDirectConnect()); */
+
+	// GeneralsX @feature sam27697 20/12/2026 A join from the lobby list goes straight to the host as well as by
+	// broadcast, so a game that was discovered through a tunnel without broadcast can also be joined (issue #432).
+	// The host already gets a direct and a broadcast copy on Direct Connect joins and answers the first one.
+	if (ip == 0)
+	{
+		ip = game->getSlot(0)->getIP();
+	}
 
 	sendMessage(&msg, ip);
 
@@ -665,6 +893,9 @@ void LANAPI::RequestGameJoinDirectConnect(UnsignedInt ipaddress)
 	}
 
 	m_directConnectRemoteIP = ipaddress;
+	// GeneralsX @build GitHubCopilot 12/04/2026 Trace direct-connect discovery requests and pending-action transitions.
+	/* 	fprintf(stderr, "[LAN86] RequestGameJoinDirectConnect local=%d.%d.%d.%d remote=%d.%d.%d.%d prevPending=%d\n",
+		PRINTF_IP_AS_4_INTS(m_localIP), PRINTF_IP_AS_4_INTS(ipaddress), m_pendingAction); */
 
 	LANMessage msg;
 	msg.messageType = LANMessage::MSG_REQUEST_GAME_INFO;
@@ -689,11 +920,12 @@ void LANAPI::RequestGameLeave()
 	sendMessage(&msg);
 	m_transport->update();  // Send immediately, before OnPlayerLeave below resets everything.
 
-	if (m_currentGame && m_currentGame->getIP(0) == m_localIP)
+	if (AmIHost())
 	{
 		// Exit out immediately if we're hosting
 		OnPlayerLeave(m_name);
 		removeGame(m_currentGame);
+		delete m_currentGame;
 		m_currentGame = nullptr;
 		m_inLobby = true;
 	}
@@ -709,13 +941,18 @@ void LANAPI::RequestGameAnnounce()
 	// In game - are we a game host?
 	if (m_currentGame && !(m_currentGame->getIsDirectConnect()))
 	{
-		if (m_currentGame->getIP(0) == m_localIP || (m_currentGame->isGameInProgress() && TheNetwork && TheNetwork->isPacketRouter())) // if we're in game we should reply if we're the packet router
+		if (AmIHost() || (m_currentGame->isGameInProgress() && TheNetwork && TheNetwork->isPacketRouter())) // if we're in game we should reply if we're the packet router
 		{
+			AsciiString gameOpts = GameInfoToAsciiString(m_currentGame);
+			if (gameOpts.isEmpty())
+			{
+				return;
+			}
+
 			LANMessage reply;
 			fillInLANMessage( &reply );
 			reply.messageType = LANMessage::MSG_GAME_ANNOUNCE;
 
-			AsciiString gameOpts = GameInfoToAsciiString(m_currentGame);
 			strlcpy(reply.GameInfo.options,gameOpts.str(), ARRAY_SIZE(reply.GameInfo.options));
 			// GeneralsX @bugfix BenderAI 13/02/2026 Use CopyWcharToWindowsWideChar (fighter19 pattern)
 			CopyWcharToWindowsWideChar(reply.GameInfo.gameName, m_currentGame->getName().str(), ARRAY_SIZE(reply.GameInfo.gameName) - 1);
@@ -801,7 +1038,7 @@ void LANAPI::RequestChat( UnicodeString message, ChatType format )
 
 void LANAPI::RequestGameStart()
 {
-	if (m_inLobby || !m_currentGame || m_currentGame->getIP(0) != m_localIP)
+	if (m_inLobby || !AmIHost())
 		return;
 
 	LANMessage msg;
@@ -821,7 +1058,7 @@ void LANAPI::ResetGameStartTimer()
 
 void LANAPI::RequestGameStartTimer( Int seconds )
 {
-	if (m_inLobby || !m_currentGame || m_currentGame->getIP(0) != m_localIP)
+	if (m_inLobby || !AmIHost())
 		return;
 
 	UnsignedInt now = timeGetTime();
@@ -840,10 +1077,12 @@ void LANAPI::RequestGameStartTimer( Int seconds )
 
 void LANAPI::RequestGameOptions( AsciiString gameOptions, Bool isPublic, UnsignedInt ip /* = 0 */ )
 {
-	DEBUG_ASSERTCRASH(gameOptions.getLength() < m_lanMaxOptionsLength, ("Game options string is too long!"));
+	DEBUG_ASSERTCRASH(gameOptions.getLength() <= m_lanMaxOptionsLength, ("Game options string is too long!"));
 
-	if (!m_currentGame)
+	if (!m_currentGame || gameOptions.isEmpty())
+	{
 		return;
+	}
 
 	LANMessage msg;
 	fillInLANMessage( &msg );
@@ -894,6 +1133,10 @@ void LANAPI::RequestGameCreate( UnicodeString gameName, Bool isDirectConnect )
 
 //	myGame->setInProgress(false);
 	myGame->enterGame();
+	// GeneralsX @feature Captain97r 12/12/2026 Snapshot the host preference once, after enterGame resets the CRC interval.
+	const Int rate = OptionPreferences().getNativeSimulationRate();
+	myGame->setSimulationRate(rate);
+	myGame->setCRCInterval(networkCRCIntervalForRate(rate), GameInfo::crcIntervalForRate(rate));
 	UnicodeString s;
 	s.format(L"%8.8X%8.8X", m_localIP, myGame->getSeed());
 	if (gameName.isEmpty())
@@ -1081,6 +1324,8 @@ void LANAPI::fillInLANMessage( LANMessage *msg )
 	CopyWcharToWindowsWideChar(msg->name, m_name.str(), ARRAY_SIZE(msg->name) - 1);
 	strlcpy(msg->userName, m_userName.str(), ARRAY_SIZE(msg->userName));
 	strlcpy(msg->hostName, m_hostName.str(), ARRAY_SIZE(msg->hostName));
+	// GeneralsX @feature Captain97r 12/12/2026 Discovery outside a room uses the original message length.
+	msg->setSimulationRate(m_currentGame ? m_currentGame->getSimulationRate() : BaseFps);
 }
 
 void LANAPI::RequestLobbyLeave( Bool forced )
@@ -1273,10 +1518,22 @@ Bool LANAPI::SetLocalIP( UnsignedInt localIP )
 {
 	Bool retval = TRUE;
 	m_localIP = localIP;
+	// GeneralsX @build GitHubCopilot 11/04/2026 Trace LAN socket rebind lifecycle for issue #86 diagnostics.
+	/* 	fprintf(stderr, "[LAN86] SetLocalIP rebind from %d.%d.%d.%d to %d.%d.%d.%d:%d\n",
+		PRINTF_IP_AS_4_INTS(oldIP), PRINTF_IP_AS_4_INTS(m_localIP), lobbyPort);
+	fflush(stderr); */
 
 	m_transport->reset();
+#ifdef _WIN32
 	retval = m_transport->init(m_localIP, lobbyPort);
+#else
+	// GeneralsX @feature Mr. Meesseeks 11/07/2026 Bind to INADDR_ANY on POSIX to reliably receive broadcasts across interfaces.
+	retval = m_transport->init(INADDR_ANY, lobbyPort);
+#endif
 	m_transport->allowBroadcasts(true);
+	/* 	fprintf(stderr, "[LAN86] SetLocalIP result init=%d allowBroadcasts=%d local=%d.%d.%d.%d:%d\n",
+		retval, broadcastsEnabled, PRINTF_IP_AS_4_INTS(m_localIP), lobbyPort);
+	fflush(stderr); */
 
 	return retval;
 }
@@ -1287,9 +1544,10 @@ void LANAPI::SetLocalIP( AsciiString localIP )
 	SetLocalIP(resolvedIP);
 }
 
+// GeneralsX @bugfix Mr. Meesseeks 29/09/2026 Recognize local host if slot 0 IP matches either m_localIP or any local interface.
 Bool LANAPI::AmIHost()
 {
-	return m_currentGame && m_currentGame->getIP(0) == m_localIP;
+	return m_currentGame && (m_currentGame->getIP(0) == m_localIP || LANInterfaceDevice::isLocalHostAddress(m_currentGame->getIP(0)));
 }
 
 void LANAPI::setIsActive(Bool isActive) {

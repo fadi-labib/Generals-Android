@@ -31,7 +31,6 @@
 ///////////////////////////////////////////////////////////////////////////////
 
 // SYSTEM INCLUDES ////////////////////////////////////////////////////////////
-#define WIN32_LEAN_AND_MEAN  // only bare bones windows stuff wanted
 #include <windows.h>
 #include <stdlib.h>
 #include <crtdbg.h>
@@ -41,7 +40,7 @@
 
 // USER INCLUDES //////////////////////////////////////////////////////////////
 #include "WinMain.h"
-#include "Lib/BaseType.h"
+#include "Common/AudioSettings.h"
 #include "Common/CommandLine.h"
 #include "Common/CriticalSection.h"
 #include "Common/GlobalData.h"
@@ -59,21 +58,30 @@
 #include "GameLogic/GameLogic.h"  ///< @todo for demo, remove
 #include "GameClient/Mouse.h"
 #include "GameClient/IMEManager.h"
+#ifdef SAGE_USE_SDL3
+#include "Platform/PlatformInput.h"
+#include "Platform/PlatformWindow.h"
+#else
 #include "Win32Device/GameClient/Win32Mouse.h"
 #include "Win32Device/Common/Win32GameEngine.h"
+#endif
+#include "Common/OptionPreferences.h"
+#include "GraphicsDriver/GraphicsDriver.h"
 #include "Common/version.h"
 #include "BuildVersion.h"
 #include "GeneratedVersion.h"
 #include "resource.h"
 #ifdef RTS_ENABLE_CRASHDUMP
-#include "Common/MiniDumper.h"
+#include "MiniDumper/MiniDumper.h"
 #endif
 
 
 // GLOBALS ////////////////////////////////////////////////////////////////////
 HINSTANCE ApplicationHInstance = nullptr;  ///< our application instance
 HWND ApplicationHWnd = nullptr;  ///< our application window handle
+#ifndef SAGE_USE_SDL3
 Win32Mouse *TheWin32Mouse = nullptr;  ///< for the WndProc() only
+#endif
 DWORD TheMessageTime = 0;	///< For getting the time that a message was posted from Windows.
 
 const Char *g_strFile = "data\\Generals.str";
@@ -288,6 +296,8 @@ static const char *messageToString(unsigned int message)
 }
 #endif
 
+#ifdef SAGE_USE_SDL3
+#else
 // WndProc ====================================================================
 /** Window Procedure */
 //=============================================================================
@@ -490,7 +500,7 @@ LRESULT CALLBACK WndProc( HWND hWnd, UINT message,
 
 				if( active == WA_INACTIVE )
 				{
-					if (TheAudio)
+					if (TheAudio && !TheAudio->getAudioSettings()->m_playAudioInBackground)
 						TheAudio->muteAudio(AudioManager::MuteAudioReason_WindowFocus);
 				}
 				else
@@ -767,9 +777,10 @@ static Bool initializeAppWindows( HINSTANCE hInstance, Int nCmdShow, Bool runWin
 	return true;  // success
 
 }
+#endif // !SAGE_USE_SDL3
 
 // Necessary to allow memory managers and such to have useful critical sections
-static CriticalSection critSec1, critSec2, critSec3, critSec4, critSec5;
+static CriticalSection critSec1, critSec2, critSec3, critSec4;
 
 // UnHandledExceptionFilter ===================================================
 /** Handler for unhandled win32 exceptions. */
@@ -812,19 +823,11 @@ Int APIENTRY WinMain( HINSTANCE hInstance, HINSTANCE hPrevInstance,
 		TheUnicodeStringCriticalSection = &critSec2;
 		TheDmaCriticalSection = &critSec3;
 		TheMemoryPoolCriticalSection = &critSec4;
-		TheDebugLogCriticalSection = &critSec5;
 
 		// initialize the memory manager early
 		initMemoryManager();
 
-		/// @todo remove this force set of working directory later
-		Char buffer[ _MAX_PATH ];
-		GetModuleFileName( nullptr, buffer, sizeof( buffer ) );
-		if (Char *pEnd = strrchr(buffer, '\\'))
-		{
-			*pEnd = 0;
-		}
-		::SetCurrentDirectory(buffer);
+		CommandLine::parseCommandLineForStartup();
 
 
 		#ifdef RTS_DEBUG
@@ -841,21 +844,46 @@ Int APIENTRY WinMain( HINSTANCE hInstance, HINSTANCE hPrevInstance,
 	//	WWDebug_Install_Message_Handler(WWDebug_Message_Callback);
 	//	WWDebug_Install_Assert_Handler(WWAssert_Callback);
 
+#ifndef SAGE_USE_SDL3
  		// [SKB: Jun 24 2003 @ 1:50pm] :
 		// Force to be loaded from a file, not a resource so same exe can be used in germany and retail.
  		gLoadScreenBitmap = (HBITMAP)LoadImage(hInstance, "Install_Final.bmp",	IMAGE_BITMAP, 0, 0, LR_SHARED|LR_LOADFROMFILE);
-
-		CommandLine::parseCommandLineForStartup();
+#endif // !SAGE_USE_SDL3
 
 #ifdef RTS_ENABLE_CRASHDUMP
 		// Initialize minidump facilities - requires TheGlobalData so performed after parseCommandLineForStartup
-		MiniDumper::initMiniDumper(TheGlobalData->getPath_UserData());
+		MiniDumper::initMiniDumper(TheGlobalData->getPath_UserData().str(), 'G');
 #endif
 		// register windows class and create application window
+		if (!TheGlobalData->m_headless)
+		{
+			if (!TheGlobalData->getPath_UserData().isEmpty())
+			{
+				OptionPreferences prefs;
+				GeneralsX::Graphics::setConfiguredGraphicsDriver(prefs.getGraphicsDriver().str());
+			}
+			GeneralsX::Graphics::preInitGraphicsDriver();
+		}
+#ifdef SAGE_USE_SDL3
+		if (!TheGlobalData->m_headless)
+		{
+			GeneralsX::Platform::WindowInitConfig windowConfig;
+			windowConfig.title = "Command and Conquer Generals";
+			windowConfig.width = 1024;
+			windowConfig.height = 768;
+			windowConfig.win32Instance = hInstance;
+			windowConfig.win32IconResourceId = static_cast<uint16_t>(IDI_ApplicationIcon);
+			if (!GeneralsX::Platform::initializeWindow(windowConfig, reinterpret_cast<void **>(&ApplicationHWnd)))
+			{
+				return exitcode;
+			}
+		}
+#else
 		if(!TheGlobalData->m_headless && initializeAppWindows(hInstance, nCmdShow, TheGlobalData->m_windowed) == false)
 		{
 			return exitcode;
 		}
+#endif
 
 		// save our application instance for future use
 		ApplicationHInstance = hInstance;
@@ -889,6 +917,9 @@ Int APIENTRY WinMain( HINSTANCE hInstance, HINSTANCE hPrevInstance,
 			}
 
 			DEBUG_LOG(("Generals is already running...Bail!"));
+#ifdef SAGE_USE_SDL3
+			GeneralsX::Platform::shutdownWindow(reinterpret_cast<void **>(&ApplicationHWnd));
+#endif
 			delete TheVersion;
 			TheVersion = nullptr;
 			shutdownMemoryManager();
@@ -897,8 +928,19 @@ Int APIENTRY WinMain( HINSTANCE hInstance, HINSTANCE hPrevInstance,
 		DEBUG_LOG(("Create Generals Mutex okay."));
 		DEBUG_LOG(("CRC message is %d", GameMessage::MSG_LOGIC_CRC));
 
+		if (!TheGlobalData->m_headless)
+		{
+#ifdef SAGE_USE_SDL3
+			GeneralsX::Platform::showSplashScreen("Command and Conquer Generals");
+#endif
+		}
+
 		// run the game main loop
 		exitcode = GameMain();
+
+#ifdef SAGE_USE_SDL3
+		GeneralsX::Platform::shutdownWindow(reinterpret_cast<void **>(&ApplicationHWnd));
+#endif
 
 		delete TheVersion;
 		TheVersion = nullptr;
@@ -937,6 +979,9 @@ Int APIENTRY WinMain( HINSTANCE hInstance, HINSTANCE hPrevInstance,
 //=============================================================================
 GameEngine *CreateGameEngine()
 {
+#ifdef SAGE_USE_SDL3
+	return GeneralsX::Platform::createGameEngine();
+#else
 	Win32GameEngine *engine;
 
 	engine = NEW Win32GameEngine;
@@ -945,5 +990,5 @@ GameEngine *CreateGameEngine()
 	engine->setIsActive(isWinMainActive);
 
 	return engine;
-
+#endif
 }

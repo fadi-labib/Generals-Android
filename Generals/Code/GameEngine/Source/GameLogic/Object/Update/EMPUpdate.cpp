@@ -45,6 +45,8 @@
 #include "Common/KindOf.h"
 #include "GameClient/ParticleSys.h"
 
+#include <Utility/algorithm_adapter.h>
+
 
 
 
@@ -229,20 +231,30 @@ void EMPUpdate::doDisableAttack()
 				{
 					Real victimHeight = curVictim->getGeometryInfo().getMaxHeightAbovePosition();
 					Real victimFootprintArea = curVictim->getGeometryInfo().getFootprintArea();
-					Real victimVolume = victimFootprintArea * MIN(victimHeight, 10.0f);
+					Real victimVolume = victimFootprintArea * std::min(10.0f, victimHeight);
 
-					UnsignedInt emitterCount = MAX(15, REAL_TO_INT_CEIL(data->m_sparksPerCubicFoot * victimVolume));
+					UnsignedInt emitterCount = std::max(REAL_TO_INT_CEIL(data->m_sparksPerCubicFoot * victimVolume), 15L);
 
 					for (UnsignedInt e = 0 ; e < emitterCount; ++e)
 					{
+#if RETAIL_COMPATIBLE_CRC
+						// TheSuperHackers @fix The particle system is now decoupled from the logic crc
+						// and the side effects on the logic random seed values are preserved for retail compatibility.
+						{
+							Coord3D offs = {0,0,0};
+							curVictim->getGeometryInfo().makeRandomOffsetWithinFootprint( offs, LogicRandomValueClass() );
+							GameLogicRandomValue(3, victimHeight);
+							GameLogicRandomValue(1, 100);
+						}
+#endif
 
 						ParticleSystem *sys = TheParticleSystemManager->createParticleSystem(tmp);
 
 						if (sys)
 						{
 							Coord3D offs = {0,0,0};
-							curVictim->getGeometryInfo().makeRandomOffsetWithinFootprint( offs );
-							offs.z = GameLogicRandomValue(3, victimHeight);
+							curVictim->getGeometryInfo().makeRandomOffsetWithinFootprint( offs, ClientRandomValueClass() );
+							offs.z = GameClientRandomValue(3, victimHeight);
 
 							//This puts all the sparks within a quadrahemicycloid (rectangular dome) volume
 							//The same shape as a four cornered camping dome tent, for those with less Greek
@@ -258,8 +270,17 @@ void EMPUpdate::doDisableAttack()
 
 							sys->attachToObject(curVictim);
 							sys->setPosition( &offs );
-							sys->setSystemLifetime(MAX(0, data->m_disabledDuration - 30));
-							sys->setInitialDelay(GameLogicRandomValue(1,100));
+							// GeneralsX @feature Codex 26/11/2026 EMP particles retain their 30 Hz asset clock.
+							if (getSimulationRate() == 60)
+							{
+								const UnsignedInt duration = data->m_disabledDuration.atRate(BaseFps);
+								sys->setSystemLifetime(duration > BaseFps ? duration - BaseFps : 0);
+							}
+							else
+							{
+								sys->setSystemLifetime(std::max(data->m_disabledDuration - 30, 0U));
+							}
+							sys->setInitialDelay(GameClientRandomValue(1,100));
 						}
 					}
 				}

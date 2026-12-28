@@ -45,6 +45,8 @@
 
 #pragma once
 
+#include "Common/SimulationValue.h"
+
 //-----------------------------------------------------------------------------
 // SYSTEM INCLUDES ////////////////////////////////////////////////////////////
 //-----------------------------------------------------------------------------
@@ -71,7 +73,7 @@ struct upgradePair
 class AutoDepositUpdateModuleData : public UpdateModuleData
 {
 public:
-	UnsignedInt m_depositFrame;
+	SimulationFrameValue<UnsignedInt> m_depositFrame;
 	Int m_depositAmount;
 	Int m_initialCaptureBonus;
 
@@ -90,7 +92,7 @@ public:
 			{ "DepositTiming",					INI::parseDurationUnsignedInt,		nullptr, offsetof( AutoDepositUpdateModuleData, m_depositFrame ) },
 			{ "DepositAmount",					INI::parseInt,		nullptr, offsetof( AutoDepositUpdateModuleData, m_depositAmount ) },
 			{ "InitialCaptureBonus",		INI::parseInt,		nullptr, offsetof( AutoDepositUpdateModuleData, m_initialCaptureBonus ) },
-			{ 0, 0, 0, 0 }
+			{ nullptr, nullptr, nullptr, 0 }
 		};
     p.add(dataFieldParse);
 	}

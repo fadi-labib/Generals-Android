@@ -1,126 +1,159 @@
 {
   "repo_notes": [
     {
-      "content": "GeneralsX is a community-driven cross-platform port of Command & Conquer: Generals Zero Hour (2003), targeting Linux, macOS, and Windows under a single codebase. The primary target is GeneralsXZH (Zero Hour expansion in GeneralsMD/), with GeneralsX (base game in Generals/) as secondary. Both share a large C++ engine (~500k+ LOC) originally built for Windows with VC6/DirectX8/Miles Sound System. The cross-platform strategy uses SDL3 (windowing/input), DXVK (DirectX 8→Vulkan graphics on all platforms), OpenAL (audio replacing Miles Sound System), and 64-bit native architecture, while preserving retail compatibility and legacy Windows builds.",
+      "content": "GeneralsX is a community-driven cross-platform port of Command & Conquer: Generals and Zero Hour (2003) for Windows 64-bit, Linux, macOS (ARM64), and WebAssembly (WebGPU/WebGL2), modernizing a legacy Windows DirectX 8 + Miles Sound + Bink codebase to a modern stack (SDL3 + modular Graphics/Audio/Video drivers + 64-bit native). The primary target is GeneralsXZH (Zero Hour in GeneralsMD/), with GeneralsX (base game in Generals/) as secondary, plus the cross-platform Qt 6 map editor WorldBuilderX (Core/Tools/MapEditor/). The codebase (~500k+ LOC) preserves retail gameplay, mods, replays, and simulation determinism while modernizing the platform layer.",
       "author": "GeneralsX Team"
     },
     {
-      "content": "Three reference repositories guide the port: (1) TheSuperHackers (upstream Windows baseline, stable VC6 builds), (2) fighter19's DXVK port (references/fighter19-dxvk-port/ — primary graphics/platform reference, fully functional on Linux), (3) jmarshall's modern port (references/jmarshall-win64-modern/ — primary audio/OpenAL reference, Generals-only). Platform-specific code must be isolated to Core/GameEngineDevice/ and Core/Libraries/Source/Platform/. Never put platform-specific code inside gameplay logic (GameLogic/). SDL3 is the unified platform layer — no native POSIX, Win32, or Cocoa calls in game code.",
+      "content": "Modular architecture and strict platform isolation: GeneralsX-owned subsystems live under Core/GeneralsX/ (Drivers/{Graphics,Audio,Video}/, Platform/, CompatLib/, AI/, Online/, UI/, Services/UpdateChecker/, Diagnostics/DeepCRC/). All platform-specific code must reside in Core/GeneralsX/, Core/GameEngineDevice/, and Core/Libraries/Source/Platform/. Direct Win32, Cocoa, X11, unabstracted POSIX, or raw <SDL3/SDL.h> calls are forbidden in game simulation logic (GameLogic/) and WW3D2. SDL3 is isolated behind the public facade in Core/GeneralsX/Platform/Include/Platform/.",
       "author": "GeneralsX Team"
     },
     {
-      "content": "Build system uses CMake with multiple presets. Legacy Windows (maintenance only): 'vc6' (Visual Studio 6, 32-bit, DirectX 8 + Miles), 'win32' (MSVC 2022, experimental upstream path). Cross-platform releases: 'linux64-deploy' (Linux native ELF, primary), 'linux64-testing' (Linux debug), 'macos-vulkan' (macOS ARM64, active release), 'mingw-w64-i686' (MinGW-w64 cross-compile, current active Windows pipeline), 'windows64-deploy' (planned MinGW-w64 x86_64, tracked in issue #29). Development uses feature branches per platform or topic area, merged to main as they stabilize. Scripts are organized under scripts/build/, scripts/env/, scripts/qa/, scripts/tooling/. Build logs go to logs/. DXVK source of truth is the fork branch generalsx-macos-v2.6 in references/fadi-labib-dxvk; fixes must be committed there and consumed from the tracked remote branch — never patch build/_deps/ directly.",
+      "content": "Modular graphics stack (Core/GeneralsX/Drivers/Graphics/): DXVK is no longer the sole or default graphics backend. Cross-platform rendering sits behind GraphicsDriverDescriptor, IGfxBackend, and D3D8Frontend (core_gfx_d3d8_frontend), with runtime selection via -graphicsDriver <id>, GENERALSX_GRAPHICS_DRIVER, Options.ini, or the tabbed GeneralsXMenu UI and automatic fallback. Default per-OS priority matrices: D3D11 > D3D8To9 on Windows x64, Vulkan 1.1+ > DXVK > OpenGL 3.3 Core on Linux, Metal > DXVK on macOS, WebGPU > WebGL2 on Emscripten, plus D3D8Native (legacy Win32) and Null (headless). Game code and WW3D2 must never include backend headers or branch on #ifdef SAGE_GFX_*. DXVK (fallback on Linux/macOS) tracks the fork branch generalsx-macos-v2.6 in generalsx-dxvk.",
       "author": "GeneralsX Team"
     },
     {
-      "content": "Platform release status: Linux (active release — DXVK graphics working, OpenAL audio working), macOS ARM64 (active release — DXVK + MoltenVK + SDL3 + OpenAL), Windows MinGW-w64 (backlog — tracked in issue #29). Documentation structure: docs/DEV_BLOG/ (monthly diaries, newest-first), docs/WORKDIR/planning/ (strategic documents), docs/WORKDIR/lessons/ (lessons learned), docs/WORKDIR/reports/ (session reports), docs/WORKDIR/support/ (technical discoveries), docs/WORKDIR/audit/ (audit records). Every user-facing code change needs a GeneralsX annotation comment: // GeneralsX @keyword author DD/MM/YYYY Description.",
+      "content": "Modular audio, video, and AI subsystems: Audio backends live under Core/GeneralsX/Drivers/Audio/ (Miniaudio/, OpenAL/, Null/) behind AudioManager, IAudioStream, and AudioDriverDescriptor. MiniAudio is the sole primary/default audio backend across all active presets (win64, linux64-deploy, macos-vulkan, webgpu, webgl2 use SAGE_USE_MINIAUDIO=ON and SAGE_USE_OPENAL=OFF); OpenAL is legacy/deprecated and is not a dependency of active builds; MilesAudioDevice remains only for legacy Win32. Video playback lives under Core/GeneralsX/Drivers/Video/ behind VideoDriverFactory (FFmpeg is primary; Bink is legacy Win32). Custom AI strategies, including Maverick Army AI, live under Core/GeneralsX/AI/ behind IAIStrategy and AIStrategyDescriptor using INTERFACE CMake targets so retail AI paths remain untouched.",
       "author": "GeneralsX Team"
     },
     {
-      "content": "Core shared engine lives under Core/: GameEngine/ (logic, audio, rendering abstractions), GameEngineDevice/ (platform-specific device implementations — DX8 legacy, DXVK cross-platform target), Libraries/ (utilities: WWVegas, math, containers, STLPort for VC6). The cmake/ directory contains modular cmake scripts: dx8.cmake (renderer), miles.cmake (audio legacy), openal.cmake (OpenAL audio), sdl3.cmake (SDL3 windowing), mingw.cmake (cross-compilation), config.cmake / config-build.cmake (build options), FindFFmpeg.cmake (video), toolchains/ for platform-specific toolchain files. Dependency management uses vcpkg (vcpkg.json). The unified technology stack is DXVK (graphics) + SDL3 (windowing/input) + OpenAL (audio) on all three platforms.",
+      "content": "Multiplayer strategy: The legacy GameSpy online backend is discontinued and superseded by Next-Gen Multiplayer (NGMP / GeneralsOnline). Singleplayer campaigns, Skirmish (vs AI), and LAN multiplayer must remain fully functional; GameSpy online compatibility is not required and must not block NGMP work. Active Zero Hour-only client integration lives under Core/GeneralsX/Online/ (OnlineLifecycle.h and NGMP/), with protocol reference repositories in ../references/GameClient and ../references/GameServer.",
+      "author": "GeneralsX Team"
+    },
+    {
+      "content": "Cross-platform determinism across Windows x64, Linux x86_64, and macOS ARM64 is critical to prevent sync crashes (desyncs). Key rules: (1) Route GameLogic and shared simulation math through deterministic WWMath/gamemath wrappers while keeping CRT math in client rendering/UI; (2) Wrap GameLogic::update(), audio callbacks, and mouse picking with ScopedFPUGuard; (3) Guard potentially zero divisions with WWMath::Div_Safe and canonicalize NaN bit patterns in CRCs; (4) Disable FMA contraction (-ffp-contract=off / /fp:precise); (5) Support configurable 30/60 Hz simulation with cross-rate replay playback; (6) Diagnose desyncs with Core/GeneralsX/Diagnostics/DeepCRC/ and scripts/qa/parse_deep_crc.py.",
+      "author": "GeneralsX Team"
+    },
+    {
+      "content": "Build system uses CMake with presets defined in CMakePresets.json. Active release presets are 'win64' ('win64-debug' for Debug), 'linux64-deploy', 'macos-vulkan', 'webgpu', and 'webgl2'. Exploratory Windows cross-compilation uses 'mingw-w64-i686' (issue #29); legacy presets include 'vc6', 'win32', 'linux64-openal', and 'macos-openal'. Modular CMake files live in cmake/, and automation scripts are organized under scripts/build/, scripts/env/, scripts/qa/, and scripts/tooling/.",
       "author": "GeneralsX Team"
     }
   ],
   "pages": [
     {
       "title": "Project Overview",
-      "purpose": "High-level overview of GeneralsX: goals, scope, strategy, platform targets, and relationship between the three reference repositories (TheSuperHackers, fighter19, jmarshall). Cover non-negotiable constraints (retail compatibility, platform isolation, single codebase). Linux and macOS are active releases; Windows MinGW-w64 is in the backlog (issue #29).",
+      "purpose": "High-level overview of GeneralsX: vision, scope, active platform targets (Windows x64, Linux, macOS ARM64, WebAssembly WebGPU/WebGL2), primary deliverables (GeneralsXZH, GeneralsX, WorldBuilderX), non-negotiable architectural constraints (retail compatibility, platform isolation, single codebase, determinism), and active development priorities.",
       "parent": null
     },
     {
       "title": "Repository Structure",
-      "purpose": "Document the top-level directory layout: GeneralsMD/ (Zero Hour, primary), Generals/ (base game, secondary), Core/ (shared engine), Dependencies/ (external SDKs), references/ (fighter19, jmarshall, thesuperhackers, fbraz3-dxvk, generals-online-client), cmake/ (modular CMake scripts), scripts/ (organized build/env/qa/tooling), resources/ (Docker, DXVK runtime, git info, Visual Studio assets), flatpak/ (Flatpak manifests and metadata), assets/, docs/, build/. Explain what belongs in each folder and the platform isolation rules.",
+      "purpose": "Document the top-level directory layout: GeneralsMD/ (Zero Hour, primary), Generals/ (base game, secondary), Core/ (shared engine, Core/GeneralsX/ modular subsystems, Core/Tools/MapEditor/ WorldBuilderX), web/ (Vite/TypeScript browser frontend for WASM), cmake/ (modular build scripts), scripts/ (build, env, QA, tooling), flatpak/, Patches/ (SagePatch), resources/, assets/, Tests/, Benchmarks/, docs/, and workspace references (../references/: GameClient, GameServer).",
       "parent": "Project Overview"
     },
     {
       "title": "Build System & Presets",
-      "purpose": "Document CMakePresets.json and all build presets: legacy maintenance-only (vc6, win32), cross-platform releases (linux64-deploy, linux64-testing, macos-vulkan, mingw-w64-i686, mingw-w64-i686-debug, mingw-w64-i686-profile, windows64-deploy planned). Explain the cmake/ modular scripts (dx8.cmake, miles.cmake, sdl3.cmake, openal.cmake, mingw.cmake). Cover Docker-based build workflow for Linux, native builds for Linux/macOS, MinGW cross-builds, and the feature-branch merge strategy.",
+      "purpose": "Document CMakePresets.json and presets: active targets (win64, win64-debug, linux64-deploy, macos-vulkan, webgpu, webgl2), exploratory mingw-w64-i686, and legacy targets (vc6, win32, linux64-openal, macos-openal). Explain modular cmake/ modules (graphics-options.cmake, dxvk.cmake, d3d8-headers.cmake, dx8.cmake, sdl3.cmake, miniaudio.cmake, openal.cmake [legacy], ngmp.cmake, gamemath.cmake, emscripten.cmake, webgpu.cmake, webgl.cmake, FindFFmpeg.cmake), vcpkg overlays, and Docker build workflows.",
       "parent": "Project Overview"
     },
     {
-      "title": "Scripts Reference",
-      "purpose": "Document the organized scripts/ layout: scripts/build/linux/ (docker-configure-linux.sh, docker-build-linux-zh.sh, docker-build-mingw-zh.sh, deploy-linux-zh.sh, run-linux-zh.sh, bundle-linux-zh.sh, build-linux-appimage-zh.sh, build-linux-flatpak.sh), scripts/build/macos/ (build-macos-zh.sh, deploy-macos-zh.sh, run-macos-zh.sh, bundle-macos-zh.sh), scripts/env/docker/ (docker-build-images.sh), scripts/env/cache/ (ccache/sccache setup), scripts/qa/smoke/ (docker-smoke-test-zh.sh), scripts/tooling/cpp/maintenance/ (fixIncludesCase.sh, fix_*.py), scripts/legacy/compat/ (deprecated shims).",
+      "title": "Scripts & Tooling Reference",
+      "purpose": "Reference guide for scripts/: scripts/build/linux/ (docker-configure-linux.sh, docker-build-linux-zh.sh, docker-build-linux-generals.sh, docker-build-linux-worldbuilder.sh, build-linux-flatpak.sh, build-linux-appimage-zh.sh, deploy-linux-zh.sh), scripts/build/macos/ (build-macos-zh.sh, deploy-macos-zh.sh, bundle-macos-zh.sh, bundle-macos-worldbuilder.sh), scripts/build/windows/ (build-windows-zh.ps1, deploy-windows-zh.ps1), scripts/build/wasm/ (docker-build-wasm.sh), scripts/env/ (setup-assets.sh, setup-fonts.sh, docker/docker-build-images.sh), scripts/qa/ (smoke/docker-smoke-test-zh.sh, smoke/run-wasm-replay.mjs, smoke/serve-webgpu.py, sync/run-determinism-harness.sh, parse_deep_crc.py), and scripts/tooling/ (generate_windows_icons.py, build_big.py, cpp/maintenance/fixIncludesCase.sh).",
       "parent": "Build System & Presets"
     },
     {
       "title": "Core Engine Architecture",
-      "purpose": "Document Core/ shared libraries: GameEngine/ (game logic, audio abstraction, rendering abstraction), GameEngineDevice/ (platform rendering device — DX8 implementation and DXVK target), Libraries/ (WWVegas, math, containers, STLPort for VC6 compatibility). Map the major subsystems and their interdependencies.",
+      "purpose": "Document Core/ shared libraries: GameEngine/ (simulation loop, subsystems, audio/video contracts), GameEngineDevice/ (W3D rendering device and legacy OS adapters), Libraries/ (WWVegas, deterministic WWMath/gamemath, Platform/ helpers, STLPort compatibility), and the modular Core/GeneralsX/ subsystem layer.",
       "parent": null
     },
     {
-      "title": "Rendering Device Layer",
-      "purpose": "Document Core/GameEngineDevice/: current DirectX8 implementation, entry points, device initialization, and how the W3D renderer is structured. This is the primary integration point for DXVK. Reference fighter19's changes in references/fighter19-dxvk-port/GeneralsMD/Code/GameEngineDevice/ as the porting target.",
+      "title": "Platform Abstraction & CompatLib",
+      "purpose": "Document Core/GeneralsX/Platform/ (SDL3 facade headers PlatformOS.h, PlatformWindow.h, PlatformInput.h with zero <SDL3/SDL.h> leaks, canonical TheSDL3Window in SDL3Window.cpp, SDL3 splash screen, SDL3EmscriptenBridge.cpp), Core/GeneralsX/CompatLib/ (single source of truth for windows_compat.h and d3dx8 shims, corei_gx_compatlib_headers Windows SDK isolation), Core/GameEngineDevice/, and Core/Libraries/Source/Platform/.",
       "parent": "Core Engine Architecture"
     },
     {
-      "title": "Audio System",
-      "purpose": "Document the current Miles Sound System integration: where it initializes, how it interfaces with the game engine (Core/GameEngine/Audio/). Document jmarshall's OpenAL implementation in references/jmarshall-win64-modern/Code/Audio/ as the cross-platform replacement target. Highlight Zero Hour-specific audio hooks that differ from base Generals.",
+      "title": "Modular Graphics Drivers & Rendering",
+      "purpose": "Document the W3D rendering engine (WW3D2) and the modular graphics driver architecture under Core/GeneralsX/Drivers/Graphics/: GraphicsDriverDescriptor registry, IGfxBackend RHI contract, shared D3D8Frontend (core_gfx_d3d8_frontend dual canonical and GPU fixed-function paths, D3D8ShaderIR vs_1_1/ps_1_1 parser), GpuSelection ranking, runtime selection precedence and auto-fallback, and all backends (D3D11, Metal, Vulkan 1.1+ with embedded SPIR-V, DXVK fork generalsx-dxvk branch generalsx-macos-v2.6, OpenGL 3.3 Core, D3D8To9, WebGPU, WebGL2, D3D8Native, and Null).",
       "parent": "Core Engine Architecture"
     },
     {
-      "title": "Platform Abstraction Layer",
-      "purpose": "Document Core/Libraries/Source/Platform/: the cross-platform compatibility utilities, filesystem abstractions, threading primitives, and Windows API wrappers. Explain the platform isolation rules, compiler guards (#ifdef BUILD_WITH_DXVK, #ifndef _WIN32), and the SDL3-as-unified-platform-layer principle (no native POSIX, Win32, or Cocoa calls in game code).",
+      "title": "Audio Subsystem (Modular Drivers & MiniAudio)",
+      "purpose": "Document Core/GeneralsX/Drivers/Audio/ replacing legacy Miles Sound System: AudioManager, backend-agnostic IAudioStream, static AudioDriverDescriptor registry, driver selection precedence, INTERFACE CMake target pattern for dual-game compilation, primary MiniAudio backend, legacy OpenAL backend, headless Null driver, Win32 MilesAudioDevice fallback, 3D audio, and ScopedFPUGuard isolation.",
       "parent": "Core Engine Architecture"
+    },
+    {
+      "title": "Video Subsystem (Modular Drivers & FFmpeg)",
+      "purpose": "Document Core/GeneralsX/Drivers/Video/ replacing legacy Bink Video: VideoDriver.h and VideoDriverFactory.cpp dispatching to FFmpegVideoPlayer/FFmpegFile (integrating with AudioManager::getVideoAudioStream() / IAudioStream), legacy Win32 BinkVideoPlayer (Core/GameEngineDevice/Source/VideoDevice/Bink/), and NullVideoPlayer for intro cinematics and campaign cutscenes.",
+      "parent": "Core Engine Architecture"
+    },
+    {
+      "title": "Modular AI Strategies & Maverick AI",
+      "purpose": "Document Core/GeneralsX/AI/: IAIStrategy interface, AIStrategyDescriptor registry, AIStrategyFactory, AIInfluenceMap, INTERFACE CMake dual-game compilation, and MaverickAIStrategy (Maverick Army AI tactics, economy, combined-arms micro, cooperative/Skirmish/LAN/Online/General's Challenge integration). Cover retail AI CRC parity (m_aiStrategy == nullptr), savegame xfer compatibility, and stable SlotState/wireCode serialization.",
+      "parent": "Core Engine Architecture"
+    },
+    {
+      "title": "Next-Gen Multiplayer (NGMP / GeneralsOnline)",
+      "purpose": "Document the Zero Hour-only Next-Gen Multiplayer (NGMP / GeneralsOnline) client integration under Core/GeneralsX/Online/ (OnlineLifecycle.h and NGMP/). Explain REST API conventions (NGMP::GetAPIEndpoint with /env/dev/contract/1/ prefix, Bearer JWT auth), WebSocket routing via integer msg_id, room registration (msg_id: 3), heartbeats (msg_id: 8), main-thread UI queue separation, P2P network mesh/transport, and workspace reference repositories (../references/GameClient, ../references/GameServer).",
+      "parent": "Core Engine Architecture"
+    },
+    {
+      "title": "GeneralsX Shared UI, Services & Diagnostics",
+      "purpose": "Document shared utility subsystems under Core/GeneralsX/: Core/GeneralsX/UI/ (unified tabbed GeneralsXMenu.cpp for graphics driver, audio driver, and simulation settings across both games), Core/GeneralsX/Services/UpdateChecker/ (optional SAGE_UPDATE_CHECK update checker and notification service via libcurl), and Core/GeneralsX/Diagnostics/DeepCRC/ (XferDeepCRC and DeepCRCDumper binary state recorder controlled by RTS_BUILD_OPTION_DEEP_CRC).",
+      "parent": "Core Engine Architecture"
+    },
+    {
+      "title": "Cross-Platform Determinism & Anti-Desync",
+      "purpose": "Comprehensive guide to simulation determinism across Windows x64, Linux x86_64, and macOS ARM64: deterministic WWMath/gamemath replacements in GameLogic vs CRT math in rendering/UI, ScopedFPUGuard around logic updates/audio/mouse picking, WWMath::Div_Safe and canonical NaN hashing for CRCs, stable sorting in simulation (PartitionSolver), disabling FMA contraction (-ffp-contract=off / /fp:precise), 30/60 Hz simulation and cross-rate replay playback, and DeepCRC forensics (scripts/qa/parse_deep_crc.py, scripts/qa/sync/run-determinism-harness.sh).",
+      "parent": null
     },
     {
       "title": "Cross-Platform Port Strategy",
-      "purpose": "Document the cross-platform port approach targeting Linux, macOS, and Windows under a single codebase: SDL3 (windowing/input), DXVK (DirectX 8→Vulkan on all platforms), OpenAL (audio), 64-bit native. Cover the feature-branch merge strategy, the unified technology stack, DXVK fork source-of-truth policy (references/fadi-labib-dxvk, branch generalsx-macos-v2.6), CompatLib pre-guards in windows_compat.h, and reference repositories (fighter19 for graphics, jmarshall for audio).",
+      "purpose": "Architectural strategy for porting the legacy 32-bit DirectX 8 Windows game to modern 64-bit Windows, Linux, macOS, and 32-bit WebAssembly: SDL3 platform facade, modular Graphics/Audio/Video drivers, single codebase maintainability, and strict separation between platform abstractions and deterministic game simulation.",
       "parent": null
     },
     {
-      "title": "DXVK Integration",
-      "purpose": "Document the DXVK DirectX8→Vulkan integration (cross-platform): DXVK source-of-truth policy (fork branch generalsx-macos-v2.6 in references/fadi-labib-dxvk, consumed via CMake FetchContent tracking the remote branch), pre-guard compatibility shims in GeneralsMD/Code/CompatLib/Include/windows_compat.h, SDL3 windowing hooks, and the device wrapper pattern from fighter19's reference. DXVK works on Linux (native Vulkan), macOS (via MoltenVK), and Windows (native Vulkan). Cover cmake/dx8.cmake, SAGE_DXVK_USE_LOCAL_FORK flag, and the rule to never patch build/_deps/ directly.",
-      "parent": "Cross-Platform Port Strategy"
-    },
-    {
-      "title": "OpenAL Audio Integration",
-      "purpose": "Document the Miles Sound System → OpenAL replacement (cross-platform): API compatibility layer design, audio format conversion, Zero Hour-specific adaptation notes from jmarshall's Generals-only implementation, and the USE_OPENAL vs USE_MILES compile flag strategy. OpenAL runs on all three target platforms.",
+      "title": "Windows 64-bit Platform",
+      "purpose": "Document the active primary modern Windows x64 platform (win64 and win64-debug presets, superseding win32 and the historical windows64-deploy backlog): MSVC x64 + vcpkg, SDL3, MiniAudio (default; OpenAL disabled), FFmpeg, NGMP, native D3D11 primary and D3D8To9 fallback graphics drivers, PowerShell build/deploy scripts (scripts/build/windows/), multi-resolution executable icon generation (scripts/tooling/generate_windows_icons.py), and exploratory MinGW-w64 cross-compilation (mingw-w64-i686, issue #29).",
       "parent": "Cross-Platform Port Strategy"
     },
     {
       "title": "Linux Platform",
-      "purpose": "Document Linux-specific build, deploy, and run details: linux64-deploy preset, Docker-based builds via scripts/build/linux/, native GCC/Clang builds, scripts/build/linux/deploy-linux-zh.sh, scripts/build/linux/run-linux-zh.sh, scripts/qa/smoke/docker-smoke-test-zh.sh, Vulkan driver requirements, case-sensitive filesystem (use scripts/tooling/cpp/maintenance/fixIncludesCase.sh), CompatLib (windows_compat.h). Active release on main — DXVK graphics and OpenAL audio working.",
+      "purpose": "Document Linux build, packaging, and execution: linux64-deploy preset (MiniAudio default; OpenAL legacy), native Vulkan 1.1+ primary with DXVK and OpenGL 3.3 Core fallbacks, Docker builds, native compilation, Flatpak (flatpak/ manifests for GeneralsX, GeneralsXZH, WorldBuilderX; build-linux-flatpak.sh) and AppImage packaging, asset installation (scripts/env/setup-assets.sh), case-sensitive include hygiene (scripts/tooling/cpp/maintenance/fixIncludesCase.sh), and smoke testing.",
       "parent": "Cross-Platform Port Strategy"
     },
     {
       "title": "macOS Platform",
-      "purpose": "Document macOS-specific build, deploy, and run details: macos-vulkan preset (ARM64 Apple Silicon, macOS 15.0+), DXVK + MoltenVK (DX8→Vulkan→Metal chain), SDL3, OpenAL, scripts/build/macos/ workflow. Covers Rosetta2+Meson adversarial issue (use cmake/meson-arm64-native.ini), LunarG Vulkan SDK requirement, SAGE_DXVK_USE_LOCAL_FORK flag, universal binary plans (arm64+x86_64). Active release on main.",
+      "purpose": "Document macOS Apple Silicon (ARM64) support: macos-vulkan preset with native Metal primary graphics backend (DXVK + MoltenVK as fallback) and MiniAudio audio backend (OpenAL Soft is legacy/deprecated via macos-openal), native Meson configuration (cmake/meson-arm64-native.ini), Vulkan SDK/MoltenVK requirements for DXVK fallback, and .app bundle packaging for GeneralsX, GeneralsXZH, and WorldBuilderX (scripts/build/macos/bundle-macos-*.sh).",
       "parent": "Cross-Platform Port Strategy"
     },
     {
-      "title": "Windows Modern Platform",
-      "purpose": "Document the modern Windows build (backlog, issue #29): MinGW-w64 as the primary toolchain for SDL3 + DXVK + OpenAL + FFmpeg. Current presets: mingw-w64-i686 (active cross-build via Docker), windows64-deploy (planned x86_64). Legacy vc6/win32 presets remain for maintenance/compatibility only. Covers Docker-based cross-builds from Linux/macOS, Vulkan requirements on Windows, and acceptance criteria tracked in issue #29.",
+      "title": "WebAssembly Platform (WebGPU & WebGL2)",
+      "purpose": "Document the Emscripten 32-bit WebAssembly browser port (webgpu and webgl2 presets targeting Zero Hour / z_generals): Core/GeneralsX/Drivers/Graphics/{WebGPU,WebGL}/ backends, SDL3EmscriptenBridge.cpp, the Vite + TypeScript browser frontend and nginx/Docker config under web/, Dockerized WASM builds (scripts/build/wasm/docker-build-wasm.sh), and automated browser smoke/replay testing (scripts/qa/smoke/run-wasm-replay.mjs, serve-webgpu.py).",
       "parent": "Cross-Platform Port Strategy"
     },
     {
       "title": "Reference Repositories",
-      "purpose": "Document the reference repositories under references/: fighter19-dxvk-port/ (DXVK/SDL3, full ZH coverage, primary graphics/platform reference), jmarshall-win64-modern/ (OpenAL/Win64, Generals-only, primary audio reference), thesuperhackers-main/ (upstream Windows baseline for sync), fbraz3-dxvk/ (DXVK fork source of truth, branch generalsx-macos-v2.6), generals-online-client/ (GeneralsOnline multiplayer client, far-future compatibility target). Explain what to use each reference for and adaptation notes for cross-platform work.",
+      "purpose": "Document internal and external reference codebases: workspace references in ../references/ (GameClient, GameServer) and upstream/historical references (TheSuperHackers upstream baseline, fighter19-dxvk-port for DXVK/SDL3, jmarshall-win64-modern for legacy OpenAL/Win64).",
       "parent": "Cross-Platform Port Strategy"
     },
     {
       "title": "Zero Hour (GeneralsMD)",
-      "purpose": "Document GeneralsMD/ structure: Code/ subdirectories (GameEngine/, GameEngineDevice/, Main/WinMain.cpp entry point), Run/ game data layout, CMakeLists.txt targets. Highlight Zero Hour-specific features that differ from base Generals and require special attention during the port.",
+      "purpose": "Document GeneralsMD/ structure: primary development target GeneralsXZH (z_generals, z_gameengine, z_gameenginedevice), WinMain.cpp and SDL3Main.cpp entry points, expansion-specific game logic, NGMP online integration, run-time data layout, and CMake target configuration.",
       "parent": null
     },
     {
       "title": "Generals Base Game",
-      "purpose": "Document Generals/ structure: Code/ subdirectories, Run/ layout, CMakeLists.txt targets, and its relationship to Zero Hour. Explain the backporting policy: only platform/backend changes are backported from ZH to Generals, never expansion-specific logic.",
+      "purpose": "Document Generals/ structure: secondary development target GeneralsX (g_generals), WinMain.cpp and SDL3Main.cpp entry points, automatic shared Core/GeneralsX/ subsystem coverage, and the backporting policy (bugfixes and shared platform/Core improvements are backported from Zero Hour; expansion-specific game logic and NGMP are excluded).",
       "parent": null
     },
     {
-      "title": "Windows Build Compatibility",
-      "purpose": "Document the Windows VC6 and Win32 (MSVC 2022) build requirements: STLPort usage for VC6 (stlport.diff), manual memory management conventions (delete/delete[]), replay compatibility requirements (determinism, RTS_BUILD_OPTION_DEBUG=OFF), and the merge workflow with TheSuperHackers upstream.",
+      "title": "WorldBuilderX (Map Editor)",
+      "purpose": "Document the cross-platform Qt 6 map editor under Core/Tools/MapEditor/: game-engine-free MapEditorModel, MapEditorCore, MapTool CLI, and MapEditorTests; Qt 6 GUI executable WorldBuilderX dynamically loading libMapEditorEngine via QLibrary; and Linux Docker/Flatpak (com.fbraz3.WorldBuilderX.yml) and macOS .app bundle packaging.",
       "parent": null
     },
     {
-      "title": "Development Workflow",
-      "purpose": "Document the day-to-day development process: upstream merge from TheSuperHackers, code annotation convention (// GeneralsX @keyword author DD/MM/YYYY Description), documentation update requirement before commits (DEV_BLOG diary), lessons-learned workflow in docs/WORKDIR/lessons/, and VS Code tasks.",
+      "title": "Legacy Windows & Upstream Compatibility",
+      "purpose": "Document legacy Windows build targets (vc6, win32) for upstream alignment with TheSuperHackers: stlport.diff, manual memory management (delete/delete[]), retail replay compatibility rules (RTS_BUILD_OPTION_DEBUG=OFF), and upstream merge conflict resolution strategies.",
       "parent": null
     },
     {
-      "title": "Documentation Structure",
-      "purpose": "Document docs/ layout: DEV_BLOG/ (monthly diaries, newest-first format), WORKDIR/planning/ (strategic documents and roadmaps), WORKDIR/reports/ (session reports), WORKDIR/support/ (technical discoveries), WORKDIR/audit/ (audit and verification), WORKDIR/lessons/ (lessons learned for future sessions), ETC/ (reference/historical materials), KNOWN_ISSUES/. Active work goes to WORKDIR/; diary-only entries go to DEV_BLOG/; issues are tracked in GitHub, not markdown files.",
-      "parent": "Development Workflow"
+      "title": "Development Workflow & Standards",
+      "purpose": "Document day-to-day engineering practices: GeneralsX code annotation conventions (// GeneralsX @keyword author DD/MM/YYYY Description), Conventional Commits without '@' in the subject line, GitHub PR/issue formatting (--body-file, avoiding accidental #N cross-links), release console logging (fprintf(stderr) + fflush), and scoped .github/instructions/ rules.",
+      "parent": null
+    },
+    {
+      "title": "Documentation Architecture",
+      "purpose": "Document docs/ hierarchy: monthly worklog diaries in docs/WORKLOG/YYYY-MM-DIARY.md (with standard AI disclosure note), active work notes in docs/WORKDIR/ (phases, planning, reports, support, audit, lessons), and user documentation hosted in the GitHub Wiki with redirection stubs in docs/HOWTO/.",
+      "parent": "Development Workflow & Standards"
     }
   ]
 }

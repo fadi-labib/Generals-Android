@@ -87,20 +87,6 @@ typedef struct tConnInfoStruct {
 	unsigned short RemotePort;
 } ConnInfoStruct;
 
-/***********************************************************************************************
- * Get_Local_Chat_Connection_Address -- Which address are we using to talk to the chat server? *
- *                                                                                             *
- *                                                                                             *
- *                                                                                             *
- * INPUT:    Ptr to address to return local address                                            *                                                                                             *
- *                                                                                             *
- * OUTPUT:   True if success                                                                   *
- *                                                                                             *
- * WARNINGS: None                                                                              *
- *                                                                                             *
- * HISTORY:                                                                                    *
- *   10/27/00 3:24PM ST : Created                                                              *
- *=============================================================================================*/
 Bool GetLocalChatConnectionAddress(AsciiString serverName, UnsignedShort serverPort, UnsignedInt& localIP)
 {
 // GeneralsX @build BenderAI 13/02/2026 SNMP network diagnostics not needed on Linux (GameSpy online services dead 2013)
@@ -607,9 +593,7 @@ AsciiString GameSpyStagingRoom::generateGameSpyGameResultsPacket()
 	Int lastTeamAtGameEnd = -1;
 	for (i=0; i<MAX_SLOTS; ++i)
 	{
-		AsciiString playerName;
-		playerName.format("player%d", i);
-		Player *p = ThePlayerList->findPlayerWithNameKey(NAMEKEY(playerName));
+		Player *p = ThePlayerList->getPlayerFromSlotIndex(i);
 		if (p)
 		{
 			++numHumans;
@@ -653,9 +637,7 @@ AsciiString GameSpyStagingRoom::generateGameSpyGameResultsPacket()
 	Int playerID = 0;
 	for (i=0; i<MAX_SLOTS; ++i)
 	{
-		AsciiString playerName;
-		playerName.format("player%d", i);
-		Player *p = ThePlayerList->findPlayerWithNameKey(NAMEKEY(playerName));
+		Player *p = ThePlayerList->getPlayerFromSlotIndex(i);
 		if (p)
 		{
 			GameSpyGameSlot *slot = &(m_GameSpySlot[i]);
@@ -701,9 +683,7 @@ AsciiString GameSpyStagingRoom::generateLadderGameResultsPacket()
 	Player* p[MAX_SLOTS];
 	for (i=0; i<MAX_SLOTS; ++i)
 	{
-		AsciiString playerName;
-		playerName.format("player%d", i);
-		p[i] = ThePlayerList->findPlayerWithNameKey(NAMEKEY(playerName));
+		p[i] = ThePlayerList->getPlayerFromSlotIndex(i);
 		if (p[i])
 		{
 			++numPlayers;
@@ -737,8 +717,6 @@ AsciiString GameSpyStagingRoom::generateLadderGameResultsPacket()
 	Int playerID = 0;
 	for (i=0; i<MAX_SLOTS; ++i)
 	{
-		AsciiString playerName;
-		playerName.format("player%d", i);
 		if (p[i])
 		{
 			GameSpyGameSlot *slot = &(m_GameSpySlot[i]);
@@ -794,16 +772,6 @@ void GameSpyStagingRoom::launchGame()
 {
 	setGameInProgress(TRUE);
 
-	for (Int i=0; i<MAX_SLOTS; ++i)
-	{
-		const GameSpyGameSlot *slot = getGameSpySlot(i);
-		if (slot->isHuman())
-		{
-			if (TheGameSpyInfo->didPlayerPreorder(slot->getProfileID()))
-				markPlayerAsPreorder(i);
-		}
-	}
-
 	// Set up the game network
 	AsciiString user;
 	AsciiString userList;
@@ -857,7 +825,7 @@ void GameSpyStagingRoom::launchGame()
 	GameMessage *msg = TheMessageStream->appendMessage( GameMessage::MSG_NEW_GAME );
 	msg->appendIntegerArgument(GAME_INTERNET);
 
-	TheWritableGlobalData->m_useFpsLimit = false;
+	// TheWritableGlobalData->m_useFpsLimit = false; // GeneralsX @bugfix fbraz3 21/07/2026 Keep FPS limiter active in multiplayer to avoid rendering at uncapped 500+ FPS
 
 	// Set the seeds
 	InitRandom( getSeed() );

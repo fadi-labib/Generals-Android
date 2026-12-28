@@ -30,8 +30,9 @@
 
 #include "Common/GameAudio.h"
 #include "Common/GameMemory.h"
+#include "Common/AudioHandleSpecialValues.h"
 
-class AudioEventRTS;
+class DynamicAudioEventRTS;
 
 enum RequestType CPP_11(: Int)
 {
@@ -43,14 +44,28 @@ enum RequestType CPP_11(: Int)
 struct AudioRequest : public MemoryPoolObject
 {
 	MEMORY_POOL_GLUE_WITH_USERLOOKUP_CREATE( AudioRequest, "AudioRequest" )
-
 public:
+
+	AudioRequest()
+		: m_request(AR_Play)
+		, m_pendingEvent(nullptr)
+		, m_handleToInteractOn(AHSV_Error)
+		, m_requiresCheckForSample(false)
+		, m_requestStop(false)
+		// GeneralsX @bugfix fbraz3 22/12/2026 Default loop continuation flag to false for normal requests.
+		, m_isLoopContinuation(false)
+	{}
+
+	// GeneralsX @bugfix Codex 26/11/2026 Use elapsed milliseconds for queued sounds in the 60 Hz build.
+	Bool isReadyToProcess(UnsignedInt now);
+	static Bool shouldQueueLoop(Real delayMs);
+	UnsignedInt m_queuedAtMs = 0;
+
 	RequestType m_request;
-	union
-	{
-		AudioEventRTS *m_pendingEvent;
-		AudioHandle m_handleToInteractOn;
-	};
-	Bool m_usePendingEvent;
+	RefCountPtr<DynamicAudioEventRTS> m_pendingEvent;
+	AudioHandle m_handleToInteractOn;
 	Bool m_requiresCheckForSample;
+	Bool m_requestStop; // Let the audio play and finish but stop looping if it is looping
+	// GeneralsX @bugfix fbraz3 22/12/2026 Separate continuation identity from mutable m_requiresCheckForSample.
+	Bool m_isLoopContinuation; // True for delayed AC_LOOP repeats that bypass self-limiting
 };

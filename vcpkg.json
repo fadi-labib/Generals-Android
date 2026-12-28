@@ -1,43 +1,51 @@
 {
-    "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
-    "builtin-baseline": "533a5fda5c0646d1771345fb572e759283444d5f",
-    "dependencies": [
-      "zlib",
-      "glm",
-      "gli",
-      {
-        "name": "freetype",
-        "platform": "!windows"
-      },
-      {
-        "name": "fontconfig",
-        "platform": "!windows & !ios & !android"
-      },
-      {
-        "name": "openal-soft",
-        "platform": "!windows",
-        "features": []
-      },
-      {
-        "name": "curl",
-        "platform": "!windows",
-        "features": ["ssl"]
-      },
-      {
-        "name": "ffmpeg",
-        "platform": "ios | android",
-        "features": ["avcodec", "avformat", "swscale", "swresample"]
-      }
-    ],
-    "overrides": [
-      {
-        "name": "ffmpeg",
-        "version": "8.1.1",
-        "port-version": 2
-      },
-      {
-        "name": "ffmpeg-bin2c",
-        "version": "8.1.1"
-      }
-    ]
+  "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
+  "builtin-baseline": "533a5fda5c0646d1771345fb572e759283444d5f",
+  "dependencies": [
+    "zlib",
+    "glm",
+    {
+      "name": "freetype",
+      "platform": "!windows"
+    },
+    {
+      "name": "fontconfig",
+      "platform": "!(windows | emscripten | ios | android)"
+    },
+    {
+      "name": "openal-soft",
+      "platform": "ios | android",
+      "features": []
+    },
+    {
+      "name": "curl",
+      "platform": "!(emscripten | android)",
+      "features": ["ssl", "websockets"]
+    },
+    {
+      "name": "gamenetworkingsockets",
+      "platform": "!(osx | emscripten | android)"
+    },
+    {
+      "name": "ffmpeg",
+      "platform": "ios | android",
+      "features": ["avcodec", "avformat", "swscale", "swresample"]
+    },
+    { "name": "icu", "platform": "!windows" },
+    "stb"
+  ],
+  "features": {
+    "tracy": {
+      "description": "Enable Tracy profiling",
+      "dependencies": [ "tracy" ]
+    },
+    "ffmpeg": {
+      "description": "Use FFmpeg instead of Bink for video rendering",
+      "dependencies": [ "ffmpeg" ]
+    },
+    "tests": {
+      "description": "Link ICU into the unit tests to compare it with IcuLoader",
+      "dependencies": [ "icu" ]
+    }
   }
+}

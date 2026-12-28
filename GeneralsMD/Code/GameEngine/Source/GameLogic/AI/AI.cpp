@@ -26,6 +26,7 @@
 // The Artificial Intelligence system
 // Author: Michael S. Booth, November 2000
 #include "PreRTS.h"	// This must go first in EVERY cpp file in the GameEngine
+#include "Common/SimulationValueXfer.h"
 
 #include "Common/CRCDebug.h"
 #include "Common/GameState.h"
@@ -448,7 +449,8 @@ AIGroupPtr AI::createGroup()
 #if RETAIL_COMPATIBLE_AIGROUP
 	AIGroup *group = newInstance(AIGroup);
 #else
-	AIGroupPtr group = AIGroupPtr::Create_NoAddRef(newInstance(AIGroup));
+	AIGroupPtr group;
+	group.Assign_No_Add_Ref(newInstance(AIGroup));
 #endif
 
 	// add it to the list
@@ -709,8 +711,8 @@ Object *AI::findClosestEnemy( const Object *me, Real range, UnsignedInt qualifie
 		}
 
 		Real distSqr = ThePartitionManager->getDistanceSquared(me, theEnemy, FROM_BOUNDINGSPHERE_2D);
-		Real dist = sqrt(distSqr);
-		Int modifier = dist/getAiData()->m_attackPriorityDistanceModifier;
+		Real dist = WWMath::Sqrtf(distSqr);
+		Int modifier = (Int)WWMath::Div_Safe(dist, getAiData()->m_attackPriorityDistanceModifier);
 		Int modPriority = curPriority-modifier;
 		if (modPriority < 1)
 			modPriority = 1;
@@ -959,7 +961,7 @@ void TAiData::crc( Xfer *xfer )
 	xfer->xferReal( &m_teamSeconds );
 	xfer->xferInt( &m_resourcesWealthy );
 	xfer->xferInt( &m_resourcesPoor );
-	xfer->xferUnsignedInt( &m_forceIdleFramesCount );
+	xferSimulationValue(xfer, m_forceIdleFramesCount);
 	xfer->xferReal( &m_structuresWealthyMod );
 	xfer->xferReal( &m_teamWealthyMod );
 	xfer->xferReal( &m_structuresPoorMod );
@@ -969,9 +971,9 @@ void TAiData::crc( Xfer *xfer )
 	xfer->xferReal( &m_guardOuterModifierAI );
 	xfer->xferReal( &m_guardInnerModifierHuman );
 	xfer->xferReal( &m_guardOuterModifierHuman );
-	xfer->xferUnsignedInt( &m_guardChaseUnitFrames );
-	xfer->xferUnsignedInt( &m_guardEnemyScanRate );
-	xfer->xferUnsignedInt( &m_guardEnemyReturnScanRate );
+	xferSimulationValue(xfer, m_guardChaseUnitFrames);
+	xferSimulationValue(xfer, m_guardEnemyScanRate);
+	xferSimulationValue(xfer, m_guardEnemyReturnScanRate);
 	xfer->xferReal( &m_alertRangeModifier );
 	xfer->xferReal( &m_aggressiveRangeModifier );
 	xfer->xferReal( &m_attackPriorityDistanceModifier );

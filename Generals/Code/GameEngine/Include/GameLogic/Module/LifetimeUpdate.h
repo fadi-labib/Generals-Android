@@ -29,6 +29,8 @@
 
 #pragma once
 
+#include "Common/SimulationValue.h"
+
 // INCLUDES ///////////////////////////////////////////////////////////////////////////////////////
 #include "GameLogic/Module/UpdateModule.h"
 
@@ -36,8 +38,8 @@
 class LifetimeUpdateModuleData : public UpdateModuleData
 {
 public:
-	UnsignedInt m_minFrames;
-	UnsignedInt m_maxFrames;
+	SimulationFrameValue<UnsignedInt> m_minFrames;
+	SimulationFrameValue<UnsignedInt> m_maxFrames;
 
 	LifetimeUpdateModuleData()
 	{
@@ -52,7 +54,7 @@ public:
 		{
 			{ "MinLifetime",					INI::parseDurationUnsignedInt,		nullptr, offsetof( LifetimeUpdateModuleData, m_minFrames ) },
 			{ "MaxLifetime",					INI::parseDurationUnsignedInt,		nullptr, offsetof( LifetimeUpdateModuleData, m_maxFrames ) },
-			{ 0, 0, 0, 0 }
+			{ nullptr, nullptr, nullptr, 0 }
 		};
     p.add(dataFieldParse);
 	}

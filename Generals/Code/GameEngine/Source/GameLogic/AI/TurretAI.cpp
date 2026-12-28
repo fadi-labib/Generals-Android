@@ -146,14 +146,28 @@ void TurretStateMachine::crc( Xfer *xfer )
 }
 
 // ------------------------------------------------------------------------------------------------
-/** Xfer Method */
+/** Xfer Method
+	* Version Info:
+	* 1: Initial version
+	* 2: TheSuperHackers @bugfix bobtista 19/07/2026 Serialize the base StateMachine state.
+	*    Without this the turret reverts to its default state on load.
+	*/
 // ------------------------------------------------------------------------------------------------
 void TurretStateMachine::xfer( Xfer *xfer )
 {
-	XferVersion cv = 1;
-	XferVersion v = cv;
-	xfer->xferVersion( &v, cv );
+	// version
+#if RETAIL_COMPATIBLE_XFER_SAVE
+	XferVersion currentVersion = 1;
+#else
+	XferVersion currentVersion = 2;
+#endif
+	XferVersion version = currentVersion;
+	xfer->xferVersion( &version, currentVersion );
 
+	if (version >= 2)
+	{
+		StateMachine::xfer(xfer);
+	}
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -161,6 +175,7 @@ void TurretStateMachine::xfer( Xfer *xfer )
 // ------------------------------------------------------------------------------------------------
 void TurretStateMachine::loadPostProcess()
 {
+	StateMachine::loadPostProcess();
 }
 
 //----------------------------------------------------------------------------------------------------------
@@ -170,8 +185,9 @@ void TurretStateMachine::loadPostProcess()
 //----------------------------------------------------------------------------------------------------------
 TurretAIData::TurretAIData()
 {
-	m_turnRate = DEFAULT_TURN_RATE;
-	m_pitchRate = DEFAULT_PITCH_RATE;
+	// GeneralsX @feature Codex 22/11/2026 Keep unconfigured turrets at their retail traverse speed.
+	m_turnRate = logicRateFromBaseRate(DEFAULT_TURN_RATE);
+	m_pitchRate = logicRateFromBaseRate(DEFAULT_PITCH_RATE);
 	m_naturalTurretAngle = 0.0f;
 	m_naturalTurretPitch = 0.0f;
 	for( Int slotIndex = 0; slotIndex < WEAPONSLOT_COUNT; ++slotIndex )
@@ -190,8 +206,8 @@ TurretAIData::TurretAIData()
 	m_maxIdleScanAngle = 0.0f;
 	m_groundUnitPitch = 0.0f;
 
-	m_minIdleScanInterval = 9999999;
-	m_maxIdleScanInterval = 9999999;
+	m_minIdleScanInterval.setFixedValue(9999999);
+	m_maxIdleScanInterval.setFixedValue(9999999);
 	m_recenterTime = 2*LOGICFRAMES_PER_SECOND;
 	m_initiallyDisabled = false;
 	m_firesWhileTurning = FALSE;
@@ -386,7 +402,7 @@ Bool TurretAI::friend_turnTowardsAngle(Real desiredAngle, Real rateModifier, Rea
 	Real angleDiff = normalizeAngle(desiredAngle - actualAngle);
 
 	// Are we close enough to the desired angle to just snap there?
-	if (fabs(angleDiff) < turnRate)
+	if (WWMath::Fabs(angleDiff) < turnRate)
 	{
 		// we are centered
 		actualAngle = desiredAngle;
@@ -409,7 +425,7 @@ Bool TurretAI::friend_turnTowardsAngle(Real desiredAngle, Real rateModifier, Rea
 	if( m_angle != origAngle )
 		getOwner()->reactToTurretChange( m_whichTurret, origAngle, m_pitch );
 
-	Bool aligned = fabs(m_angle - desiredAngle) <= relThresh;
+	Bool aligned = WWMath::Fabs(m_angle - desiredAngle) <= relThresh;
 
 	return aligned;
 }
@@ -427,7 +443,7 @@ Bool TurretAI::friend_turnTowardsPitch(Real desiredPitch, Real rateModifier)
 	Real pitchRate = getPitchRate() * rateModifier;
 	Real pitchDiff = normalizeAngle(desiredPitch - actualPitch);
 
-	if (fabs(pitchDiff) < pitchRate)
+	if (WWMath::Fabs(pitchDiff) < pitchRate)
 	{
 		// we are centered
 		actualPitch = desiredPitch;
@@ -690,7 +706,7 @@ UpdateSleepTime TurretAI::updateTurretAI()
 		if (m_didFire)
 		{
 			// if we fired, enable sweeping for a few frames.
-			const Int ENABLE_SWEEP_FRAME_COUNT = 3;
+			const Int ENABLE_SWEEP_FRAME_COUNT = logicFramesFromBaseFrames(3);
 			m_enableSweepUntil = now + ENABLE_SWEEP_FRAME_COUNT;
 			m_continuousFireExpirationFrame = now + ENABLE_SWEEP_FRAME_COUNT;// so the recent firing will not interrupt the moving sound
 		}
@@ -1070,7 +1086,7 @@ StateReturnType TurretAIAimTurretState::update()
 			turret->friend_setPositiveSweep(!turret->friend_getPositiveSweep());
 
 		Real angleDiff = normalizeAngle(relAngle - turret->getTurretAngle());
-		turnAlignedToNemesis = (fabs(angleDiff) < sweep);
+		turnAlignedToNemesis = (WWMath::Fabs(angleDiff) < sweep);
 	}
 
 	Bool pitchAlignedToNemesis = true;

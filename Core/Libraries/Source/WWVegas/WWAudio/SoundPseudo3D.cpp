@@ -30,8 +30,6 @@
  *                                                                                             *
  *                    $Revision:: 8                                                           $*
  *                                                                                             *
- *---------------------------------------------------------------------------------------------*
- * Functions:                                                                                  *
  * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - */
 
 
@@ -39,15 +37,9 @@
 #include "WWAudio.h"
 #include "SoundScene.h"
 #include "Utils.h"
-#include "SoundChunkIDs.h"
-#include "persistfactory.h"
 #include "soundhandle.h"
 
-
-//////////////////////////////////////////////////////////////////////////////////
-//	Static factories
-//////////////////////////////////////////////////////////////////////////////////
-SimplePersistFactoryClass<SoundPseudo3DClass, CHUNKID_PSEUDO_SOUND3D> _PseudoSound3DPersistFactory;
+#include <Utility/algorithm_adapter.h>
 
 
 ////////////////////////////////////////////////////////////////////////////////////////////////
@@ -146,8 +138,8 @@ SoundPseudo3DClass::Update_Pseudo_Volume (float distance)
 		float volume = 1.0F;
 		if (distance > min_distance) {
 			volume = 1.0F - ((distance - min_distance) / delta);
-			volume = min (volume, 1.0F);
-			volume = max (volume, 0.0F);
+			volume = std::min (1.0F, volume);
+			volume = std::max (0.0F, volume);
 		}
 
 		// Multiply the 'max' volume with the calculated volume
@@ -266,16 +258,4 @@ SoundPseudo3DClass::On_Frame_Update (unsigned int milliseconds)
 
 	// Allow the base Sound3DClass to process this call
 	return Sound3DClass::On_Frame_Update (milliseconds);
-}
-
-
-////////////////////////////////////////////////////////////////////////////////////////////////
-//
-//	Get_Factory
-//
-////////////////////////////////////////////////////////////////////////////////////////////////
-const PersistFactoryClass &
-SoundPseudo3DClass::Get_Factory () const
-{
-	return _PseudoSound3DPersistFactory;
 }

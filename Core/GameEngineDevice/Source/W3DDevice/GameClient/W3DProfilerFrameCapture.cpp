@@ -16,9 +16,13 @@
 **	along with this program.  If not, see <http://www.gnu.org/licenses/>.
 */
 
+#include "Lib/Profile.h"
+
+#include <Utility/algorithm_adapter.h>
+
 #ifdef PROFILER_ENABLED
 
-#include "../../../Include/W3DDevice/GameClient/W3DProfilerFrameCapture.h"
+#include "W3DDevice/GameClient/W3DProfilerFrameCapture.h"
 
 #include "WW3D2/dx8wrapper.h"
 #include "WW3D2/surfaceclass.h"
@@ -27,7 +31,6 @@
 #include "WW3D2/ww3dformat.h"
 #include "WWMath/wwmath.h"
 #include <cstring>
-#include <d3dx8core.h>
 
 W3DProfilerFrameCapture::W3DProfilerFrameCapture()
 {
@@ -44,9 +47,9 @@ W3DProfilerFrameCapture::~W3DProfilerFrameCapture()
 
 bool W3DProfilerFrameCapture::ShouldReuseLastCapture(UnsignedInt currentTimeMs) const
 {
-	return PROFILER_FRAME_IMAGE_INTERVAL_MS > 0
-		&& currentTimeMs - m_lastCaptureTimeMs < PROFILER_FRAME_IMAGE_INTERVAL_MS
-		&& !m_lastCapturePixels.empty();
+	return PROFILER_FRAME_IMAGE_INTERVAL_MS > 0 &&
+		currentTimeMs - m_lastCaptureTimeMs < PROFILER_FRAME_IMAGE_INTERVAL_MS &&
+		!m_lastCapturePixels.empty();
 }
 
 void W3DProfilerFrameCapture::Capture(UnsignedInt displayWidth, UnsignedInt displayHeight)
@@ -62,28 +65,23 @@ void W3DProfilerFrameCapture::Capture(UnsignedInt displayWidth, UnsignedInt disp
 		return;
 	}
 
-	// compile swizzle shader convert BGRA to RGBA
+	// create swizzle shader to convert BGRA to RGBA
 	// TheSuperHackers @todo In DX9 with ps2.0 this shader will be much simpler
 	if (!m_swizzleShader)
 	{
-		ID3DXBuffer *compiledShader = nullptr;
-		const char *shader =
-			"ps.1.4\n"
-			"texld r0, t0\n"
-			"mov r1.a, r0.r\n"
-			"mov r2.a, r0.g\n"
-			"mov r3.a, r0.b\n"
-			"mul r0.rgb, r3.a, c0\n"
-			"mad r0.rgb, r2.a, c1, r0\n"
-			"mad r0.rgb, r1.a, c2, r0\n";
-
-		HRESULT hr = D3DXAssembleShader(shader, strlen(shader), 0, nullptr, &compiledShader, nullptr);
-		if (FAILED(hr))
-			return;
-
-		hr = DX8Wrapper::_Get_D3D_Device8()->CreatePixelShader((DWORD *)compiledShader->GetBufferPointer(), &m_swizzleShader);
-		compiledShader->Release();
-
+		static const DWORD swizzleShader[] =
+		{
+			D3DPS_VERSION(1, 4),
+			0x00000042, 0x800f0000, 0xb0e40000,                         // texld r0, t0
+			0x00000001, 0x80080001, 0x80000000,                         // mov r1.a, r0.r
+			0x00000001, 0x80080002, 0x80550000,                         // mov r2.a, r0.g
+			0x00000001, 0x80080003, 0x80aa0000,                         // mov r3.a, r0.b
+			0x00000005, 0x80070000, 0x80ff0003, 0xa0e40000,             // mul r0.rgb, r3.a, c0
+			0x00000004, 0x80070000, 0x80ff0002, 0xa0e40001, 0x80e40000, // mad r0.rgb, r2.a, c1, r0
+			0x00000004, 0x80070000, 0x80ff0001, 0xa0e40002, 0x80e40000, // mad r0.rgb, r1.a, c2, r0
+			D3DPS_END(),
+		};
+		const HRESULT hr = DX8Wrapper::_Get_D3D_Device8()->CreatePixelShader(swizzleShader, &m_swizzleShader);
 		if (FAILED(hr))
 			return;
 	}
@@ -95,7 +93,7 @@ void W3DProfilerFrameCapture::Capture(UnsignedInt displayWidth, UnsignedInt disp
 
 	// allocate surface class
 	const Real aspectRatio = (Real)displayHeight / (Real)displayWidth;
-	unsigned int profilerImageHeight = min((int)WWMath::Round(PROFILER_FRAME_IMAGE_SIZE * aspectRatio), PROFILER_FRAME_IMAGE_SIZE);
+	unsigned int profilerImageHeight = std::min(PROFILER_FRAME_IMAGE_SIZE, (int)WWMath::Roundf(PROFILER_FRAME_IMAGE_SIZE * aspectRatio));
 	SurfaceClass *surfaceClass = NEW_REF(SurfaceClass, (PROFILER_FRAME_IMAGE_SIZE, profilerImageHeight, WW3D_FORMAT_A8R8G8B8));
 	if (!surfaceClass)
 	{

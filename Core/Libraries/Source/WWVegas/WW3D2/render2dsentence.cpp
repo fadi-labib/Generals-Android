@@ -30,16 +30,17 @@
  *                                                                                             *
  *                    $Revision:: 13                                                          $*
  *                                                                                             *
- *---------------------------------------------------------------------------------------------*
- * Functions:                                                                                  *
  * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - */
 
 #include "render2dsentence.h"
 #include "surfaceclass.h"
 #include "texture.h"
-#include "wwprofile.h"
-#include "wwmemlog.h"
+#include "WWDebug/wwprofile.h"
+#include "WWDebug/wwmemlog.h"
 #include "dx8wrapper.h"
+#include "PlatformPaths.h"
+
+#include <Utility/algorithm_adapter.h>
 
 
 ////////////////////////////////////////////////////////////////////////////////////
@@ -61,7 +62,6 @@ Render2DSentenceClass::Render2DSentenceClass () :
 	TextureStartX (0),
 	CurSurface (nullptr),
 	CurrTextureSize (0),
-	MonoSpaced (false),
 	IsClippedEnabled (false),
 	ClipRect (0, 0, 0, 0),
 	BaseLocation (0, 0),
@@ -147,8 +147,6 @@ Render2DSentenceClass::Reset ()
 	}
 
 	Cursor.Set (0, 0);
-	MonoSpaced = false;
-	ParseHotKey = false;
 
 	Release_Pending_Surfaces ();
 	Reset_Sentence_Data ();
@@ -226,6 +224,21 @@ Render2DSentenceClass::Set_Base_Location (const Vector2 &loc)
 	BaseLocation	= loc;
 	for (int i = 0; i < Renderers.Count (); i ++) {
 		Renderers[i].Renderer->Move (dif);
+	}
+}
+
+
+////////////////////////////////////////////////////////////////////////////////////
+//
+//	Move
+//
+////////////////////////////////////////////////////////////////////////////////////
+// GeneralsX @performance Mr. Meeseeks 26/12/2026 Translate existing sentence quads in place on position-only moves
+void
+Render2DSentenceClass::Move (const Vector2 &delta)
+{
+	for (int i = 0; i < Renderers.Count (); i ++) {
+		Renderers[i].Renderer->Move (delta);
 	}
 }
 
@@ -500,10 +513,10 @@ Render2DSentenceClass::Draw_Sentence (uint32 color)
 				//	Clip the polygons to the specified area
 				//
 				RectClass clipped_rect;
-				clipped_rect.Left		= max (screen_rect.Left, ClipRect.Left);
-				clipped_rect.Right	= min (screen_rect.Right, ClipRect.Right);
-				clipped_rect.Top		= max (screen_rect.Top, ClipRect.Top);
-				clipped_rect.Bottom	= min (screen_rect.Bottom, ClipRect.Bottom);
+				clipped_rect.Left		= std::max (ClipRect.Left, screen_rect.Left);
+				clipped_rect.Right	= std::min (ClipRect.Right, screen_rect.Right);
+				clipped_rect.Top		= std::max (ClipRect.Top, screen_rect.Top);
+				clipped_rect.Bottom	= std::min (ClipRect.Bottom, screen_rect.Bottom);
 
 				//
 				//	Clip the texture to the specified area
@@ -617,21 +630,55 @@ Render2DSentenceClass::Allocate_New_Surface (const WCHAR *text, bool justCalcExt
 	}
 
 	//
-	// Calculate the width of the text
+	// Calculate the width of the text and of its widest glyph
 	//
 	int text_width = 0;
+	int max_char_width = 0;
 	for (int index = 0; text[index] != 0; index ++) {
 		text_width += Font->Get_Char_Spacing (text[index]);
+		const int char_width = Font->Get_Char_Width (text[index]);
+		max_char_width = std::max (char_width, max_char_width);
 	}
 
 	int char_height = Font->Get_Char_Height ();
 
 	//
+	//	TheSuperHackers @fix The texture must hold at least one row of glyphs and the widest glyph
+	//	of this text, otherwise the blit runs off the surface. The widest glyph the font can produce
+	//	is no use here, because fonts such as Arial report one several times wider than their text.
+	//	Fonts that fit search 64 to 256 px, which bounds the texture that every display string
+	//	allocates for itself. Larger fonts use the smallest texture that fits.
+	//
+	constexpr const int TextureSizeMinPow2 = 6; // 64 px, smallest texture
+	constexpr const int TextureSizeSearchMaxPow2 = 8; // 256 px, largest texture searched for fonts that fit
+	constexpr const int TextureSizeMaxPow2 = 11; // 2048 px, largest texture for any font
+
+	const int min_extent = std::max (max_char_width + TEXTURE_OFFSET + 1, char_height + 1);
+	int min_pow2 = TextureSizeMinPow2;
+	while (min_pow2 < TextureSizeMaxPow2 && (1 << min_pow2) < min_extent) {
+		min_pow2 ++;
+	}
+
+	int max_pow2 = std::max (min_pow2, TextureSizeSearchMaxPow2);
+	if (max_pow2 > TextureSizeSearchMaxPow2) {
+		//
+		//	The font does not fit the search range, so use the smallest texture that fits, limited to
+		//	the largest texture the device supports.
+		//
+		const D3DCAPS8 &dx8caps = DX8Wrapper::Get_Current_Caps ()->Get_DX8_Caps ();
+		const int max_device_size = (int)std::min (dx8caps.MaxTextureHeight, dx8caps.MaxTextureWidth);
+		while (max_pow2 > TextureSizeMinPow2 && (1 << max_pow2) > max_device_size) {
+			max_pow2 --;
+		}
+		min_pow2 = std::min (max_pow2, min_pow2);
+	}
+
+	//
 	//	Find the best texture size for the remaining text
 	//
-	CurrTextureSize = 256;
+	CurrTextureSize = 1 << min_pow2;
 	int best_tex_mem_usage = 999999999;
-	for (int pow2 = 6; pow2 <= 8; pow2 ++) {
+	for (int pow2 = min_pow2; pow2 <= max_pow2; pow2 ++) {
 
 		int size					= 1 << pow2;
 		int row_count			= (text_width / size) + 1;
@@ -647,7 +694,7 @@ Render2DSentenceClass::Allocate_New_Surface (const WCHAR *text, bool justCalcExt
 			// the remaining text?
 			//
 			int texture_count	= row_count / rows_per_texture;
-			texture_count		= max (texture_count, 1);
+			texture_count		= std::max (1, texture_count);
 
 			//
 			//	Is this the best usage of texture memory we've found yet?
@@ -663,7 +710,7 @@ Render2DSentenceClass::Allocate_New_Surface (const WCHAR *text, bool justCalcExt
 	//
 	//	Use whichever is larger, the hint or the calculated size
 	//
-	CurrTextureSize = max (TextureSizeHint, CurrTextureSize);
+	CurrTextureSize = std::max (CurrTextureSize, TextureSizeHint);
 
 	if (!justCalcExtents)
 	{
@@ -707,7 +754,6 @@ float FindStartingXPos( const WCHAR *text )
 void	Render2DSentenceClass::Build_Sentence_Centered (const WCHAR *text, int *hkX, int *hkY)
 {
 	float char_height = Font->Get_Char_Height ();
-	int		wordWidth = 0;
 	int notCenteredHotkeyX = 0;
 	int notCenteredHotkeyY = 0;
 	Vector2 extent = Build_Sentence_Not_Centered(text,&notCenteredHotkeyX, &notCenteredHotkeyY, TRUE); //Get_Formatted_Text_Extents(text);
@@ -758,7 +804,7 @@ void	Render2DSentenceClass::Build_Sentence_Centered (const WCHAR *text, int *hkX
 			//
 			// read a word
 			//
-			int charWidth = 0;
+			int word_spacing = 0;
 			while ((*word != 0) && (*word > L' ') && (*word != L'\n')) {
 				if( ParseHotKey && (*word == L'&') && (*word+1 != 0) && (*word+1 > L' ') && (*word+1 != L'\n'))
 				{
@@ -777,8 +823,8 @@ void	Render2DSentenceClass::Build_Sentence_Centered (const WCHAR *text, int *hkX
 					calcHotKeyX = true;
 				}
 
-				charWidth = Font->Get_Char_Spacing (*word++);
-				word_width += charWidth;
+				word_spacing = Font->Get_Char_Spacing (*word++);
+				word_width += word_spacing;
 				wordCount++;
 
 				if (WrapWidth > 0 && word_width >= WrapWidth && useHardWordWrap)
@@ -796,7 +842,7 @@ void	Render2DSentenceClass::Build_Sentence_Centered (const WCHAR *text, int *hkX
 				if(charCount == 0)
 				{
 					charCount +=wordCount - 1;
-					line_width += word_width - charWidth;
+					line_width += word_width - word_spacing;
 					if(*word == 0)
 						end = true;
 					break;
@@ -844,6 +890,8 @@ void	Render2DSentenceClass::Build_Sentence_Centered (const WCHAR *text, int *hkX
 		}
 
 		for(int i = 0; i <= charCount; i++) {
+			// TheSuperHackers @fix The text still to be placed, starting at ch, so a new surface is sized for ch as well.
+			const WCHAR *remaining_text = text;
 			WCHAR ch = *text++;
 			dontBlit = false;
 			//
@@ -851,12 +899,14 @@ void	Render2DSentenceClass::Build_Sentence_Centered (const WCHAR *text, int *hkX
 			//
 			if(ParseHotKey && (ch == L'&') && (*text != 0) && (*text > L' ') && (*text != L'\n'))
 			{
+				remaining_text = text;
 				ch = *text++;
 				dontBlit = true;
 			}
-			float char_spacing = Font->Get_Char_Spacing (ch);
+			int char_spacing = Font->Get_Char_Spacing (ch);
+			const int char_width = Font->Get_Char_Width (ch);
 
-			bool exceeded_texture_width	= ((TextureOffset.I + char_spacing) >= CurrTextureSize);
+			bool exceeded_texture_width	= ((TextureOffset.I + char_width) >= CurrTextureSize);
 			bool encountered_break_char	= (ch == L' ' || ch == L'\n' || ch == 0);
 
 			//
@@ -892,7 +942,7 @@ void	Render2DSentenceClass::Build_Sentence_Centered (const WCHAR *text, int *hkX
 					//	Did the text extent completely off the texture?
 					//
 					if ((TextureOffset.J + char_height) >= CurrTextureSize) {
-						Allocate_New_Surface (text);
+						Allocate_New_Surface (remaining_text);
 					}
 				}
 			}
@@ -912,12 +962,14 @@ void	Render2DSentenceClass::Build_Sentence_Centered (const WCHAR *text, int *hkX
 				//
 				//	Check to ensure the text will fit on this texture
 				//
-				WWASSERT (((TextureOffset.I + char_spacing) < CurrTextureSize) && ((TextureOffset.J + char_height) < CurrTextureSize));
+				const bool fits_texture = ((TextureOffset.I + char_width) < CurrTextureSize) && ((TextureOffset.J + char_height) < CurrTextureSize);
+				WWASSERT (fits_texture);
 
 				//
 				//	Blit the character to the surface
+				//	TheSuperHackers @fix Skip a glyph that still does not fit.
 				//
-				if(!dontBlit)
+				if(!dontBlit && fits_texture)
 					Font->Blit_Char (ch, LockedPtr, LockedStride, TextureOffset.I, TextureOffset.J);
 
 				if (dontBlit) {
@@ -961,6 +1013,7 @@ Vector2	Render2DSentenceClass::Build_Sentence_Not_Centered (const WCHAR *text, i
 	bool calcHotKeyX = false;
 	bool dontBlit = false;
 	Vector2i textureOffset = TextureOffset;
+	int currTextureSize = CurrTextureSize;
 
 
 	//
@@ -988,6 +1041,8 @@ Vector2	Render2DSentenceClass::Build_Sentence_Not_Centered (const WCHAR *text, i
 	//	Loop over all the characters in the string
 	//
 	while (text != nullptr) {
+		// TheSuperHackers @fix The text still to be placed, starting at ch, so a new surface is sized for ch as well.
+		const WCHAR *remaining_text = text;
 		WCHAR ch = *text++;
 		dontBlit = false;
 		//
@@ -1001,12 +1056,14 @@ Vector2	Render2DSentenceClass::Build_Sentence_Not_Centered (const WCHAR *text, i
 			else
 				hotKeyPosX = Cursor.X + TextureOffset.I -TextureStartX;//TextureOffset.I;
 
+			remaining_text = text;
 			ch = *text++;
 			dontBlit = true;
 		}
-		float char_spacing = Font->Get_Char_Spacing (ch);
+		int char_spacing = Font->Get_Char_Spacing (ch);
+		const int char_width = Font->Get_Char_Width (ch);
 
-		bool exceeded_texture_width	= ((TextureOffset.I + char_spacing) >= CurrTextureSize);
+		bool exceeded_texture_width	= ((TextureOffset.I + char_width) >= CurrTextureSize);
 		bool encountered_break_char	= (ch == L' ' || ch == L'\n' || ch == 0);
 		bool wordBiggerThenLine = ((useHardWordWrap) && ( WrapWidth != 0 ) &&((Cursor.X + TextureOffset.I -TextureStartX + char_spacing) >= WrapWidth));
 		//
@@ -1022,7 +1079,7 @@ Vector2	Render2DSentenceClass::Build_Sentence_Not_Centered (const WCHAR *text, i
 			//	Adjust the positions
 			//
 			Cursor.X			+= (TextureOffset.I - TextureStartX);
-			maxX = max(maxX, Cursor.X);
+			maxX = std::max(Cursor.X, maxX);
 			TextureStartX	= TextureOffset.I;
 
 			//
@@ -1030,7 +1087,7 @@ Vector2	Render2DSentenceClass::Build_Sentence_Not_Centered (const WCHAR *text, i
 			//
 			if (ch == L' ') {
 				//Cursor.X += char_spacing;
-				//maxX = max(maxX, Cursor.X);
+				//maxX = std::max(Cursor.X, maxX);
 
 				//
 				// Check to see if we need to wrap on this word-break
@@ -1063,7 +1120,8 @@ Vector2	Render2DSentenceClass::Build_Sentence_Not_Centered (const WCHAR *text, i
 				Cursor.Y += char_height;
 			} else if (ch == 0) {
 				break;
-			} else if (wordBiggerThenLine){ // we've entered this loop because we're greater then the wordwrap so we need to force a wordwrap
+			} else if (wordBiggerThenLine){
+				// we've entered this loop because we're greater then the wordwrap so we need to force a wordwrap
 				Cursor.X = 0;
 				Cursor.Y += char_height;
 			}
@@ -1081,7 +1139,7 @@ Vector2	Render2DSentenceClass::Build_Sentence_Not_Centered (const WCHAR *text, i
 				//	Did the text extent completely off the texture?
 				//
 				if ((TextureOffset.J + char_height) >= CurrTextureSize) {
-					Allocate_New_Surface (text, justCalcExtents);
+					Allocate_New_Surface (remaining_text, justCalcExtents);
 				}
 			}
 		}
@@ -1102,12 +1160,14 @@ Vector2	Render2DSentenceClass::Build_Sentence_Not_Centered (const WCHAR *text, i
 			//
 			//	Check to ensure the text will fit on this texture
 			//
-			WWASSERT (((TextureOffset.I + char_spacing) < CurrTextureSize) && ((TextureOffset.J + char_height) < CurrTextureSize));
+			const bool fits_texture = ((TextureOffset.I + char_width) < CurrTextureSize) && ((TextureOffset.J + char_height) < CurrTextureSize);
+			WWASSERT (fits_texture);
 
 			//
 			//	Blit the character to the surface
+			//	TheSuperHackers @fix Skip a glyph that still does not fit.
 			//
-			if (!justCalcExtents && !dontBlit )
+			if (!justCalcExtents && !dontBlit && fits_texture)
 			{
 				Font->Blit_Char (ch, LockedPtr, LockedStride, TextureOffset.I, TextureOffset.J);
 			}
@@ -1122,6 +1182,15 @@ Vector2	Render2DSentenceClass::Build_Sentence_Not_Centered (const WCHAR *text, i
 	Cursor = cursor;
 	TextureOffset = textureOffset;
 	TextureStartX = textureStartX;
+
+	//
+	//	TheSuperHackers @fix Measuring allocates no surface, so it must not leave behind the texture
+	//	size of a surface it did not create. The next pass would otherwise check its glyphs against a
+	//	size that differs from the surface it actually locks.
+	//
+	if (justCalcExtents) {
+		CurrTextureSize = currTextureSize;
+	}
 
 	if(hkX)
 		*hkX = hotKeyPosX;
@@ -1176,12 +1245,17 @@ FontCharsClass::FontCharsClass () :
 	CurrPixelOffset( 0 ),
 	PointSize( 0 ),
 	CharHeight( 0 ),
+	GlyphBitmapWidth( 0 ),
+	GlyphBitmapHeight( 0 ),
+	GlyphCellBytes( 0 ),
+	GlyphBlockBytes( 0 ),
 	UnicodeCharArray( nullptr ),
 	FirstUnicodeChar( 0xFFFF ),
 	LastUnicodeChar( 0 ),
 	IsBold (false)
 {
 	AlternateUnicodeFont = nullptr;
+	AlternateBrandFont = nullptr;
 	::memset( ASCIICharArray, 0, sizeof (ASCIICharArray) );
 }
 
@@ -1193,17 +1267,40 @@ FontCharsClass::FontCharsClass () :
 ////////////////////////////////////////////////////////////////////////////////////
 FontCharsClass::~FontCharsClass ()
 {
+	Free_Glyph_Cache();
+#ifdef _WIN32
+	Free_GDI_Font();
+#elif defined(SAGE_USE_FREETYPE)
+	Free_Freetype_Font();
+#endif
+}
+
+
+////////////////////////////////////////////////////////////////////////////////////
+//
+//	Free_Glyph_Cache
+//	Discards the cached glyphs but keeps the font itself, so that the pointers other
+//	objects hold to this font stay valid and glyphs are rebuilt on demand.
+//
+////////////////////////////////////////////////////////////////////////////////////
+void
+FontCharsClass::Free_Glyph_Cache ()
+{
 	while ( BufferList.Count() ) {
-		delete BufferList[0];
+		delete [] BufferList[0].Buffer;
 		BufferList.Delete(0);
 	}
 
-#if defined(SAGE_USE_FREETYPE) && !defined(_WIN32)
-	Free_Freetype_Font();
-#else
-	Free_GDI_Font();
-#endif
 	Free_Character_Arrays();
+
+	//
+	//	The character arrays are gone, so the unicode range has to start over as well.
+	//	The GDI font and the derived metrics are deliberately kept, so Store_GDI_Char
+	//	can rebuild any glyph that is asked for again without recreating this object.
+	//
+	CurrPixelOffset = 0;
+	FirstUnicodeChar = 0xFFFF;
+	LastUnicodeChar = 0;
 }
 
 
@@ -1225,18 +1322,13 @@ FontCharsClass::Get_Char_Data (WCHAR ch)
 	{
 		retval = ASCIICharArray[normalized_char];
 	}
- 	else if ( AlternateUnicodeFont && this != AlternateUnicodeFont )
+	// GeneralsX @feature felipebraz 26/09/2026 Route Private Use Area (Font Awesome Brand icons) to brand font
+	else if ( normalized_char >= 0xE000 && normalized_char <= 0xF8FF && AlternateBrandFont && this != AlternateBrandFont )
 	{
-		// GeneralsX @bugfix fbraz 03/06/2026 Log ALL Cyrillic delegations for diagnostics
-		if (ch >= 0x0400 && ch <= 0x04FF) {
-			char log_buffer[512];
-			sprintf(log_buffer,
-				"[GX-ISSUE144] Get_Char_Data delegate U+%04X from=%s to=%s",
-				(unsigned int)ch,
-				GDIFontName.str(),
-				AlternateUnicodeFont->GDIFontName.str());
-			fprintf(stderr, "%s\n", log_buffer);
-		}
+		return AlternateBrandFont->Get_Char_Data( glyph );
+	}
+ 	else if ( Get_Char_Font( ch ) != this )
+	{
 		return AlternateUnicodeFont->Get_Char_Data( glyph );
 	}
 	else
@@ -1257,8 +1349,29 @@ FontCharsClass::Get_Char_Data (WCHAR ch)
 #endif
 	}
 
-	WWASSERT( retval->Value == glyph );
+	if ( retval != nullptr ) {
+		WWASSERT( retval->Value == glyph );
+	}
 	return retval;
+}
+
+
+////////////////////////////////////////////////////////////////////////////////////
+//
+//	Get_Char_Font
+//
+////////////////////////////////////////////////////////////////////////////////////
+const FontCharsClass *
+FontCharsClass::Get_Char_Font (WCHAR ch) const
+{
+	//
+	//	Characters outside the first 256 come from the alternate Unicode font, if there is one
+	//
+	if ( ch >= 256 && AlternateUnicodeFont && this != AlternateUnicodeFont ) {
+		return AlternateUnicodeFont;
+	}
+
+	return this;
 }
 
 
@@ -1270,6 +1383,16 @@ FontCharsClass::Get_Char_Data (WCHAR ch)
 int
 FontCharsClass::Get_Char_Width (WCHAR ch)
 {
+	const uint16 normalized_char = static_cast<uint16>(ch);
+	const WCHAR glyph = static_cast<WCHAR>(normalized_char);
+
+	if ( normalized_char >= 0xE000 && normalized_char <= 0xF8FF && AlternateBrandFont && this != AlternateBrandFont ) {
+		return AlternateBrandFont->Get_Char_Width( glyph );
+	}
+	if ( normalized_char >= 256 && AlternateUnicodeFont && this != AlternateUnicodeFont ) {
+		return AlternateUnicodeFont->Get_Char_Width( glyph );
+	}
+
 	const FontCharsClassCharDataStruct	* data = Get_Char_Data( ch );
 	if ( data != nullptr ) {
 		return data->Width;
@@ -1287,6 +1410,16 @@ FontCharsClass::Get_Char_Width (WCHAR ch)
 int
 FontCharsClass::Get_Char_Spacing (WCHAR ch)
 {
+	const uint16 normalized_char = static_cast<uint16>(ch);
+	const WCHAR glyph = static_cast<WCHAR>(normalized_char);
+
+	if ( normalized_char >= 0xE000 && normalized_char <= 0xF8FF && AlternateBrandFont && this != AlternateBrandFont ) {
+		return AlternateBrandFont->Get_Char_Spacing( glyph );
+	}
+	if ( normalized_char >= 256 && AlternateUnicodeFont && this != AlternateUnicodeFont ) {
+		return AlternateUnicodeFont->Get_Char_Spacing( glyph );
+	}
+
 	const FontCharsClassCharDataStruct	* data = Get_Char_Data( ch );
 	if ( data != nullptr ) {
 		if ( data->Width != 0 ) {
@@ -1306,6 +1439,18 @@ FontCharsClass::Get_Char_Spacing (WCHAR ch)
 void
 FontCharsClass::Blit_Char (WCHAR ch, uint16 *dest_ptr, int dest_stride, int x, int y)
 {
+	const uint16 normalized_char = static_cast<uint16>(ch);
+	const WCHAR glyph = static_cast<WCHAR>(normalized_char);
+
+	if ( normalized_char >= 0xE000 && normalized_char <= 0xF8FF && AlternateBrandFont && this != AlternateBrandFont ) {
+		AlternateBrandFont->Blit_Char( glyph, dest_ptr, dest_stride, x, y );
+		return;
+	}
+	if ( normalized_char >= 256 && AlternateUnicodeFont && this != AlternateUnicodeFont ) {
+		AlternateUnicodeFont->Blit_Char( glyph, dest_ptr, dest_stride, x, y );
+		return;
+	}
+
 	const FontCharsClassCharDataStruct	* data = Get_Char_Data( ch );
 	if ( data != nullptr && data->Width != 0 ) {
 
@@ -1313,15 +1458,27 @@ FontCharsClass::Blit_Char (WCHAR ch, uint16 *dest_ptr, int dest_stride, int x, i
 		//	Setup the src and destination pointers
 		//
 		int dest_inc		= (dest_stride >> 1);
-		uint16 *src_ptr	= data->Buffer;
+		const uint8 *src_ptr = data->Buffer;
 		dest_ptr				+= (dest_inc * y) + x;
 
 		//
-		//	Simply copy the data from the src buffer to the destination
+		//	TheSuperHackers @bugfix The glyph holds as many rows as the font that stored it, which is the
+		//	alternate Unicode font for characters outside the first 256. That font can be shorter than
+		//	this one, for example SimSun is 16 px where Arial is 18 px at 12 point. Read only the rows
+		//	the glyph has and clear the remaining rows, instead of reading past the glyph.
 		//
-		for ( int row = 0; row < CharHeight; row ++ ) {
+		const int glyph_rows = std::min( CharHeight, Get_Char_Font( ch )->CharHeight );
+
+		int row;
+
+		//
+		//	Copy the data from the src buffer to the destination, rebuilding the A4R4G4B4 texel
+		//	from the stored coverage value the same way Store_GDI_Char used to compose it.
+		//
+		for ( row = 0; row < glyph_rows; row ++ ) {
 			for ( int col = 0; col < data->Width; col ++ ) {
-				uint16 curData = *src_ptr;
+				const uint8 coverage = *src_ptr;
+				uint16 curData = (coverage != 0 ? 0x0FFF : 0) | ((uint16)(coverage >> 4) << 12);
 				if (col<PixelOverlap) {
 					curData |= dest_ptr[col];
 				}
@@ -1330,6 +1487,88 @@ FontCharsClass::Blit_Char (WCHAR ch, uint16 *dest_ptr, int dest_stride, int x, i
 			}
 			dest_ptr	+= dest_inc;
 		}
+
+		//
+		//	The remaining rows are empty.
+		//
+		for ( ; row < CharHeight; row ++ ) {
+			::memset( dest_ptr, 0, data->Width * sizeof( uint16 ) );
+			dest_ptr	+= dest_inc;
+		}
+	}
+}
+
+
+////////////////////////////////////////////////////////////////////////////////////
+//
+//	Has_Glyph
+//
+// GeneralsX @feature felipebraz 27/09/2026 Test if font contains a valid glyph mapping
+////////////////////////////////////////////////////////////////////////////////////
+bool
+FontCharsClass::Has_Glyph (WCHAR ch) const
+{
+#if defined(_WIN32)
+	if ( MemDC == nullptr ) {
+		return false;
+	}
+	WORD glyph_index = 0;
+	if ( ::GetGlyphIndicesW( MemDC, &ch, 1, &glyph_index, GGI_MARK_NONEXISTING_GLYPHS ) == GDI_ERROR ) {
+		return false;
+	}
+	return glyph_index != 0xFFFF;
+#elif defined(SAGE_USE_FREETYPE)
+	if ( FTFace == nullptr ) {
+		return false;
+	}
+	return FT_Get_Char_Index( FTFace, ch ) != 0;
+#else
+	return false;
+#endif
+}
+
+
+////////////////////////////////////////////////////////////////////////////////////
+//
+//	Update_Current_Buffer
+//
+////////////////////////////////////////////////////////////////////////////////////
+void
+FontCharsClass::Update_Current_Buffer (int char_width)
+{
+	const int char_len = char_width * CharHeight;
+
+	//
+	//	Check to see if we need to allocate a new buffer
+	//
+	bool needs_new_buffer = (BufferList.Count () == 0);
+	if (needs_new_buffer == false) {
+
+		//
+		//	Would we extend past this buffer?
+		//
+		if ( (CurrPixelOffset + char_len) > BufferList[BufferList.Count () - 1].Length ) {
+			needs_new_buffer = true;
+		}
+	}
+
+	//
+	//	Do we need to create a new surface?
+	//
+	if (needs_new_buffer)
+	{
+		//	TheSuperHackers @fix Ceil the block size to the char size to make it fit.
+		//	TheSuperHackers @tweak Ramp the first blocks up to the full size, because a font whose
+		//	working set is a handful of glyphs would otherwise pay for a whole block of them.
+		//	Halving rather than one small first block is what keeps such a font from being pushed
+		//	into a full sized second block.
+		//
+		const int shift = 2 - std::min( BufferList.Count(), 2 );
+		const int length = std::max( std::max( GlyphBlockBytes >> shift, GlyphCellBytes ), char_len );
+		WWASSERT( char_len <= length );
+
+		BufferList.Add( FontCharsBuffer( length, W3DNEWARRAY uint8[length] ) );
+		CurrPixelOffset = 0;
 	}
 }
 
@@ -1345,8 +1584,8 @@ FontCharsClass::Blit_Char (WCHAR ch, uint16 *dest_ptr, int dest_stride, int x, i
 const FontCharsClassCharDataStruct *
 FontCharsClass::Store_GDI_Char (WCHAR ch)
 {
-	int width	= PointSize * 2;
-	int height	= PointSize * 2;
+	const int width = GlyphBitmapWidth;
+	const int height = GlyphBitmapHeight;
 
 	//
 	//	Draw the character into the memory DC
@@ -1364,12 +1603,20 @@ FontCharsClass::Store_GDI_Char (WCHAR ch)
 	SIZE char_size = { 0 };
 	::GetTextExtentPoint32W( MemDC, &ch, 1, &char_size );
 	char_size.cx += PixelOverlap + xOrigin;
+
+	//
+	//	TheSuperHackers @fix ExtTextOutW clipped the glyph to the scratch bitmap, so the copy
+	//	below must not read beyond it either, whatever extent GDI reports. A malformed font can
+	//	report nothing at all, which leaves a character of zero width that everything skips.
+	//
+	char_size.cx = std::clamp ((int)char_size.cx, 0, width);
+	char_size.cy = std::clamp ((int)char_size.cy, 0, height);
 	//
 	//	Get a pointer to the surface that this character should use
 	//
 	Update_Current_Buffer( char_size.cx );
-	uint16* curr_buffer_p = BufferList[BufferList.Count () - 1]->Buffer;
-	curr_buffer_p += CurrPixelOffset;
+	uint8* glyph_buffer_p = BufferList[BufferList.Count () - 1].Buffer + CurrPixelOffset;
+	uint8* curr_buffer_p = glyph_buffer_p;
 
 	//
 	//	Copy the BMP contents to the buffer
@@ -1422,18 +1669,22 @@ FontCharsClass::Store_GDI_Char (WCHAR ch)
  			}
 #endif
 
-			uint16 pixel_color = 0;
-			if (pixel_value != 0) {
-				pixel_color = 0x0FFF;
-			}
-
 			//
-			//	Convert the pixel intensity from 8bit to 4bit and
-			// store it in our buffer
+			//	Store the raw intensity.
+			//	TheSuperHackers @tweak The glyph is cached as one byte of GDI coverage per pixel.
+			//	Blit_Char rebuilds the A4R4G4B4 texel from it, which is exact because the stored
+			//	color only ever depends on whether the coverage is zero.
 			//
-			uint8 alpha_value	= ((pixel_value >> 4) & 0xF);
-			*curr_buffer_p++	= pixel_color | (alpha_value << 12);
+			*curr_buffer_p++ = pixel_value;
 		}
+	}
+
+	//
+	//	TheSuperHackers @fix Blit_Char always reads CharHeight rows, so any row GDI did not
+	//	report must not be left at whatever the freshly allocated block happened to contain.
+	//
+	if (char_size.cy < CharHeight) {
+		::memset (curr_buffer_p, 0, (CharHeight - char_size.cy) * char_size.cx);
 	}
 
 	//
@@ -1442,7 +1693,7 @@ FontCharsClass::Store_GDI_Char (WCHAR ch)
 	FontCharsClassCharDataStruct *char_data	= W3DNEW FontCharsClassCharDataStruct;
 	char_data->Value				= ch;
 	char_data->Width				= char_size.cx;
-	char_data->Buffer				= BufferList[BufferList.Count () - 1]->Buffer + CurrPixelOffset;
+	char_data->Buffer				= glyph_buffer_p;
 
 	//
 	//	Insert this character into our array
@@ -1454,9 +1705,10 @@ FontCharsClass::Store_GDI_Char (WCHAR ch)
 	}
 
 	//
-	//	Advance the character position
+	//	Advance the character position. This matches both what Update_Current_Buffer reserved and
+	//	what Blit_Char reads back; char_size.cx already includes PixelOverlap.
 	//
-	CurrPixelOffset += ((char_size.cx+PixelOverlap) * CharHeight);
+	CurrPixelOffset += (char_size.cx * CharHeight);
 
 	//
 	//	Return the index of the entry we just added
@@ -1481,6 +1733,43 @@ FontCharsClass::Create_GDI_Font (const char *font_name)
 		font_name = fontToUseForGenerals;
 		doingGenerals = true;
 	}
+
+#if defined(_WIN32)
+	// GeneralsX @bugfix felipebraz 29/09/2026 Register and resolve Font Awesome Brands for Windows GDI
+	bool is_fa_brands = (font_name != nullptr && (
+		strcmp(font_name, "fa-brands-400") == 0 ||
+		strcmp(font_name, "fa-brands-400.ttf") == 0 ||
+		strcmp(font_name, "Font Awesome 6 Brands") == 0 ||
+		strcmp(font_name, "Font Awesome 6 Brands Regular") == 0 ||
+		strcmp(font_name, "FontAwesome6Brands-Regular") == 0 ||
+		strstr(font_name, "fa-brands") != nullptr ||
+		strstr(font_name, "Font Awesome 6 Brands") != nullptr ||
+		strstr(font_name, "FontAwesome6Brands") != nullptr ||
+		strstr(font_name, "Font Awesome Brands") != nullptr ||
+		strstr(font_name, "FontAwesomeBrands") != nullptr));
+
+	static bool s_brandFontRegistered = false;
+	if (is_fa_brands && !s_brandFontRegistered) {
+		const wchar_t *candidatesW[] = {
+			L"fa-brands-400.ttf",
+			L"fa-brands-400",
+			L"FontAwesome6Brands-Regular.ttf",
+			L"FontAwesome6Brands-Regular",
+			L"Font Awesome 6 Brands"
+		};
+		wchar_t font_pathW[MAX_PATH * 2] = {0};
+		if (Platform::FindLocalFontFileW(candidatesW, 5, font_pathW, sizeof(font_pathW)/sizeof(wchar_t))) {
+			int added = ::AddFontResourceExW(font_pathW, FR_PRIVATE, 0);
+			if (added > 0) {
+				s_brandFontRegistered = true;
+			}
+		}
+	}
+
+	if (is_fa_brands) {
+		font_name = "Font Awesome 6 Brands Regular";
+	}
+#endif
 
 	//
 	//	Calculate the height of the font in logical units
@@ -1509,17 +1798,92 @@ FontCharsClass::Create_GDI_Font (const char *font_name)
 								VARIABLE_PITCH, font_name);
 
 	//
+	//	Create a device context we can select the font and bitmap into
+	//
+	MemDC = ::CreateCompatibleDC (screen_dc);
+
+	//
+	//	TheSuperHackers @fix Select the font and read its metrics before creating the scratch
+	//	bitmap below, because that bitmap is sized from them. The point size alone cannot give a
+	//	safe size: a font is free to report a tmHeight or a tmMaxCharWidth larger than any guess
+	//	made from it, and Store_GDI_Char copies as many rows and columns as GDI reports.
+	//
+	OldGDIFont = (HFONT)::SelectObject (MemDC, GDIFont);
+#if defined(_WIN32)
+	if (is_fa_brands && MemDC != nullptr) {
+		WORD glyph_idx = 0;
+		WCHAR test_ch = 0xF17A; // fa-windows
+		if (::GetGlyphIndicesW(MemDC, &test_ch, 1, &glyph_idx, GGI_MARK_NONEXISTING_GLYPHS) == GDI_ERROR || glyph_idx == 0xFFFF) {
+			// If "Font Awesome 6 Brands Regular" didn't match, try "Font Awesome 6 Brands"
+			HFONT altFont = ::CreateFont(font_height, fontWidth, 0, 0, bold, italic,
+			                             FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+			                             CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+			                             VARIABLE_PITCH, "Font Awesome 6 Brands");
+			if (altFont != nullptr) {
+				::SelectObject(MemDC, altFont);
+				if (::GetGlyphIndicesW(MemDC, &test_ch, 1, &glyph_idx, GGI_MARK_NONEXISTING_GLYPHS) != GDI_ERROR && glyph_idx != 0xFFFF) {
+					::DeleteObject(GDIFont);
+					GDIFont = altFont;
+				} else {
+					::SelectObject(MemDC, GDIFont);
+					::DeleteObject(altFont);
+				}
+			}
+		}
+	}
+#endif
+
+	//
+	//	Lookup the pixel height of the font
+	//
+	TEXTMETRIC text_metric = { 0 };
+	::GetTextMetrics (MemDC, &text_metric);
+	CharHeight = text_metric.tmHeight;
+	CharAscent = text_metric.tmAscent;
+	CharOverhang = text_metric.tmOverhang;
+	if (doingGenerals) {
+		CharOverhang = 0;
+	}
+
+	//
+	//	The scratch bitmap must hold the widest glyph, the overlap column that Store_GDI_Char
+	//	appends to it and the one pixel it shifts 'W' by.
+	//
+	GlyphBitmapWidth = (int)text_metric.tmMaxCharWidth + std::max (0, (int)text_metric.tmOverhang) + PixelOverlap + 1;
+
+	// Sanity check. A font reporting absurd metrics renders clipped
+	// rather than allocating an absurd bitmap and absurd glyph buffers.
+	const int max_glyph_extent = PointSize * 4 + 8;
+	// The width is never smaller than the PointSize*2 of the retail font bitmap, because tmMaxCharWidth
+	// only covers the font's own glyphs. GDI substitutes glyphs from other fonts for characters the
+	// font lacks, and those can be wider than anything a narrow font such as Batang reports.
+	const int min_glypth_width = PointSize * 2;
+
+	GlyphBitmapWidth = std::clamp (GlyphBitmapWidth, min_glypth_width, max_glyph_extent);
+	GlyphBitmapHeight = CharHeight = std::clamp (CharHeight, 1, max_glyph_extent);
+
+	//
+	//	TheSuperHackers @tweak Size the glyph cache blocks from the widest glyph this font can produce,
+	//	so that a block always holds a whole number of glyphs and the space abandoned when one does not
+	//	fit is at most one glyph. A block always fits at least one glyph, however large the font is.
+	//
+	GlyphCellBytes = GlyphBitmapWidth * GlyphBitmapHeight;
+	GlyphBlockBytes = GlyphCellBytes * GLYPH_BLOCK_TARGET_CELLS;
+	GlyphBlockBytes = std::clamp (GlyphBlockBytes, (int)GLYPH_BLOCK_MIN_BYTES, (int)GLYPH_BLOCK_MAX_BYTES);
+	GlyphBlockBytes = std::max (GlyphCellBytes, GlyphBlockBytes);
+
+	//
 	// Set-up the fields of the BITMAPINFOHEADER
 	//	Note: Top-down DIBs use negative height in Win32.
 	//
 	BITMAPINFOHEADER bitmap_info = { 0 };
 	bitmap_info.biSize				= sizeof (BITMAPINFOHEADER);
-	bitmap_info.biWidth				= PointSize * 2;
-	bitmap_info.biHeight				= -(PointSize * 2);
+	bitmap_info.biWidth				= GlyphBitmapWidth;
+	bitmap_info.biHeight			= -GlyphBitmapHeight;
 	bitmap_info.biPlanes				= 1;
 	bitmap_info.biBitCount			= 24;
 	bitmap_info.biCompression		= BI_RGB;
-	bitmap_info.biSizeImage			= ((PointSize * PointSize * 4) * 3);
+	bitmap_info.biSizeImage			= (((GlyphBitmapWidth * 3) + 3) & ~3) * GlyphBitmapHeight;
 	bitmap_info.biXPelsPerMeter	= 0;
 	bitmap_info.biYPelsPerMeter	= 0;
 	bitmap_info.biClrUsed			= 0;
@@ -1536,34 +1900,16 @@ FontCharsClass::Create_GDI_Font (const char *font_name)
 													0L);
 
 	//
-	//	Create a device context we can select the font and bitmap into
-	//
-	MemDC = ::CreateCompatibleDC (screen_dc);
-
-	//
 	// Release our temporary screen DC
 	//
 	::ReleaseDC ((HWND)WW3D::Get_Window(), screen_dc);
 
 	//
-	//	Now select the BMP and font into the DC
+	//	Now select the BMP into the DC
 	//
 	OldGDIBitmap	= (HBITMAP)::SelectObject (MemDC, GDIBitmap);
-	OldGDIFont		= (HFONT)::SelectObject (MemDC, GDIFont);
 	::SetBkColor (MemDC, RGB (0, 0, 0));
 	::SetTextColor (MemDC, RGB (255, 255, 255));
-
-	//
-	//	Lookup the pixel height of the font
-	//
-	TEXTMETRIC text_metric = { 0 };
-	::GetTextMetrics (MemDC, &text_metric);
-	CharHeight = text_metric.tmHeight;
-	CharAscent = text_metric.tmAscent;
-	CharOverhang = text_metric.tmOverhang;
-	if (doingGenerals) {
-		CharOverhang = 0;
-	}
 
 	return GDIFont != nullptr && GDIBitmap != nullptr;
 }
@@ -1608,156 +1954,228 @@ FontCharsClass::Free_GDI_Font ()
 
 #endif // _WIN32
 
-////////////////////////////////////////////////////////////////////////////////////
-//
-//	Update_Current_Buffer (Platform-independent text buffer management)
-//
-// GeneralsX @build fbraz 11/02/2026 - Used by both Windows GDI and Linux FreeType
-////////////////////////////////////////////////////////////////////////////////////
-void
-FontCharsClass::Update_Current_Buffer (int char_width)
-{
-	//
-	//	Check to see if we need to allocate a new buffer
-	//
-	bool needs_new_buffer = (BufferList.Count () == 0);
-	if (needs_new_buffer == false) {
 
-		//
-		//	Would we extend past this buffer?
-		//
-		if ( (CurrPixelOffset + (char_width * CharHeight)) > CHAR_BUFFER_LEN ) {
-			needs_new_buffer = true;
-		}
-	}
-
-	//
-	//	Do we need to create a new surface?
-	//
-	if (needs_new_buffer)
-	{
-		FontCharsBuffer* new_buffer = W3DNEW FontCharsBuffer;
-		BufferList.Add( new_buffer );
-		CurrPixelOffset = 0;
-	}
-
-	return ;
-}
 
 #if defined(SAGE_USE_FREETYPE) && !defined(_WIN32)
 
-// GeneralsX @build FadiLabib 06/07/2026 Android, like iOS, has no fontconfig and no
-// user-visible system fonts: resolve faces from the fonts/ dir under CWD (Liberation
-// set staged by the packaging flow, arial.ttf fallback) instead of querying Fontconfig.
-#if (defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE) || defined(__ANDROID__)
-
 #include <cctype>
 #include <cstdio>
-#include <unistd.h>
+#include <cstdlib>
+#include <cstring>
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
 
 ////////////////////////////////////////////////////////////////////////////////////
 //
-//	Locate_Font_FontConfig (iOS / Android)
+//	Locate_Font_FontConfig
 //
-// iOS/Android have no fontconfig and no user-accessible system font files. Fonts are
-// resolved from a "fonts" directory below the current working directory (the
-// app's Documents folder, where game data also lives). The requested face name
-// is normalized (lowercase, spaces stripped) and tried as <name>.ttf/.otf/.ttc;
-// arial.ttf serves as the universal fallback since the game UI is Arial-based.
+// GeneralsX @feature felipebraz 26/09/2026 Universal multi-tiered font resolution:
+// Tier 1: Probe local/bundled fonts/ directory (app bundle, game root, cwd)
+// Tier 2: System Fontconfig match (desktop Linux/macOS)
+// Tier 3: Guaranteed fallback to bundled Arial (Liberation Sans)
 ////////////////////////////////////////////////////////////////////////////////////
 const char *
 FontCharsClass::Locate_Font_FontConfig (const char *font_name)
 {
+	if ( font_name == nullptr || font_name[0] == '\0' ) {
+		return nullptr;
+	}
+
+	//
+	// Normalize font name (lowercase, strip spaces, hyphens, and underscores)
+	//
 	char normalized[128];
 	int n = 0;
 	for ( const char *p = font_name; *p != '\0' && n < (int)sizeof(normalized) - 1; ++p ) {
-		if ( *p == ' ' ) {
+		if ( *p == ' ' || *p == '-' || *p == '_' ) {
 			continue;
 		}
 		normalized[n++] = (char)tolower( (unsigned char)*p );
 	}
 	normalized[n] = '\0';
 
-	static const char *extensions[] = { ".ttf", ".otf", ".ttc" };
-	char candidate[256];
-	for ( size_t i = 0; i < sizeof(extensions) / sizeof(extensions[0]); ++i ) {
-		snprintf( candidate, sizeof(candidate), "fonts/%s%s", normalized, extensions[i] );
-		if ( access( candidate, R_OK ) == 0 ) {
-			FreetypeFontPath = candidate;
+	// Map "generals" to "arial"
+	if ( strcmp( normalized, "generals" ) == 0 ) {
+		strncpy( normalized, "arial", sizeof(normalized) - 1 );
+		normalized[sizeof(normalized) - 1] = '\0';
+	}
+
+	//
+	// Prepare candidate names based on requested font and bold status
+	//
+	bool is_bold = this->IsBold || (strstr( font_name, "Bold" ) != nullptr) || (strstr( font_name, "bold" ) != nullptr);
+
+	const char *candidates[12];
+	int candidate_count = 0;
+
+	char bold_candidate[140];
+	if ( is_bold && !strstr( normalized, "bold" ) ) {
+		snprintf( bold_candidate, sizeof(bold_candidate), "%sbold", normalized );
+		candidates[candidate_count++] = bold_candidate;
+	}
+
+	candidates[candidate_count++] = normalized;
+
+	// Add common Liberation and standard aliases (exact normalized matches)
+	// GeneralsX @bugfix felipebraz 26/09/2026 Use exact alias checks to prevent matching wide-coverage fonts like Arial Unicode MS
+	bool is_arial = (strcmp( normalized, "arial" ) == 0 ||
+					 strcmp( normalized, "arialbold" ) == 0 ||
+					 strcmp( normalized, "generals" ) == 0 ||
+					 strcmp( normalized, "generalsbold" ) == 0 ||
+					 strcmp( normalized, "liberationsans" ) == 0 ||
+					 strcmp( normalized, "liberationsansbold" ) == 0);
+
+	bool is_times = (strcmp( normalized, "times" ) == 0 ||
+					 strcmp( normalized, "timesbold" ) == 0 ||
+					 strcmp( normalized, "timesnewroman" ) == 0 ||
+					 strcmp( normalized, "timesnewromanbold" ) == 0 ||
+					 strcmp( normalized, "liberationserif" ) == 0 ||
+					 strcmp( normalized, "liberationserifbold" ) == 0);
+
+	bool is_courier = (strcmp( normalized, "courier" ) == 0 ||
+					   strcmp( normalized, "courierbold" ) == 0 ||
+					   strcmp( normalized, "couriernew" ) == 0 ||
+					   strcmp( normalized, "couriernewbold" ) == 0 ||
+					   strcmp( normalized, "liberationmono" ) == 0 ||
+					   strcmp( normalized, "liberationmonobold" ) == 0);
+
+	// GeneralsX @feature felipebraz 26/09/2026 Font Awesome 6 Brands font resolution
+	bool is_fa_brands = (strcmp( normalized, "fontawesome6brands" ) == 0 ||
+	                     strcmp( normalized, "fontawesome6brands.ttf" ) == 0 ||
+	                     strcmp( normalized, "fontawesome6brandsregular" ) == 0 ||
+	                     strcmp( normalized, "fontawesome6brandsregular.ttf" ) == 0 ||
+	                     strcmp( normalized, "fontawesomebrands" ) == 0 ||
+	                     strcmp( normalized, "fontawesomebrands.ttf" ) == 0 ||
+	                     strcmp( normalized, "fabrands400" ) == 0 ||
+	                     strcmp( normalized, "fabrands400.ttf" ) == 0 ||
+	                     strcmp( normalized, "fabrands" ) == 0 ||
+	                     strcmp( normalized, "fabrands.ttf" ) == 0);
+
+	if ( is_arial ) {
+		if ( is_bold ) {
+			candidates[candidate_count++] = "LiberationSans-Bold";
+			candidates[candidate_count++] = "liberationsans-bold";
+		}
+		candidates[candidate_count++] = "LiberationSans-Regular";
+		candidates[candidate_count++] = "liberationsans-regular";
+		candidates[candidate_count++] = "LiberationSans";
+	} else if ( is_times ) {
+		if ( is_bold ) {
+			candidates[candidate_count++] = "LiberationSerif-Bold";
+			candidates[candidate_count++] = "liberationserif-bold";
+		}
+		candidates[candidate_count++] = "LiberationSerif-Regular";
+		candidates[candidate_count++] = "liberationserif-regular";
+		candidates[candidate_count++] = "LiberationSerif";
+	} else if ( is_courier ) {
+		if ( is_bold ) {
+			candidates[candidate_count++] = "LiberationMono-Bold";
+			candidates[candidate_count++] = "liberationmono-bold";
+		}
+		candidates[candidate_count++] = "LiberationMono-Regular";
+		candidates[candidate_count++] = "liberationmono-regular";
+		candidates[candidate_count++] = "LiberationMono";
+	} else if ( is_fa_brands ) {
+		candidates[candidate_count++] = "fa-brands-400";
+		candidates[candidate_count++] = "fa-brands-400.ttf";
+		candidates[candidate_count++] = "FontAwesome6Brands-Regular";
+		candidates[candidate_count++] = "Font Awesome 6 Brands";
+		candidates[candidate_count++] = "Font Awesome 6 Brands Regular";
+	}
+
+	//
+	// Tier 1: Probe local candidate font files via platform abstraction
+	// GeneralsX @refactor felipebraz 26/09/2026 Encapsulate font probing in platform layer
+	//
+	char candidate_path[1024];
+	if ( Platform::FindLocalFontFile( candidates, candidate_count, candidate_path, sizeof(candidate_path) ) ) {
+		FreetypeFontPath = candidate_path;
+		return FreetypeFontPath;
+	}
+
+	//
+	// Tier 2: System Fontconfig match (desktop Linux/macOS)
+	//
+#if !(defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE) && !defined(__EMSCRIPTEN__) && !defined(__ANDROID__)
+	FcConfig *config = FcInitLoadConfigAndFonts();
+	if ( config != nullptr ) {
+		FcPattern *pattern = FcNameParse( (const FcChar8*)font_name );
+		if ( pattern != nullptr ) {
+			FcConfigSubstitute( config, pattern, FcMatchPattern );
+			FcDefaultSubstitute( pattern );
+
+			FcResult result = FcResultNoMatch;
+			FcPattern *font = FcFontMatch( config, pattern, &result );
+			if ( font != nullptr && result == FcResultMatch ) {
+				// GeneralsX @bugfix felipebraz 27/09/2026 Guard brand queries against generic sans fallbacks from FcFontMatch
+				bool match_valid = true;
+				if ( is_fa_brands ) {
+					FcChar8 *family = nullptr;
+					if ( FcPatternGetString( font, FC_FAMILY, 0, &family ) == FcResultMatch && family != nullptr ) {
+						if ( strstr( (const char*)family, "Font Awesome" ) == nullptr &&
+							 strstr( (const char*)family, "FontAwesome" ) == nullptr &&
+							 strstr( (const char*)family, "Brands" ) == nullptr ) {
+							match_valid = false;
+						}
+					} else {
+						match_valid = false;
+					}
+				}
+
+				if ( match_valid ) {
+					FcChar8 *file_path = nullptr;
+					if ( FcPatternGetString( font, FC_FILE, 0, &file_path ) == FcResultMatch && file_path != nullptr ) {
+						if ( Platform::IsFileReadable( (const char*)file_path ) ) {
+							FreetypeFontPath = (const char*)file_path;
+							FcPatternDestroy( font );
+							FcPatternDestroy( pattern );
+							FcConfigDestroy( config );
+							return FreetypeFontPath;
+						}
+					}
+				}
+				FcPatternDestroy( font );
+			}
+			FcPatternDestroy( pattern );
+		}
+		FcConfigDestroy( config );
+	}
+#endif
+
+	//
+	// Tier 3: Universal fallback to bundled Arial/Liberation font for recognized core UI fonts
+	// GeneralsX @bugfix felipebraz 26/09/2026 Guard Tier 3 so unresolved Unicode/CJK fonts return nullptr and allow caller fallback delegation
+	//
+#if defined(__EMSCRIPTEN__)
+	if ( !is_fa_brands ) {
+#else
+	if ( is_arial || is_times || is_courier ) {
+#endif
+		static const char *fallback_names_bold[] = {
+			"arialbold.ttf",
+			"arial.ttf",
+			"LiberationSans-Bold.ttf",
+			"LiberationSans-Regular.ttf"
+		};
+		static const char *fallback_names_reg[] = {
+			"arial.ttf",
+			"LiberationSans-Regular.ttf"
+		};
+		const char *const *fnames = is_bold ? fallback_names_bold : fallback_names_reg;
+		int fcount = is_bold ? 4 : 2;
+		if ( Platform::FindLocalFontFile( fnames, fcount, candidate_path, sizeof(candidate_path) ) ) {
+			fprintf( stderr, "[Font] Note: Font '%s' not found; falling back to bundled '%s'\n", font_name, candidate_path );
+			fflush( stderr );
+			FreetypeFontPath = candidate_path;
 			return FreetypeFontPath;
 		}
 	}
 
-	// Fall back to the Arial-equivalent face shipped with the app
-	if ( access( "fonts/arial.ttf", R_OK ) == 0 ) {
-		FreetypeFontPath = "fonts/arial.ttf";
-		return FreetypeFontPath;
-	}
-
+	fprintf( stderr, "[Font] WARNING: Unable to resolve font '%s' (all tiers exhausted)\n", font_name );
+	fflush( stderr );
 	return nullptr;
 }
-
-#else // !TARGET_OS_IPHONE && !__ANDROID__
-
-////////////////////////////////////////////////////////////////////////////////////
-//
-//	Locate_Font_FontConfig
-//
-// TheSuperHackers @feature FreeType port 10/02/2026 Locate system font using Fontconfig
-////////////////////////////////////////////////////////////////////////////////////
-const char *
-FontCharsClass::Locate_Font_FontConfig (const char *font_name)
-{
-	//
-	//	Initialize Fontconfig library
-	//
-	FcConfig *config = FcInitLoadConfigAndFonts();
-	if ( config == nullptr ) {
-		return nullptr;
-	}
-
-	//
-	//	Create a pattern for the requested font
-	//
-	FcPattern *pattern = FcNameParse( (const FcChar8*)font_name );
-	if ( pattern == nullptr ) {
-		FcConfigDestroy( config );
-		return nullptr;
-	}
-
-	//
-	//	Configure the pattern
-	//
-	FcConfigSubstitute( config, pattern, FcMatchPattern );
-	FcDefaultSubstitute( pattern );
-
-	//
-	//	Find the best match
-	//
-	FcResult result = FcResultNoMatch;
-	FcPattern *font = FcFontMatch( config, pattern, &result );
-
-	const char *font_path = nullptr;
-	if ( font != nullptr && result == FcResultMatch ) {
-		//
-		//	Extract the font file path
-		//
-		FcChar8 *file_path = nullptr;
-		if ( FcPatternGetString( font, FC_FILE, 0, &file_path ) == FcResultMatch ) {
-			FreetypeFontPath = (const char*)file_path;
-			font_path = FreetypeFontPath;
-		}
-
-		FcPatternDestroy( font );
-	}
-
-	FcPatternDestroy( pattern );
-	FcConfigDestroy( config );
-
-	return font_path;
-}
-
-#endif // !TARGET_OS_IPHONE && !__ANDROID__
 
 
 ////////////////////////////////////////////////////////////////////////////////////
@@ -1843,19 +2261,6 @@ FontCharsClass::Create_Freetype_Font (const char *font_name)
 		return false;
 	}
 
-	// GeneralsX @bugfix fbraz 03/06/2026 Log FreeType font details for Cyrillic font issue
-	{
-		char log_buffer[512];
-		sprintf(log_buffer,
-			"[GX-ISSUE144] Freetype path=%s name=%s family=%s num_glyphs=%ld has_Cyrillic_Caps=%s",
-			font_path,
-			font_name,
-			FTFace->family_name ? FTFace->family_name : "<null>",
-			FTFace->num_glyphs,
-			FT_Get_Char_Index(FTFace, 0x0410) != 0 ? "YES" : "NO");
-		fprintf(stderr, "%s\n", log_buffer);
-	}
-
 	if ( doingGenerals ) {
 		CharOverhang = 0;
 	}
@@ -1866,6 +2271,32 @@ FontCharsClass::Create_Freetype_Font (const char *font_name)
 	PixelOverlap = (-font_height) / 8;
 	if ( PixelOverlap < 0 ) PixelOverlap = 0;
 	if ( PixelOverlap > 4 ) PixelOverlap = 4;
+
+	//
+	//	The scratch bitmap must hold the widest glyph, the overlap column that Store_Freetype_Char
+	//	appends to it and the one pixel it shifts by.
+	//
+	int max_char_width = 0;
+	if ( FTFace->size != nullptr ) {
+		max_char_width = FTFace->size->metrics.max_advance >> 6;
+	}
+	GlyphBitmapWidth = max_char_width + PixelOverlap + 1;
+
+	const int max_glyph_extent = PointSize * 4 + 8;
+	const int min_glyph_width = PointSize * 2;
+
+	GlyphBitmapWidth = std::clamp (GlyphBitmapWidth, min_glyph_width, max_glyph_extent);
+	GlyphBitmapHeight = CharHeight = std::clamp (CharHeight, 1, max_glyph_extent);
+
+	//
+	//	Size the glyph cache blocks from the widest glyph this font can produce,
+	//	so that a block always holds a whole number of glyphs and the space abandoned when one does not
+	//	fit is at most one glyph. A block always fits at least one glyph, however large the font is.
+	//
+	GlyphCellBytes = GlyphBitmapWidth * GlyphBitmapHeight;
+	GlyphBlockBytes = GlyphCellBytes * GLYPH_BLOCK_TARGET_CELLS;
+	GlyphBlockBytes = std::clamp (GlyphBlockBytes, (int)GLYPH_BLOCK_MIN_BYTES, (int)GLYPH_BLOCK_MAX_BYTES);
+	GlyphBlockBytes = std::max (GlyphBlockBytes, GlyphCellBytes);
 
 	return true;
 }
@@ -1884,17 +2315,6 @@ FontCharsClass::Store_Freetype_Char (WCHAR ch)
 	//	Get the glyph index for the character
 	//
 	FT_UInt glyph_index = FT_Get_Char_Index( FTFace, ch );
-
-	// GeneralsX @bugfix fbraz 03/06/2026 Log ALL Cyrillic character rendering attempts
-	if (ch >= 0x0400 && ch <= 0x04FF) {
-		char log_buffer[512];
-		sprintf(log_buffer,
-			"[GX-ISSUE144] Store_Freetype_Char U+%04X glyph_idx=%u font=%s",
-			(unsigned int)ch,
-			(unsigned int)glyph_index,
-			GDIFontName.str());
-		fprintf(stderr, "%s\n", log_buffer);
-	}
 
 	//
 	//	Load the glyph (without rendering yet)
@@ -1925,13 +2345,19 @@ FontCharsClass::Store_Freetype_Char (WCHAR ch)
 	//
 	//	Calculate character width (advance + overlap)
 	//
-	unsigned int char_width = glyph->advance.x >> 6;
+	int char_width = static_cast<int>(glyph->advance.x >> 6);
 
 	//
 	//	Sometimes bitmap is wider than advancement (fix it)
 	//
-	if ( char_width < glyph->bitmap.width + glyph->bitmap_left ) {
-		char_width = glyph->bitmap.width + glyph->bitmap_left;
+	// GeneralsX @bugfix fbraz3 12/09/2026 bitmap_left is signed and negative for combining marks
+	// (e.g. U+0303); the old unsigned add wrapped to ~4 billion and corrupted the buffer index below.
+	int bitmap_extent = static_cast<int>(glyph->bitmap.width) + glyph->bitmap_left;
+	if ( char_width < bitmap_extent ) {
+		char_width = bitmap_extent;
+	}
+	if ( char_width < 0 ) {
+		char_width = 0;
 	}
 	char_width += PixelOverlap + x_pos;
 
@@ -1939,8 +2365,7 @@ FontCharsClass::Store_Freetype_Char (WCHAR ch)
 	//	Get a pointer to the buffer for this character (allocates if needed)
 	//
 	Update_Current_Buffer( char_width );
-	uint16 *curr_buffer_p = BufferList[BufferList.Count() - 1]->Buffer;
-	curr_buffer_p += CurrPixelOffset;
+	uint8 *curr_buffer_p = BufferList[BufferList.Count() - 1].Buffer + CurrPixelOffset;
 
 	//
 	//	Calculate bitmap offsets (match GDI baseline)
@@ -1956,29 +2381,29 @@ FontCharsClass::Store_Freetype_Char (WCHAR ch)
 	if ( y_offset < 0 ) y_offset = 0;
 
 	//
-	//	Copy FreeType bitmap to our buffer (convert 8-bit gray → 16-bit format)
+	//	TheSuperHackers @fix Blit_Char always reads CharHeight rows, so any row FreeType did not
+	//	report must not be left at whatever the freshly allocated block happened to contain.
 	//
+	::memset( curr_buffer_p, 0, CharHeight * char_width );
+
+	//
+	//	Copy FreeType bitmap to our buffer (8-bit grayscale format)
+	//
+	// GeneralsX @bugfix fbraz3 13/09/2026 Clip columns so a wide glyph with negative bitmap_left
+	// (combining marks) never writes past this character's slot into the next one.
+	const int skip_cols = (glyph->bitmap_left < 0) ? -glyph->bitmap_left : 0;
+	const int max_cols = char_width - x_offset;
 	for ( unsigned int row = 0; row < glyph->bitmap.rows; row++ ) {
+		// GeneralsX @bugfix felipebraz 26/09/2026 Guard row write bounds against CharHeight
+		if ( (y_offset + static_cast<int>(row)) >= CharHeight ) {
+			break;
+		}
 		int src_index = row * glyph->bitmap.pitch;
 		int dst_index = (y_offset + row) * char_width;
 
-		for ( unsigned int col = 0; col < glyph->bitmap.width; col++ ) {
-			//
-			//	Get 8-bit grayscale pixel
-			//
+		for ( int col = skip_cols; col < static_cast<int>(glyph->bitmap.width) && (col - skip_cols) < max_cols; col++ ) {
 			uint8 pixel_value = glyph->bitmap.buffer[src_index + col];
-
-			uint16 pixel_color = 0;
-			if ( pixel_value != 0 ) {
-				pixel_color = 0x0FFF;	// White (12-bit RGB444)
-			}
-
-			//
-			//	Format: 4-bit alpha (top nibble) + 12-bit color (bottom bits)
-			//	SAME FORMAT AS GDI IMPLEMENTATION
-			//
-			uint8 alpha_value = (pixel_value >> 4) & 0xF;
-			curr_buffer_p[dst_index + x_offset + col] = pixel_color | (alpha_value << 12);
+			curr_buffer_p[dst_index + x_offset + (col - skip_cols)] = pixel_value;
 		}
 	}
 
@@ -1988,7 +2413,7 @@ FontCharsClass::Store_Freetype_Char (WCHAR ch)
 	FontCharsClassCharDataStruct *char_data = W3DNEW FontCharsClassCharDataStruct;
 	char_data->Value = ch;
 	char_data->Width = (short)char_width;
-	char_data->Buffer = BufferList[BufferList.Count() - 1]->Buffer + CurrPixelOffset;
+	char_data->Buffer = BufferList[BufferList.Count() - 1].Buffer + CurrPixelOffset;
 
 	//
 	//	Insert into character array (ASCII or Unicode)
@@ -2118,8 +2543,8 @@ FontCharsClass::Grow_Unicode_Array (WCHAR ch)
 		return ;
 	}
 
-	uint16 first_index	= min( FirstUnicodeChar, static_cast<uint16>(ch) );
-	uint16 last_index		= max( LastUnicodeChar, static_cast<uint16>(ch) );
+	uint16 first_index	= std::min( static_cast<uint16>(ch), FirstUnicodeChar );
+	uint16 last_index		= std::max( static_cast<uint16>(ch), LastUnicodeChar );
 	uint16 count			= (last_index - first_index) + 1;
 
 	//

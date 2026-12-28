@@ -40,10 +40,10 @@
 #include "GameLogic/GameLogic.h"
 
 //-------------------------------------------------------------------------------------------------
-BeaconClientUpdateModuleData::BeaconClientUpdateModuleData() :
-	m_framesBetweenRadarPulses(30),
-	m_radarPulseDuration(15)
+BeaconClientUpdateModuleData::BeaconClientUpdateModuleData()
 {
+	m_framesBetweenRadarPulses.setFixedValue(30);
+	m_radarPulseDuration.setFixedValue(15);
 }
 
 //-------------------------------------------------------------------------------------------------
@@ -104,18 +104,16 @@ static ParticleSystem* createParticleSystem( Drawable *draw )
 					system->attachToDrawable( draw );
 			}
 			else// This is a failsafe... if someone has monkeyed with the particle system names, or the MP house colors
-			{// THis this will whip up a new particle system to match the house color provided
+			{
+				// THis this will whip up a new particle system to match the house color provided
 				templateName.format("BeaconSmokeFFFFFF");
 				const ParticleSystemTemplate *failsafeTemplate = TheParticleSystemManager->findTemplate( templateName );
 				DEBUG_ASSERTCRASH(failsafeTemplate, ("Doh, this is bad \n I Could not even find the white particle system to make a failsafe system out of."));
-				if (failsafeTemplate)
+				system = TheParticleSystemManager->createParticleSystem( failsafeTemplate );
+				if (system)
 				{
-					system = TheParticleSystemManager->createParticleSystem( failsafeTemplate );
-					if (system)
-					{
-						system->attachToDrawable( draw );
-						system->tintAllColors( obj->getIndicatorColor() );
-					}
+					system->attachToDrawable( draw );
+					system->tintAllColors( obj->getIndicatorColor() );
 				}
 			}
 		}

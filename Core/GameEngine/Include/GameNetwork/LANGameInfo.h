@@ -79,6 +79,7 @@ private:
 
 public:
 	LANGameInfo();
+	virtual ~LANGameInfo() override {}
 	void setSlot( Int slotNum, LANGameSlot slotInfo );	///< Set the slot state (human, open, AI, etc)
 	LANGameSlot* getLANSlot( Int slotNum );							///< Get the slot
 	const LANGameSlot* getConstLANSlot( Int slotNum ) const;							///< Get the slot
@@ -87,6 +88,9 @@ public:
 
 	UnsignedInt getLastHeard() { return m_lastHeard; }
 	void setLastHeard( UnsignedInt lastHeard ) { m_lastHeard = lastHeard; }
+	// GeneralsX @feature Captain97r 12/12/2026 The room owns the rate. Zero marks an unsupported profile.
+	Int getSimulationRate() const { return m_simulationRate; }
+	void setSimulationRate(Int rate) { m_simulationRate = rate == BaseFps || rate == 60 ? rate : 0; }
 	LANGameInfo *getNext() { return m_next; }
 	void setNext( LANGameInfo *next ) { m_next = next; }
 
@@ -163,6 +167,7 @@ public:
 
 
 private:
+	Int m_simulationRate = 0;
 	LANGameInfo *m_next;																///< Pointer for linked list
 	UnsignedInt m_lastHeard;														///< The last time we heard from this game (for timeout purposes)
 	UnicodeString m_gameName;														///< Game name.  @todo: are game names based off of host player names?

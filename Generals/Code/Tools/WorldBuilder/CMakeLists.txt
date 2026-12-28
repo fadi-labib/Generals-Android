@@ -194,6 +194,13 @@ set(WORLDBUILDER_SRC
 
 add_executable(g_worldbuilder WIN32)
 
+set_target_file_info(g_worldbuilder
+    OUTPUT_NAME WorldBuilderV
+    OUTPUT_SUFFIX
+    DESCRIPTION "World Builder"
+    RC_FILE res/WorldBuilder.rc
+)
+
 target_include_directories(g_worldbuilder PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     include
@@ -203,17 +210,14 @@ target_include_directories(g_worldbuilder PRIVATE
 target_compile_definitions(g_worldbuilder PRIVATE _AFXDLL)
 
 target_precompile_headers(g_worldbuilder PRIVATE
-    [["Utility/CppMacros.h"]] # Must be first, to be removed when abandoning VC6
-    [["always.h"]]
+    [["Precompiled/BasePrecomp.h"]] # Must be first
+    [["WWLib/always.h"]]
     [["Common/STLTypedefs.h"]]
     [["StdAfx.h"]]
-    [["WWCommon.h"]]
+    [["WWLib/WWCommon.h"]]
 )
 
 target_link_libraries(g_worldbuilder PRIVATE
-    d3d8lib
-    core_browserdispatch
-    g_gameengine
     g_gameenginedevice
     gi_always
     imm32
@@ -225,9 +229,6 @@ if(WIN32 OR "${CMAKE_SYSTEM}" MATCHES "Windows")
     target_link_options(g_worldbuilder PRIVATE /NODEFAULTLIB:libci.lib /NODEFAULTLIB:libc.lib)
 
     target_sources(g_worldbuilder PRIVATE res/WorldBuilder.rc)
-    set_target_properties(g_worldbuilder PROPERTIES OUTPUT_NAME "WorldBuilderV${RTS_BUILD_OUTPUT_SUFFIX}")
-else()
-    set_target_properties(g_worldbuilder PROPERTIES OUTPUT_NAME "worldbuilderv${RTS_BUILD_OUTPUT_SUFFIX}")
 endif()
 
 target_sources(g_worldbuilder PRIVATE ${WORLDBUILDER_SRC})

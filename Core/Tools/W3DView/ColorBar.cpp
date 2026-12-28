@@ -28,6 +28,8 @@
 #include "resource.h"
 #include <math.h>
 
+#include <Utility/algorithm_adapter.h>
+
 
 #ifdef RTS_DEBUG
 #define new DEBUG_NEW
@@ -229,7 +231,7 @@ fnColorBarProc
 		{
 			// Get the creation information from the window handle
 			ColorBarClass *pwnd = (ColorBarClass *)::GetProp (hwnd, "CLASSPOINTER");
-			BOOL created = (BOOL)::GetProp (hwnd, "CREATED");
+			BOOL created = (BOOL)(uintptr_t)::GetProp (hwnd, "CREATED");
 
 			if (pwnd != nullptr) {
 				pwnd->Detach ();
@@ -1215,7 +1217,6 @@ ColorBarClass::Paint_Key_Frame (int x_pos, int y_pos)
 	// we take that into account.
 	int alignment_offset = (m_iMarkerWidth * 3) % 4;
 	alignment_offset = (alignment_offset != 0) ? (4 - alignment_offset) : 0;
-	int marker_scanline = (m_iMarkerWidth * 3) + alignment_offset;
 	int width_in_bytes = m_iMarkerWidth * 3;
 
 	if ((m_pBits != nullptr) && (m_pKeyFrameBits != nullptr)) {
@@ -1438,8 +1439,8 @@ ColorBarClass::OnMouseMove
 			//
 			//	Ensure the marker is in bounds
 			//
-			new_percent = max (min_percent, new_percent);
-			new_percent = min (max_percent, new_percent);
+			new_percent = std::max (new_percent, min_percent);
+			new_percent = std::min (new_percent, max_percent);
 
 			//
 			//	Move the marker
@@ -1624,8 +1625,8 @@ void
 ColorBarClass::Set_Selection_Pos (float pos)
 {
 	// Ensure the new position is in bounds
-	pos = max (pos, m_MinPos);
-	pos = min (pos, m_MaxPos);
+	pos = std::max (m_MinPos, pos);
+	pos = std::min (m_MaxPos, pos);
 
 	// Move the selection
 	Move_Selection (pos, false);
@@ -1650,8 +1651,8 @@ ColorBarClass::Move_Selection (CPoint point, bool send_notify)
 		percent = (((float)(point.y - m_ColorArea.top)) / ((float)m_ColorArea.Height ()));
 	}
 	float new_pos = m_MinPos + (percent * (m_MaxPos - m_MinPos));
-	new_pos = max (new_pos, m_MinPos);
-	new_pos = min (new_pos, m_MaxPos);
+	new_pos = std::max (m_MinPos, new_pos);
+	new_pos = std::min (m_MaxPos, new_pos);
 
 	// Do the actual move
 	Move_Selection (new_pos, send_notify);
@@ -1757,8 +1758,8 @@ ColorBarClass::Get_Color
 	}
 
 	if (found) {
-		int start_pos = m_ColorPoints[key_index].StartPos;
-		int end_pos = m_ColorPoints[key_index].EndPos;
+		//int start_pos = m_ColorPoints[key_index].StartPos;
+		//int end_pos = m_ColorPoints[key_index].EndPos;
 
 		//float ticks = pixel_pos - start_pos) / float(end_pos - start_pos);
 		float ticks = float(pixel_pos) - float(m_ColorPoints[key_index].StartPos);
@@ -1797,7 +1798,7 @@ ColorBarClass::Clear_Points ()
 // Set_User_Data
 //
 bool
-ColorBarClass::Set_User_Data (int index, DWORD data)
+ColorBarClass::Set_User_Data (int index, uintptr_t data)
 {
 	bool retval = false;
 	if ((index >= 0) && (index < m_iColorPoints)) {
@@ -1813,10 +1814,10 @@ ColorBarClass::Set_User_Data (int index, DWORD data)
 //
 // Get_User_Data
 //
-DWORD
+uintptr_t
 ColorBarClass::Get_User_Data (int index)
 {
-	DWORD data = 0;
+	uintptr_t data = 0;
 	if ((index >= 0) && (index < m_iColorPoints)) {
 		data = m_ColorPoints[index].user_data;
 	}

@@ -31,8 +31,6 @@
  *                                                                                             *
  *                    $Revision:: 3                                                           $*
  *                                                                                             *
- *---------------------------------------------------------------------------------------------*
- * Functions:                                                                                  *
  * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - */
 
 
@@ -40,10 +38,12 @@
 #include "assetmgr.h"
 #include "htree.h"
 #include "motchan.h"
-#include "chunkio.h"
+#include "WWLib/chunkio.h"
 #include "w3d_file.h"
-#include "wwdebug.h"
-#include <nstrdup.h>
+#include "WWDebug/wwdebug.h"
+#include <WWLib/nstrdup.h>
+
+#include <Utility/algorithm_adapter.h>
 
 
 
@@ -283,7 +283,7 @@ bool	HAnimComboClass::Normalize_Weights()
 	bool none_pivot_maps = true;
 	int num_anim_pivots = 100000;
 	for (anim_idx = 0; anim_idx < anim_count; anim_idx++ ) {
-		num_anim_pivots = MIN(num_anim_pivots, Peek_Motion(anim_idx)->Get_Num_Pivots());
+		num_anim_pivots = std::min(Peek_Motion(anim_idx)->Get_Num_Pivots(), num_anim_pivots);
 		bool has_pivot_map = Peek_Pivot_Weight_Map(anim_idx) != nullptr;
 		all_pivot_maps &= has_pivot_map;
 		none_pivot_maps &= !has_pivot_map;
@@ -304,7 +304,7 @@ bool	HAnimComboClass::Normalize_Weights()
 		}
 
 		// weight_total should be very close to 1. If not, normalize this pivot's weights
-		if (weight_total != 0.0 && WWMath::Fabs( weight_total - 1.0 ) > WWMATH_EPSILON) {
+		if (weight_total != 0.0 && WWMath::Fabsf_Legacy( weight_total - 1.0 ) > WWMATH_EPSILON) {
 			float oo_total = 1.0f / weight_total;
 			for (anim_idx = 0; anim_idx < anim_count; anim_idx++ ) {
 				if (Peek_Motion(anim_idx) != nullptr ) {
@@ -329,7 +329,7 @@ bool	HAnimComboClass::Normalize_Weights()
 				}
 
 				// weight_total should be very close to 1. If not, normalize this pivot's weights
-				if (weight_total != 0.0 && WWMath::Fabs( weight_total - 1.0 ) > WWMATH_EPSILON) {
+				if (weight_total != 0.0 && WWMath::Fabsf_Legacy( weight_total - 1.0 ) > WWMATH_EPSILON) {
 					float oo_total = 1.0f / weight_total;
 					for (anim_idx = 0; anim_idx < anim_count; anim_idx++ ) {
 						if (Peek_Motion(anim_idx) != nullptr ) {

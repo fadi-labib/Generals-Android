@@ -120,6 +120,9 @@ void PointDefenseLaserUpdate::onObjectCreated()
 //-------------------------------------------------------------------------------------------------
 /** The update callback. */
 //-------------------------------------------------------------------------------------------------
+// GeneralsX @feature Codex 22/11/2026 The scan or shot itself occupies the last tick after its countdown.
+static inline Int getExtraCountdownTicks() { return logicFramesFromBaseFrames(1) - 1; }
+
 UpdateSleepTime PointDefenseLaserUpdate::update()
 {
 /// @todo srj use SLEEPY_UPDATE here
@@ -143,7 +146,7 @@ UpdateSleepTime PointDefenseLaserUpdate::update()
 		fireWhenReady(); //Only happens if something is tracked.
 		return UPDATE_SLEEP_NONE;
 	}
-	m_nextScanFrames = data->m_scanFrames;
+	m_nextScanFrames = data->m_scanFrames + getExtraCountdownTicks();
 
 	//Periodic scanning (expensive)
 	if( scanClosestTarget() )
@@ -167,7 +170,7 @@ void PointDefenseLaserUpdate::fireWhenReady()
 		bonus.clear();
 		Real fireRange = data->m_weaponTemplate->getAttackRange( bonus );
 		Object *me = getObject();
-		Real fDist = sqrt( ThePartitionManager->getDistanceSquared( me, target, FROM_CENTER_2D ) );
+		Real fDist = WWMath::Sqrt( ThePartitionManager->getDistanceSquared( me, target, FROM_CENTER_2D ) );
 		if( fDist < fireRange )
 		{
 			//We are currently in range!
@@ -179,12 +182,12 @@ void PointDefenseLaserUpdate::fireWhenReady()
 			{
 				//We were in range last frame, but the target has moved out of firing range, so
 				//re-evaluate by forcing a new scan.
-				m_nextScanFrames = GameLogicRandomValue( 0, 3 );
+				m_nextScanFrames = logicFramesFromBaseFrames(GameLogicRandomValue(0, 3));
 				m_bestTargetID = INVALID_ID;
 				if( !m_nextScanFrames )
 				{
 					scanClosestTarget();
-					m_nextScanFrames = data->m_scanFrames;
+					m_nextScanFrames = data->m_scanFrames + getExtraCountdownTicks();
 					target = nullptr; //Set target to nullptr so we don't shoot at it (might be out of range)
 				}
 			}
@@ -219,17 +222,17 @@ void PointDefenseLaserUpdate::fireWhenReady()
 				deleteInstance(w);
 
 				// And now that we have shot, set our internal reload timer.
-				m_nextShotAvailableInFrames = wt->getDelayBetweenShots( bonus );
+				m_nextShotAvailableInFrames = wt->getDelayBetweenShots(bonus) + getExtraCountdownTicks();
 			}
 
 			if( target->isEffectivelyDead() )
 			{
-				m_nextScanFrames = GameLogicRandomValue( 0, 3 );
+				m_nextScanFrames = logicFramesFromBaseFrames(GameLogicRandomValue(0, 3));
 				m_bestTargetID = INVALID_ID;
 				if( !m_nextScanFrames )
 				{
 					scanClosestTarget();
-					m_nextScanFrames = data->m_scanFrames;
+					m_nextScanFrames = data->m_scanFrames + getExtraCountdownTicks();
 				}
 			}
 		}
@@ -256,6 +259,14 @@ Object* PointDefenseLaserUpdate::scanClosestTarget()
 
 	for( Object *other = iter->first(); other; other = iter->next() )
 	{
+#if !RETAIL_COMPATIBLE_CRC
+		// TheSuperHackers @bugfix Stubbjax 19/12/2026 Prevent attempting to target dead units.
+		if (other->isEffectivelyDead())
+		{
+			continue;
+		}
+#endif
+
 		if( other->isAnyKindOf( data->m_primaryTargetKindOf ) )
 		{
 			//Primary target type
@@ -285,7 +296,7 @@ Object* PointDefenseLaserUpdate::scanClosestTarget()
 			continue;
 		}
 
-		Real fDist = sqrt( ThePartitionManager->getDistanceSquared( me, other, FROM_CENTER_2D ) );
+		Real fDist = WWMath::Sqrt( ThePartitionManager->getDistanceSquared( me, other, FROM_CENTER_2D ) );
 
 		if( fDist <= fireRange )
 		{
@@ -307,12 +318,12 @@ Object* PointDefenseLaserUpdate::scanClosestTarget()
 				PhysicsBehavior *physics = other->getPhysics();
 				if( physics )
 				{
-					pos.set( physics->getVelocity() );
+					pos.set( *physics->getVelocity() );
 					pos.scale( data->m_velocityFactor );
-					pos.add( other->getPosition() );
+					pos.add( *other->getPosition() );
 
 					//Recalculate the distance.
-					fDist = sqrt( ThePartitionManager->getDistanceSquared( me, other, FROM_CENTER_2D ) );
+					fDist = WWMath::Sqrt( ThePartitionManager->getDistanceSquared( me, other, FROM_CENTER_2D ) );
 				}
 			}
 

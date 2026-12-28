@@ -26,14 +26,55 @@
 #include "PreRTS.h"	// This must go first in EVERY cpp file in the GameEngine
 
 #include "GameNetwork/networkutil.h"
+#include <limits>
+
+#include <Utility/algorithm_adapter.h>
 
 // TheSuperHackers @tweak Mauller 26/08/2025 reduce the minimum runahead from 10
 // This lets network games run at latencies down to 133ms when the network conditions allow
-Int MIN_LOGIC_FRAMES = 5;
-Int MAX_FRAMES_AHEAD = 128;
-Int MIN_RUNAHEAD = 4;
-Int FRAME_DATA_LENGTH = (MAX_FRAMES_AHEAD+1)*2;
-Int FRAMES_TO_KEEP = (MAX_FRAMES_AHEAD/2) + 1;
+// GeneralsX @feature Codex 22/11/2026 Preserve the buffering and latency windows in seconds at either tick rate.
+// GeneralsX @feature Captain97r 12/12/2026 Configure these windows before allocating the connection manager for each match.
+static constexpr Int baseMinLogicFrames = 5;
+static constexpr Int baseMaxFramesAhead = 128;
+static constexpr Int baseMinRunAhead = 4;
+static Int minRunAheadOverride = 0;
+static Int maxFramesAheadOverride = 0;
+Int MIN_LOGIC_FRAMES = baseMinLogicFrames * (DefaultSimulationRate / BaseFps);
+Int MAX_FRAMES_AHEAD = baseMaxFramesAhead * (DefaultSimulationRate / BaseFps);
+Int MIN_RUNAHEAD = baseMinRunAhead * (DefaultSimulationRate / BaseFps);
+Int FRAME_DATA_LENGTH = (MAX_FRAMES_AHEAD + 1) * 2;
+Int FRAMES_TO_KEEP = MAX_FRAMES_AHEAD / 2 + 1;
+
+void configureNetworkTiming(Int nativeSimulationRate)
+{
+	const Int ticks = nativeSimulationRate / BaseFps;
+	MIN_LOGIC_FRAMES = baseMinLogicFrames * ticks;
+	MAX_FRAMES_AHEAD = maxFramesAheadOverride ? maxFramesAheadOverride : baseMaxFramesAhead * ticks;
+	MIN_RUNAHEAD = maxFramesAheadOverride ? minRunAheadOverride : baseMinRunAhead * ticks;
+	FRAME_DATA_LENGTH = (MAX_FRAMES_AHEAD + 1) * 2;
+	FRAMES_TO_KEEP = MAX_FRAMES_AHEAD / 2 + 1;
+}
+
+// GeneralsX @feature Captain97r 12/12/2026 Preserve explicit command-line bounds instead of scaling them with the room rate.
+void overrideNetworkRunAhead(Int minimum, Int maximum)
+{
+	// Half the frame window must fit in the command's unsigned 16-bit runahead field.
+	if (minimum < 0 || maximum < 2 || maximum / 2 > (std::numeric_limits<UnsignedShort>::max)() || minimum > maximum / 2)
+		return;
+	minRunAheadOverride = minimum;
+	maxFramesAheadOverride = maximum;
+}
+
+// GeneralsX @bugfix Captain97r 26/11/2026 The 60 Hz network renderer raises lower caps to the native rate.
+Int clampNetworkFrameRate(Int measuredFps, Int renderLimit)
+{
+	// GeneralsX @feature Captain97r 12/12/2026 Use the immutable room rate for throughput negotiation.
+	const Int rate = getNetworkSimulationRate();
+	const Int ceiling = rate == BaseFps && renderLimit > 0
+		? std::clamp(renderLimit, MIN_LOGIC_FRAMES, rate)
+		: rate;
+	return std::clamp(measuredFps, MIN_LOGIC_FRAMES, ceiling);
+}
 
 #ifdef DEBUG_LOGGING
 
@@ -52,7 +93,7 @@ void dumpBufferToLog(const void *vBuf, Int len, const char *fname, Int line)
 		Int offset = dumpindex*8;
 		DEBUG_LOG_RAW(("\t%5.5d\t", offset));
 		Int dumpindex2;
-		Int numBytesThisLine = min(8, len - offset);
+		Int numBytesThisLine = std::min(len - offset, 8);
 		for (dumpindex2 = 0; dumpindex2 < numBytesThisLine; ++dumpindex2)
 		{
 			Int c = (buf[offset + dumpindex2] & 0xff);
@@ -110,10 +151,10 @@ UnsignedInt ResolveIP(AsciiString host)
 /**
  * Returns the next network command ID.
  */
-UnsignedShort GenerateNextCommandID() {
-	static UnsignedShort commandID = 64000;
-	++commandID;
-	return commandID;
+static UnsignedShort s_commandID = 0;
+UnsignedShort GenerateNextCommandID()
+{
+	return s_commandID++;
 }
 
 /**

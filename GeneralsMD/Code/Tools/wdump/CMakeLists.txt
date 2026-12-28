@@ -2,7 +2,6 @@ set(WDUMP_SRC
     "chunk_d.cpp"
     "FindDialog.cpp"
     "mainfrm.cpp"
-    "rawfilem.cpp"
     "stdafx.cpp"
     "wdeview.cpp"
     "wdlview.cpp"
@@ -13,7 +12,13 @@ set(WDUMP_SRC
 )
 
 add_executable(z_wdump WIN32)
-set_target_properties(z_wdump PROPERTIES OUTPUT_NAME "wdump${RTS_BUILD_OUTPUT_SUFFIX}")
+
+set_target_file_info(z_wdump
+    OUTPUT_NAME wdump
+    OUTPUT_SUFFIX
+    DESCRIPTION "W3D Dump"
+    RC_FILE wdump.rc
+)
 
 target_sources(z_wdump PRIVATE ${WDUMP_SRC})
 

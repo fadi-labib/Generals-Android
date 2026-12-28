@@ -58,7 +58,7 @@ static const Real STRAIGHT_DOWN_SLOW_FACTOR = 0.5f;
 NeutronMissileUpdateModuleData::NeutronMissileUpdateModuleData()
 {
 	m_initialDist = 0.0f;
-	m_maxTurnRate = 999.0f;
+	m_maxTurnRate.setFixedValue(999.0f);
 	m_forwardDamping = 0;
 	m_relativeSpeed = 1.0f;
 	m_targetFromDirectlyAbove = 0.0f;
@@ -256,9 +256,10 @@ void NeutronMissileUpdate::doLaunch()
 	// fall
 	Coord3D pos = *getObject()->getPosition();
 
-	pos.x += m_vel.x;
-	pos.y += m_vel.y;
-	pos.z += m_vel.z;
+	const Int ticksPerFlightStep = logicFramesFromBaseFrames(1);
+	pos.x += m_vel.x * ticksPerFlightStep;
+	pos.y += m_vel.y * ticksPerFlightStep;
+	pos.z += m_vel.z * ticksPerFlightStep;
 
 	getObject()->setPosition( &pos );
 
@@ -297,7 +298,7 @@ static Real calcTransform(const Object* obj, const Coord3D *pos, Real maxTurnRat
 	Real angle = (Real)ACos( c );
 
 	Vector3 newDir;
-	if (fabs(angle) < maxTurnRate)
+	if (WWMath::Fabs(angle) < maxTurnRate)
 	{
 		// close enough -- point exactly in the right dir
 		newDir = otherDir;
@@ -334,7 +335,8 @@ static Real calcTransform(const Object* obj, const Coord3D *pos, Real maxTurnRat
 void NeutronMissileUpdate::doAttack()
 {
 	Matrix3D mx;
-	Real speed = getNeutronMissileUpdateModuleData()->m_relativeSpeed;
+	const Int ticksPerFlightStep = logicFramesFromBaseFrames(1);
+	Real speed = logicRateFromBaseRate(getNeutronMissileUpdateModuleData()->m_relativeSpeed);
 
 	if (getNeutronMissileUpdateModuleData()->m_targetFromDirectlyAbove && m_reachedIntermediatePos)
 		speed *= STRAIGHT_DOWN_SLOW_FACTOR;
@@ -350,12 +352,12 @@ void NeutronMissileUpdate::doAttack()
 			//
 			// Orient toward destination
 			//
-			Real relAngle = calcTransform(getObject(), m_reachedIntermediatePos ? &m_targetPos : &m_intermedPos, getNeutronMissileUpdateModuleData()->m_maxTurnRate, &mx);
+			Real relAngle = calcTransform(getObject(), m_reachedIntermediatePos ? &m_targetPos : &m_intermedPos, getNeutronMissileUpdateModuleData()->m_maxTurnRate * ticksPerFlightStep, &mx);
 
 			//
 			// Modulate speed according to turning. The more we have to turn, the slower we go
 			//
-			Real angleCoeff = (Real)fabs( relAngle ) / (PI / 2.0f);
+			Real angleCoeff = (Real)WWMath::Fabs( relAngle ) / (PI / 2.0f);
 			if (angleCoeff > 1.0f)
 				angleCoeff = 1.0;
 		}
@@ -393,9 +395,9 @@ void NeutronMissileUpdate::doAttack()
 			Coord3D newPos = pos;
 			newPos.z = m_heightAtLaunch + (sqr(accelFactor * timeFrac) / accelFactor) * d->m_specialSpeedHeight;
 
-			m_vel.x = newPos.x - pos.x;
-			m_vel.y = newPos.y - pos.y;
-			m_vel.z = newPos.z - pos.z;
+			m_vel.x = logicRateFromBaseRate(newPos.x - pos.x);
+			m_vel.y = logicRateFromBaseRate(newPos.y - pos.y);
+			m_vel.z = logicRateFromBaseRate(newPos.z - pos.z);
 
 			if (d->m_specialJitterDistance > 0.0f)
 			{
@@ -413,12 +415,12 @@ void NeutronMissileUpdate::doAttack()
 		}
 	}
 
-	pos.x += m_vel.x;
-	pos.y += m_vel.y;
-	pos.z += m_vel.z;
+	pos.x += m_vel.x * ticksPerFlightStep;
+	pos.y += m_vel.y * ticksPerFlightStep;
+	pos.z += m_vel.z * ticksPerFlightStep;
 
 //DEBUG_LOG(("vel %f accel %f z %f",m_vel.length(),m_accel.length(), pos.z));
-//Real vm = sqrt(m_vel.x*m_vel.x+m_vel.y*m_vel.y+m_vel.z*m_vel.z);
+//Real vm = WWMath::Sqrt(m_vel.x*m_vel.x+m_vel.y*m_vel.y+m_vel.z*m_vel.z);
 //DEBUG_LOG(("vel is %f %f %f (%f)",m_vel.x,m_vel.y,m_vel.z,vm));
 	getObject()->setTransformMatrix( &mx );
 	getObject()->setPosition( &pos );
@@ -473,6 +475,10 @@ UpdateSleepTime NeutronMissileUpdate::update()
 {
 	m_deliveryDecal.update();
 
+	// GeneralsX @bugfix Codex 23/11/2026 The missile steering, drag and collision trajectory are authored per retail step.
+	if (m_state == ATTACK && (TheGameLogic->getFrame() - m_frameAtLaunch) % logicFramesFromBaseFrames(1) != 0)
+		return UPDATE_SLEEP_NONE;
+
 	if (!m_reachedIntermediatePos)
 	{
 		Real distSqr = ThePartitionManager->getDistanceSquared(getObject(), &m_intermedPos, FROM_CENTER_3D);
@@ -512,7 +518,7 @@ UpdateSleepTime NeutronMissileUpdate::update()
 	if (m_noTurnDistLeft > 0.0f && oldPosValid)
 	{
 		Coord3D newPos = *getObject()->getPosition();
-		Real distThisTurn = sqrt(sqr(newPos.x-oldPos.x) + sqr(newPos.y-oldPos.y) + sqr(newPos.z-oldPos.z));
+		Real distThisTurn = WWMath::Sqrt(sqr(newPos.x-oldPos.x) + sqr(newPos.y-oldPos.y) + sqr(newPos.z-oldPos.z));
 		//DEBUG_LOG(("noTurnDist goes from %f to %f",m_noTurnDistLeft,m_noTurnDistLeft-distThisTurn));
 		m_noTurnDistLeft -= distThisTurn;
 	}

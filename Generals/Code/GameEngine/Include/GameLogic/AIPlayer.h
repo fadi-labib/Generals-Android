@@ -30,6 +30,15 @@
 
 #include "Common/GameMemory.h"
 #include "Common/Snapshot.h"
+#include "GeneralsX/AI/IAIStrategy.h"
+
+namespace GeneralsX
+{
+namespace AI
+{
+class MaverickAIStrategy;
+}
+}
 
 enum { INVALID_SKILLSET_SELECTION = -1 };
 
@@ -50,7 +59,7 @@ class WorkOrder : public MemoryPoolObject,
 
 public:
 
-	WorkOrder():m_thing(nullptr), m_factoryID(INVALID_ID), m_isResourceGatherer(false), m_numCompleted(0), m_numRequired(1), m_next(nullptr) {};
+	WorkOrder():m_thing(nullptr), m_factoryID(INVALID_ID), m_isResourceGatherer(false), m_isScout(false), m_numCompleted(0), m_numRequired(1), m_next(nullptr) {};
 
 	Bool isWaitingToBuild();		///< return true if nothing is yet building this unit
 	void validateFactory( Player *thisPlayer );			///< verify factoryID still refers to an active object
@@ -64,6 +73,7 @@ public:
 	Int			m_numRequired;					  ///< Number needed.
 	Bool		m_required;								///< True if part of minimum requirement.
 	Bool		m_isResourceGatherer;			///< True if resource gatherer.
+	Bool		m_isScout;								///< True if unit is queued for scouting.
 
 protected:
 
@@ -153,7 +163,9 @@ public:
 
 	AIPlayer( Player *p );							///< constructor
 
-	virtual void computeSuperweaponTarget(const SpecialPowerTemplate *power, Coord3D *pos, Int playerNdx, Real weaponRadius); ///< Calculates best pos for weapon given radius.
+	friend class GeneralsX::AI::MaverickAIStrategy;
+
+	virtual Bool computeSuperweaponTarget(const SpecialPowerTemplate *power, Coord3D *pos, Int playerNdx, Real weaponRadius); ///< Calculates best pos for weapon given radius.
 
 public: // AIPlayer interface, may be overridden by AISkirmishPlayer.  jba.
 
@@ -190,8 +202,12 @@ public:
 	/// Difficulty level for this player.
 	GameDifficulty getAIDifficulty() const;
 	void setAIDifficulty(GameDifficulty difficulty) {m_difficulty = difficulty;}
+	Bool isMaverickAI() const { return m_aiStrategy != nullptr && m_aiStrategy->getType() == GeneralsX::AI::AIStrategyType::Maverick; }
+	void setMaverickAI(Bool isMaverick) { setAIStrategy(isMaverick ? GeneralsX::AI::AIStrategyType::Maverick : GeneralsX::AI::AIStrategyType::Retail); }
+	Bool setAIStrategy(GeneralsX::AI::AIStrategyType type);
+	GeneralsX::AI::IAIStrategy *getAIStrategy() const { return m_aiStrategy; }
 	void buildBySupplies(Int minimumCash, const AsciiString &thingName ); ///< Builds a building by supplies.
-	void buildUpgrade(const AsciiString &upgrade ); ///< Builds an upgrade.
+	Bool buildUpgrade(const AsciiString &upgrade ); ///< Builds an upgrade.
 	/// A team is about to be destroyed.
 	void aiPreTeamDestroy( const Team *team );
 	/// Is the nearest supply source safe?
@@ -226,7 +242,7 @@ protected:
 	virtual Bool isAGoodIdeaToBuildTeam( TeamPrototype *proto );		///< return true if team should be built
 	virtual void processBaseBuilding();		///< do base-building behaviors
 	virtual void processTeamBuilding();		///< do team-building behaviors
- 	static Int getPlayerSuperweaponValue(Coord3D *center, Int playerNdx, Real radius);
+ 	static Int getPlayerSuperweaponValue(Coord3D *center, Int playerNdx, Real radius, Bool maverickFogFilter = FALSE, Int observerNdx = -1);
 // End of aiplayer interface.
 
 protected:
@@ -265,6 +281,7 @@ protected:
 	Int			m_frameLastBuildingBuilt;	///< When we built the last building.
 
 	GameDifficulty m_difficulty;
+	GeneralsX::AI::IAIStrategy *m_aiStrategy;
 
 	Int			m_skillsetSelector;
 

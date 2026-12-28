@@ -199,6 +199,13 @@ set(WORLDBUILDER_SRC
 
 add_executable(z_worldbuilder WIN32)
 
+set_target_file_info(z_worldbuilder
+    OUTPUT_NAME WorldBuilderZH
+    OUTPUT_SUFFIX
+    DESCRIPTION "World Builder"
+    RC_FILE res/WorldBuilder.rc
+)
+
 target_sources(z_worldbuilder PRIVATE ${WORLDBUILDER_SRC})
 
 target_include_directories(z_worldbuilder PRIVATE
@@ -208,22 +215,17 @@ target_include_directories(z_worldbuilder PRIVATE
 )
 
 target_precompile_headers(z_worldbuilder PRIVATE
-    [["Utility/CppMacros.h"]] # Must be first, to be removed when abandoning VC6
-    [["always.h"]]
+    [["Precompiled/BasePrecomp.h"]] # Must be first
+    [["WWLib/always.h"]]
     [["Common/STLTypedefs.h"]]
     [["StdAfx.h"]]
-    [["WWCommon.h"]]
+    [["WWLib/WWCommon.h"]]
 )
 
 target_link_libraries(z_worldbuilder PRIVATE
-    core_debug
-    core_profile_legacy
-    d3d8lib
     imm32
     vfw32
     winmm
-    core_browserdispatch
-    z_gameengine
     z_gameenginedevice
     zi_always
 )
@@ -232,7 +234,4 @@ if(WIN32 OR "${CMAKE_SYSTEM}" MATCHES "Windows")
     target_link_options(z_worldbuilder PRIVATE /NODEFAULTLIB:libci.lib /NODEFAULTLIB:libc.lib)
     target_compile_definitions(z_worldbuilder PRIVATE _AFXDLL)
     target_sources(z_worldbuilder PRIVATE res/WorldBuilder.rc)
-    set_target_properties(z_worldbuilder PROPERTIES OUTPUT_NAME "WorldBuilderZH${RTS_BUILD_OUTPUT_SUFFIX}")
-else()
-    set_target_properties(z_worldbuilder PROPERTIES OUTPUT_NAME "worldbuilderzh${RTS_BUILD_OUTPUT_SUFFIX}")
 endif()

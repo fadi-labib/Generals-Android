@@ -879,16 +879,23 @@ DEFINE_KEY(skirmishDifficulty)
 /**
 	Which: Player Properties
 	Type: Bool
-	Usage: (optional) if present, signifies if the player is the local player
+	Usage: (optional) if present, enables cooperative Maverick Army AI behaviors
 */
-DEFINE_KEY(multiplayerIsLocal)
+DEFINE_KEY(skirmishMaverickAI)
+
+/**
+	Which: Player Properties
+	Type: Int
+	Usage: (optional) if present, selects modular GeneralsX::AI::AIStrategyType for skirmish AI
+*/
+DEFINE_KEY(skirmishAIStrategy)
 
 /**
 	Which: Player Properties
 	Type: Bool
-	Usage: (optional) if present, signifies if the player has preordered
+	Usage: (optional) if present, signifies if the player is the local player
 */
-DEFINE_KEY(playerIsPreorder)
+DEFINE_KEY(multiplayerIsLocal)
 
 // ---------------------------------------------------------------------------------------
 // well-known keys in the World dict.

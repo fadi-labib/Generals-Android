@@ -34,6 +34,7 @@
 #include "Common/ThingTemplate.h"
 
 #include "GameLogic/Locomotor.h"
+#include "GameLogic/RailroadMotion.h"
 #include "GameLogic/Module/RailroadGuideAIUpdate.h"
 #include "GameLogic/Object.h"
 #include "GameLogic/PartitionManager.h"
@@ -44,6 +45,7 @@
 
 #include "GameClient/Drawable.h"
 #include "GameClient/Statistics.h"
+#include <Utility/algorithm_adapter.h>
 
 
 ///#define RAILROAD_DESYNC_TEST
@@ -91,7 +93,8 @@ RailroadBehaviorModuleData::RailroadBehaviorModuleData()
 	m_acceleration = 1.01f;
 	m_braking = 0.99f;
 	m_friction = 0.97f;
-	m_waitAtStationTime = 150;
+	// GeneralsX @feature Codex 22/11/2026 Preserve the default station stop in seconds.
+	m_waitAtStationTime = logicFramesFromBaseFrames(150);
 }
 
 
@@ -320,7 +323,7 @@ void RailroadBehavior::onCollide( Object *other, const Coord3D *loc, const Coord
 		m_whistleSound.setPlayingHandle(TheAudio->addAudioEvent( &m_whistleSound ));
 
 
-	Real dist = (Real)sqrtf( dlt.x*dlt.x + dlt.y*dlt.y + dlt.z*dlt.z);
+	Real dist = (Real)WWMath::Sqrtf( dlt.x*dlt.x + dlt.y*dlt.y + dlt.z*dlt.z);
 	Real usRadius = obj->getGeometryInfo().getMajorRadius();
 	Real themRadius = other->getGeometryInfo().getMajorRadius();
 	Real overlap = ((usRadius + themRadius) - dist) + 1;// the plus 1 makes them go just outside of me.
@@ -352,24 +355,25 @@ void RailroadBehavior::onCollide( Object *other, const Coord3D *loc, const Coord
 
 	//figure out the relative slope between them and me
 	Coord3D delta = *theirLoc;
-	delta.sub( myLoc );
+	delta.sub( *myLoc );
 	delta.normalize();
 	Real dot = delta.x * myDir->x + delta.y * myDir->y + delta.z * myDir->z;
 
 	if (other->isEffectivelyDead())
-	{// we just run over debris, instead of shoving it around
-		delta.scale( MIN(0.3f,m_pullInfo.speed * 0.66f) );
+	{
+		// we just run over debris, instead of shoving it around
+		delta.scale( std::min(m_pullInfo.speed * 0.66f, 0.3f) );
 	}
 	else
 	{
-		delta.scale( MIN(1.4f,m_pullInfo.speed  * 0.66f) );// the faster I go, the harder I slam!
+		delta.scale( std::min(m_pullInfo.speed  * 0.66f, 1.4f) );// the faster I go, the harder I slam!
 
 		//Absolute death to be hit by a train, no survival
 		if ( m_pullInfo.speed >= modData->m_killSpeedMin ) // they can grab on safely
 		{
 			other->kill();
-			theirPhys->setPitchRate(GameLogicRandomValueReal(-0.03f, 0.03f));
-			theirPhys->setRollRate(GameLogicRandomValueReal(-0.03f, 0.03f));
+			theirPhys->setPitchRate(logicRateFromBaseRate(GameLogicRandomValueReal(-0.03f, 0.03f)));
+			theirPhys->setRollRate(logicRateFromBaseRate(GameLogicRandomValueReal(-0.03f, 0.03f)));
 		}
 		else
 		{
@@ -385,7 +389,7 @@ void RailroadBehavior::onCollide( Object *other, const Coord3D *loc, const Coord
 	}
 
 	Coord3D heft = *theirLoc;
-	heft.z = MAX(heft.z, TheTerrainLogic->getGroundHeight(heft.x, heft.y) + 2); // lift them off the ground
+	heft.z = std::max(TheTerrainLogic->getGroundHeight(heft.x, heft.y) + 2, heft.z); // lift them off the ground
 	other->setPosition(&heft);
 
 	delta.z = GameLogicRandomValueReal(0.05f, m_pullInfo.speed/10);	// for some fake heft
@@ -393,8 +397,12 @@ void RailroadBehavior::onCollide( Object *other, const Coord3D *loc, const Coord
 
 
 	// This is a special check so that it won't hurl infantry clear across the map!
-	if( ! ( victimIsInfantry && theirPhys->getVelocityMagnitude() > 5.0f ) )
-		theirPhys->addVelocityTo( &delta );
+	if( ! ( victimIsInfantry && theirPhys->getVelocityMagnitude() > logicRateFromBaseRate(5.0f) ) )
+	{
+		Coord3D impulse = delta;
+		impulse.scale(logicRateFromBaseRate(1.0f));
+		theirPhys->addVelocityTo( &impulse );
+	}
 
 
 
@@ -405,13 +413,13 @@ void RailroadBehavior::onCollide( Object *other, const Coord3D *loc, const Coord
 
 	const Coord3D up = {0,0,1};
 	Coord3D cross;
-	myDir->crossProduct( myDir, &up, &cross );
+	myDir->crossProduct( *myDir, up, cross );
 
 	delta.normalize();
 	Real deviationCOG = cross.x * delta.x + cross.y * delta.y + cross.z * delta.z;
 
 	if (dot > 0)
-		theirPhys->setYawRate( deviationCOG * -0.06f * m_pullInfo.speed);
+		theirPhys->setYawRate(logicRateFromBaseRate(deviationCOG * -0.06f * m_pullInfo.speed));
 
 
 
@@ -467,16 +475,16 @@ void RailroadBehavior::playImpactSound(Object *victim, const Coord3D *impactPosi
 	impact.setPosition(impactPosition);
 	if ( theirPhys )
 	{
-		vel += fabs(theirPhys->getVelocity()->length());
-		mass += fabs(theirPhys->getMass());
+		vel += WWMath::Fabs(theirPhys->getVelocity()->length());
+		mass += WWMath::Fabs(theirPhys->getMass());
 
 		vel /= 2;
 		mass /= 2;//average of him and me
 		impact.setPosition(victim->getPosition());
 	}
 
-	vel = MIN(NORMAL_VEL_Z, MAX(0, vel));
-	mass = MIN(NORMAL_MASS, MAX(0, mass));
+	vel = std::min(std::max(vel, 0.0f), NORMAL_VEL_Z);
+	mass = std::min(std::max(mass, 0.0f), NORMAL_MASS);
 
 	Real volAdjust = NormalizeToRange(MuLaw(vel, NORMAL_VEL_Z, 500), -1, 1, 0.25, 1.0);
 	volAdjust *= NormalizeToRange(MuLaw(mass, NORMAL_MASS, 500), -1, 1, 0.25, 1.0);
@@ -576,7 +584,7 @@ void RailroadBehavior::loadTrackData()
 		trackPoint.m_isStation = scanner->getName().endsWith("Station");
 		trackPoint.m_isDisembark = scanner->getName().endsWith("Disembark");
 		trackPoint.m_isPingPong = FALSE;
-		trackPoint.m_position.set( scanner->getLocation() );
+		trackPoint.m_position.set( *scanner->getLocation() );
 		trackPoint.m_handle = scanner->getID();
 		track->push_back( trackPoint );
 	}
@@ -610,7 +618,7 @@ void RailroadBehavior::loadTrackData()
 				trackPoint.m_isStation = anotherWaypoint->getName().endsWith("Station");
 				trackPoint.m_isPingPong = scanner->getName().endsWith("PingPong");
 				trackPoint.m_isDisembark = scanner->getName().endsWith("Disembark");
-				trackPoint.m_position.set( anotherWaypoint->getLocation() );
+				trackPoint.m_position.set( *anotherWaypoint->getLocation() );
 				trackPoint.m_handle = scanner->getID();
 				track->push_back( trackPoint );
 
@@ -694,13 +702,15 @@ UpdateSleepTime RailroadBehavior::update()
 	//Object *us = getObject();
 	const RailroadBehaviorModuleData *modData = getRailroadBehaviorModuleData();
 
+	// GeneralsX @bugfix Captain97r 26/11/2026 Retain authored speeds for boarding, impacts and saved carriages.
+	const Bool controlFrame = RailroadMotion::isControlFrame(TheGameLogic->getFrame());
 	if ( m_isLocomotive )
 	{
 
-		if ( m_conductorState == APPLY_BRAKES )
+		if ( m_conductorState == APPLY_BRAKES && controlFrame )
 		{
 			conductorPullInfo.speed *= modData->m_braking;
-			if (fabs(conductorPullInfo.speed) < 0.1f)
+			if (WWMath::Fabs(conductorPullInfo.speed) < 0.1f)
 			{
 				conductorPullInfo.speed = 0;
 				///////////////////////////////////////( &m_hissySteamSound );
@@ -739,18 +749,10 @@ UpdateSleepTime RailroadBehavior::update()
 			}
 
 		}
-		else if ( m_conductorState == ACCELERATE )
+		else if ( m_conductorState == ACCELERATE && controlFrame )
 		{
-			conductorPullInfo.speed += 0.02f * conductorPullInfo.m_direction; // push start multiplier
-			conductorPullInfo.speed *= modData->m_acceleration;
-			if ( conductorPullInfo.speed > modData->m_speedMax)
-			{
-				conductorPullInfo.speed = modData->m_speedMax;
-			}
-			else if ( conductorPullInfo.speed < -modData->m_speedMax)
-			{
-				conductorPullInfo.speed = -modData->m_speedMax;
-			}
+			conductorPullInfo.speed = RailroadMotion::accelerate(conductorPullInfo.speed,
+				conductorPullInfo.m_direction, modData->m_acceleration, modData->m_speedMax);
 
 
 			if ( ! m_runningSound.isCurrentlyPlaying() )
@@ -769,7 +771,7 @@ UpdateSleepTime RailroadBehavior::update()
 
 
 
-	if ( m_wantsToBeLeadCarriage > FRAMES_UNPULLED_LONG_ENOUGH_TO_UNHITCH )//if this flag survived until now, I have lost my puller
+	if ( controlFrame && m_wantsToBeLeadCarriage > FRAMES_UNPULLED_LONG_ENOUGH_TO_UNHITCH )//if this flag survived until now, I have lost my puller
 	{
 		m_isLeadCarriage = TRUE;
 	}
@@ -777,13 +779,13 @@ UpdateSleepTime RailroadBehavior::update()
 	if ( m_isLeadCarriage )
 	{
 
-		if ( m_conductorState == COAST )
+		if ( m_conductorState == COAST && controlFrame )
 		{
 			conductorPullInfo.speed *= modData->m_friction;
 			TheAudio->removeAudioEvent( m_runningSound.getPlayingHandle() );
 		}
 
-		conductorPullInfo.trackDistance += conductorPullInfo.speed ;
+		conductorPullInfo.trackDistance += logicRateFromBaseRate(conductorPullInfo.speed);
 		// only normalize track position for a looping track, otherwise, let train exit by exceeding tracklength
 		while ( (conductorPullInfo.trackDistance > m_track->m_length) && m_track->m_isLooping)
 			conductorPullInfo.trackDistance -= m_track->m_length;
@@ -819,7 +821,7 @@ UpdateSleepTime RailroadBehavior::update()
 				TheGameLogic->destroyObject( getObject() );
 		}
 	}
-	else if ( m_wantsToBeLeadCarriage <= FRAMES_UNPULLED_LONG_ENOUGH_TO_UNHITCH )// if I am not the lead carriage
+	else if ( controlFrame && m_wantsToBeLeadCarriage <= FRAMES_UNPULLED_LONG_ENOUGH_TO_UNHITCH )// if I am not the lead carriage
 	{
 		m_wantsToBeLeadCarriage ++; // like every young carriage, I aspire to be the lead carriage some day
 															// unless getpulled() set this false, I will be on the next update! Joy!
@@ -955,7 +957,7 @@ void RailroadBehavior::createCarriages()
 	Coord3D myHitchLoc  = *self->getPosition();
 	Coord3D hitchOffset = *self->getUnitDirectionVector2D();//copy that
 	hitchOffset.scale ( - maxRadius );// negative, since I want the back, not the front
-	myHitchLoc.add( & hitchOffset );
+	myHitchLoc.add( hitchOffset );
 
 
 	PartitionFilterIsValidCarriage pfivc(self, md);
@@ -1116,7 +1118,7 @@ void RailroadBehavior::hitchNewCarriagebyProximity( ObjectID locoID, TrainTrack 
 	Coord3D myHitchLoc  = *self->getPosition();
 	Coord3D hitchOffset = *self->getUnitDirectionVector2D();//copy that
 	hitchOffset.scale ( - maxRadius );// negative, since I want the back, not the front
-	myHitchLoc.add( & hitchOffset );
+	myHitchLoc.add( hitchOffset );
 
 	PartitionFilterIsValidCarriage pfivc(self, md);
 	PartitionFilter *filters[] = { &pfivc, nullptr };
@@ -1233,10 +1235,10 @@ void alignToTerrain( Real angle, const Coord3D& pos, const Coord3D& normal, Matr
 		x.normalize();
 	}
 
-	DEBUG_ASSERTCRASH(fabs(x.x*z.x + x.y*z.y + x.z*z.z)<0.0001,("dot is not zero"));
+	DEBUG_ASSERTCRASH(WWMath::Fabs(x.x*z.x + x.y*z.y + x.z*z.z)<0.0001,("dot is not zero"));
 
 	// now computing the y vector is trivial.
-	y.crossProduct( &z, &x, &y );
+	y.crossProduct( z, x, y );
 	y.normalize();
 
 	mtx.Set(  x.x, y.x, z.x, pos.x,
@@ -1299,7 +1301,7 @@ void RailroadBehavior::updatePositionTrackDistance( PullInfo *pullerInfo, PullIn
 	trackPosDelta.z = 0;
 	Real dx = pullerInfo->towHitchPosition.x - turnPos.x;
 	Real dy = pullerInfo->towHitchPosition.y - turnPos.y;
-	Real desiredAngle = atan2(dy, dx);
+	Real desiredAngle = WWMath::Atan2(dy, dx);
 
 
 	Real relAngle = stdAngleDiff(desiredAngle, obj->getTransformMatrix()->Get_Z_Rotation());
@@ -1404,7 +1406,7 @@ void RailroadBehavior::FindPosByPathDistance( Coord3D *pos, const Real dist, con
 			m_endOfLine = TRUE;
 		}
 
-		actualDistance = MAX(MIN(length,dist),0); // CLAMP TO NORMALIZE
+		actualDistance = std::max(0.0f, std::min(dist, length)); // CLAMP TO NORMALIZE
 	}
 
 	pos->set( 0.0f, 0.0f, 0.0f );
@@ -1471,7 +1473,8 @@ void RailroadBehavior::FindPosByPathDistance( Coord3D *pos, const Real dist, con
 					}
 
 					if ( edge && ! m_inTunnel )
-					{//play my clickety clack sound, `cause I just rode over a join IN the tracks
+					{
+						//play my clickety clack sound, `cause I just rode over a join IN the tracks
 						TheAudio->addAudioEvent( &m_clicketyClackSound );
 						m_clicketyClackSound.setPosition( getObject()->getPosition() );
 						m_clicketyClackSound.setVolume( (Real)conductorPullInfo.speed / 10.0f );//assumed max speed
@@ -1484,10 +1487,10 @@ void RailroadBehavior::FindPosByPathDistance( Coord3D *pos, const Real dist, con
 
 				Coord3D delta        = nextPoint->m_position;
 
-				delta.sub( &thisPointPos );
+				delta.sub( thisPointPos );
 				delta.normalize();
 				delta.scale( difference );
-				thisPointPos.add( &delta );
+				thisPointPos.add( delta );
 
 				*pos = thisPointPos;//copy out
 				return;

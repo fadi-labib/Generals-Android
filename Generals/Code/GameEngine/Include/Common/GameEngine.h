@@ -30,6 +30,7 @@
 
 #include "Common/SubsystemInterface.h"
 #include "Common/GameType.h"
+#include "Common/OSDisplay.h"
 
 // forward declarations
 class AudioManager;
@@ -47,7 +48,6 @@ class ModuleFactory;
 class ThingFactory;
 class FunctionLexicon;
 class Radar;
-class WebBrowser;
 class ParticleSystemManager;
 
 class GameEngine : public SubsystemInterface
@@ -70,8 +70,16 @@ public:
 	virtual void setQuitting( Bool quitting );				///< set quitting status
 	virtual Bool getQuitting();						///< is app getting ready to quit.
 
+	Int getExitCode() const { return m_exitCode; }
+	void setExitCode(Int exitCode) { m_exitCode = exitCode; }
+
 	virtual Bool isMultiplayerSession();
 	virtual void serviceWindowsOS() {};		///< service the native OS
+	virtual void setBusyState(Bool busyDisplay, Bool busySystem) {}	///< tell the OS to keep the display and/or system awake
+	// Display a warning box to the user with the specified localized prompt, message, and
+	// buttons. (Feel free to add buttons as appropriate to the OSDisplayButtonType enum).
+	// This function will return the button pressed to close the dialog.
+	virtual OSDisplayButtonType displayWarningBox(AsciiString p, AsciiString m, UnsignedInt buttonFlags, UnsignedInt otherFlags) { return OSDBT_ERROR; }
 	virtual Bool isActive() {return m_isActive;}	///< returns whether app has OS focus.
 	virtual void setIsActive(Bool isActive) { m_isActive = isActive; };
 	virtual void checkAbnormalQuitting();	///< check if user is quitting at an unusual time - as in cheating!
@@ -80,9 +88,10 @@ protected:
 
 	virtual void resetSubsystems();
 
-	Bool canUpdateGameLogic();
+	// GeneralsX @feature Codex 26/11/2026 Count the logic ticks due in this render iteration.
+	Int getPendingLogicFrames(UnsignedInt logicTimeQueryFlags = 0);
 	Bool canUpdateNetworkGameLogic();
-	Bool canUpdateRegularGameLogic();
+	Int getPendingOfflineLogicFrames(UnsignedInt logicTimeQueryFlags);
 
 	virtual FileSystem *createFileSystem();								///< Factory for FileSystem classes
 	virtual LocalFileSystem *createLocalFileSystem() = 0;	///< Factory for LocalFileSystem classes
@@ -94,12 +103,12 @@ protected:
 	virtual ThingFactory *createThingFactory() = 0;				///< Factory for the thing factory
 	virtual FunctionLexicon *createFunctionLexicon() = 0;	///< Factory for Function Lexicon
 	virtual Radar *createRadar(Bool dummy) = 0;						///< Factory for radar
-	virtual WebBrowser *createWebBrowser() = 0;						///< Factory for embedded browser
 	virtual ParticleSystemManager* createParticleSystemManager(Bool dummy) = 0;
 	virtual AudioManager *createAudioManager(Bool dummy) = 0;				///< Factory for Audio Manager
 
 	Real m_logicTimeAccumulator; ///< Frame time accumulated towards submitting a new logic frame
 
+	Int m_exitCode; ///< process exit status after engine shutdown
 	Bool m_quitting; ///< true when we need to quit the game
 	Bool m_isActive; ///< app has OS focus.
 };

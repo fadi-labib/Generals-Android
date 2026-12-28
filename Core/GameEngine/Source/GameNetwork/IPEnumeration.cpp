@@ -28,11 +28,7 @@
 #include "GameNetwork/networkutil.h"
 #include "GameClient/ClientInstance.h"
 
-#ifndef _WIN32
-#include <errno.h>
-#include <ifaddrs.h>
-#include <net/if.h>
-#endif
+#include "GameNetwork/LANInterfaceDevice.h"
 
 IPEnumeration::IPEnumeration()
 {
@@ -90,50 +86,23 @@ EnumeratedIP * IPEnumeration::getAddresses()
 			(UnsignedByte)(id));
 	}
 
-#ifndef _WIN32
-	// GeneralsX @bugfix BenderAI 31/03/2026 Enumerate active IPv4 interfaces on non-Windows (POSIX) platforms instead of hostname resolution.
-	struct ifaddrs *ifaddr = nullptr;
-	if (getifaddrs(&ifaddr) == 0)
+	// GeneralsX @refactor Mr. Meesseeks 17/09/2026 Enumerate local IPv4 interfaces via LANInterfaceDevice platform abstraction.
+	UnsignedInt addrs[16];
+	Int count = LANInterfaceDevice::getLocalHostAddresses(addrs, ARRAY_SIZE(addrs));
+	for (Int i = 0; i < count; ++i)
 	{
-		for (struct ifaddrs *ifa = ifaddr; ifa != nullptr; ifa = ifa->ifa_next)
-		{
-			if (ifa->ifa_addr == nullptr)
-			{
-				continue;
-			}
-
-			if (ifa->ifa_addr->sa_family != AF_INET)
-			{
-				continue;
-			}
-
-			if ((ifa->ifa_flags & IFF_UP) == 0 || (ifa->ifa_flags & IFF_LOOPBACK) != 0)
-			{
-				continue;
-			}
-
-			const sockaddr_in *addr = reinterpret_cast<const sockaddr_in *>(ifa->ifa_addr);
-			// GeneralsX @bugfix BenderAI 31/03/2026 Use ntohl to convert from network byte order before extracting octets;
-			// reading s_addr byte-by-byte on little-endian platforms reverses the IPv4 octets.
-			const UnsignedInt hostAddr = ntohl(addr->sin_addr.s_addr);
-			addNewIP(
-				(UnsignedByte)((hostAddr >> 24) & 0xFF),
-				(UnsignedByte)((hostAddr >> 16) & 0xFF),
-				(UnsignedByte)((hostAddr >> 8) & 0xFF),
-				(UnsignedByte)(hostAddr & 0xFF));
-		}
-		freeifaddrs(ifaddr);
-
-		if (m_IPlist)
-		{
-			return m_IPlist;
-		}
+		const UnsignedInt hostAddr = addrs[i];
+		addNewIP(
+			(UnsignedByte)((hostAddr >> 24) & 0xFF),
+			(UnsignedByte)((hostAddr >> 16) & 0xFF),
+			(UnsignedByte)((hostAddr >> 8) & 0xFF),
+			(UnsignedByte)(hostAddr & 0xFF));
 	}
-	else
+
+	if (m_IPlist)
 	{
-		DEBUG_LOG(("Failed call to getifaddrs; errno returned %d", errno));
+		return m_IPlist;
 	}
-#endif
 
 	// get the local machine's host name
 	char hostname[256];
@@ -181,6 +150,7 @@ void IPEnumeration::addNewIP( UnsignedByte a, UnsignedByte b, UnsignedByte c, Un
 	{
 		if (current->getIP() == ip)
 		{
+			/* 			fprintf(stderr, "[LAN86] addNewIP duplicate-skip %d.%d.%d.%d\n", (int)a, (int)b, (int)c, (int)d); */
 			return;
 		}
 	}
@@ -192,8 +162,30 @@ void IPEnumeration::addNewIP( UnsignedByte a, UnsignedByte b, UnsignedByte c, Un
 
 	newIP->setIPstring(str);
 	newIP->setIP(ip);
+	newIP->setIsHostRouteTunnel(LANInterfaceDevice::isHostRouteTunnelAddress(ip));
 
 	DEBUG_LOG(("IP: 0x%8.8X (%s)", ip, str.str()));
+	/* 	fprintf(stderr, "[LAN86] addNewIP accepted %s numeric=0x%8.8X\n", str.str(), ip); */
+
+	// GeneralsX @bugfix khiziresmars 20/12/2026 Keep host-route tunnel addresses (e.g. Tailscale) after physical adapters,
+	// and loopback addresses last so automatic fallbacks never pick synthetic 127.x.y.z in multi-instance mode.
+	auto sortsBefore = [](const EnumeratedIP *lhs, const EnumeratedIP *rhs) -> Bool
+	{
+		auto rank = [](const EnumeratedIP *entry) -> Int
+		{
+			// GeneralsX @bugfix fbraz3 22/12/2026 Physical (0) < tunnel (1) < loopback (2).
+			if ((entry->getIP() >> 24) == 127) return 2;
+			if (entry->isHostRouteTunnel()) return 1;
+			return 0;
+		};
+		const Int lhsRank = rank(lhs);
+		const Int rhsRank = rank(rhs);
+		if (lhsRank != rhsRank)
+		{
+			return lhsRank < rhsRank;
+		}
+		return lhs->getIP() < rhs->getIP();
+	};
 
 	// Add the IP to the list in ascending order
 	if (!m_IPlist)
@@ -203,7 +195,7 @@ void IPEnumeration::addNewIP( UnsignedByte a, UnsignedByte b, UnsignedByte c, Un
 	}
 	else
 	{
-		if (newIP->getIP() < m_IPlist->getIP())
+		if (sortsBefore(newIP, m_IPlist))
 		{
 			newIP->setNext(m_IPlist);
 			m_IPlist = newIP;
@@ -211,7 +203,7 @@ void IPEnumeration::addNewIP( UnsignedByte a, UnsignedByte b, UnsignedByte c, Un
 		else
 		{
 			EnumeratedIP *p = m_IPlist;
-			while (p->getNext() && p->getNext()->getIP() < newIP->getIP())
+			while (p->getNext() && sortsBefore(p->getNext(), newIP))
 			{
 				p = p->getNext();
 			}

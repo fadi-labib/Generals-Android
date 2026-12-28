@@ -26,6 +26,8 @@
 #include "Utils.h"
 #include "ScaleDialog.h"
 
+#include <Utility/algorithm_adapter.h>
+
 #ifdef RTS_DEBUG
 #define new DEBUG_NEW
 #undef THIS_FILE
@@ -566,7 +568,6 @@ RingSizePropPageClass::Update_Inner_Scale_Array ()
 	//
 	int x_index		= 0;
 	int y_index		= 0;
-	int list_index	= 0;
 	float x_val = x_values[0].Get_Value ();
 	float y_val = y_values[0].Get_Value ();
 	while (	x_index < max_x ||
@@ -588,8 +589,8 @@ RingSizePropPageClass::Update_Inner_Scale_Array ()
 			y_time = y_values[y_index].Get_Time ();
 		}
 
-		time = min (x_time, time);
-		time = min (y_time, time);
+		time = std::min (time, x_time);
+		time = std::min (time, y_time);
 
 		if (x_time == time) {
 			x_index ++;
@@ -664,7 +665,6 @@ RingSizePropPageClass::Update_Outer_Scale_Array ()
 	//
 	int x_index		= 0;
 	int y_index		= 0;
-	int list_index	= 0;
 	float x_val = x_values[0].Get_Value ();
 	float y_val = y_values[0].Get_Value ();
 	while (	x_index < max_x ||
@@ -686,8 +686,8 @@ RingSizePropPageClass::Update_Outer_Scale_Array ()
 			y_time = y_values[y_index].Get_Time ();
 		}
 
-		time = min (x_time, time);
-		time = min (y_time, time);
+		time = std::min (time, x_time);
+		time = std::min (time, y_time);
 
 		if (x_time == time) {
 			x_index ++;
@@ -735,5 +735,5 @@ Is_LERP
 {
 	float percent					= (curr_time - last_time) / (next_time - last_time);
 	float interpolated_value	= last_value + ((next_value-last_value) * percent);
-	return bool(WWMath::Fabs (interpolated_value - curr_value) < WWMATH_EPSILON);
+	return bool(WWMath::Fabsf (interpolated_value - curr_value) < WWMATH_EPSILON);
 }

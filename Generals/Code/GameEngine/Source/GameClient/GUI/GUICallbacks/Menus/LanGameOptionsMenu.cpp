@@ -56,13 +56,14 @@
 #include "Common/MultiplayerSettings.h"
 #include "GameClient/GameText.h"
 #include "GameNetwork/GUIUtil.h"
+#include "GeneralsX/AI/AIStrategyRegistry.h"
+#include "GameNetwork/LobbyTooltips.h"
 
 
 extern char *LANnextScreen;
 extern Bool LANisShuttingDown;
 extern Bool LANbuttonPushed;
 extern void MapSelectorTooltip(GameWindow *window, WinInstanceData *instData,	UnsignedInt mouse);
-extern void gameAcceptTooltip(GameWindow *window, WinInstanceData *instData, UnsignedInt mouse);
 Color white = GameMakeColor( 255, 255, 255, 255 );
 static bool s_isIniting = FALSE;
 // window ids ------------------------------------------------------------------------------
@@ -107,18 +108,21 @@ static NameKeyType textEntryChatID = NAMEKEY_INVALID;
 static NameKeyType textEntryMapDisplayID = NAMEKEY_INVALID;
 static NameKeyType buttonBackID = NAMEKEY_INVALID;
 static NameKeyType buttonStartID = NAMEKEY_INVALID;
-static NameKeyType buttonEmoteID = NAMEKEY_INVALID;
+static NameKeyType buttonChatID = NAMEKEY_INVALID;
 static NameKeyType buttonSelectMapID = NAMEKEY_INVALID;
 static NameKeyType windowMapID = NAMEKEY_INVALID;
+// GeneralsX @feature Antigravity 07/12/2026 Display local LAN IP in the LAN game room for easy Direct IP sharing.
+static NameKeyType staticLocalIPID = NAMEKEY_INVALID;
 // Window Pointers ------------------------------------------------------------------------
 static GameWindow *parentLanGameOptions = nullptr;
 static GameWindow *buttonBack = nullptr;
 static GameWindow *buttonStart = nullptr;
 static GameWindow *buttonSelectMap = nullptr;
-static GameWindow *buttonEmote = nullptr;
+static GameWindow *buttonChat = nullptr;
 static GameWindow *textEntryChat = nullptr;
 static GameWindow *textEntryMapDisplay = nullptr;
 static GameWindow *windowMap = nullptr;
+static GameWindow *staticLocalIP = nullptr;
 
 static GameWindow *comboBoxPlayer[MAX_SLOTS] = {0};
 static GameWindow *buttonAccept[MAX_SLOTS] = {0};
@@ -147,8 +151,8 @@ static Int getNextSelectablePlayer(Int start)
 	{
 		LANGameSlot *slot = game->getLANSlot(j);
 		if (slot && slot->getStartPos() == -1 &&
-			( (j==game->getLocalSlotNum() && game->getConstSlot(j)->getPlayerTemplate()!=PLAYERTEMPLATE_OBSERVER)
-			|| slot->isAI()))
+			( (j==game->getLocalSlotNum() && game->getConstSlot(j)->getPlayerTemplate()!=PLAYERTEMPLATE_OBSERVER) ||
+			slot->isAI()))
 		{
 			return j;
 		}
@@ -196,14 +200,19 @@ static void playerTooltip(GameWindow *window,
 	if (idx == -1)
 		return;
 
-	LANGameSlot *slot = TheLAN->GetMyGame()->getLANSlot(i);
+	// TheSuperHackers @bugfix Okladnoj 17/10/2026 Check that the game still exists as it is deleted while the setup screen fades out after the host left.
+	LANGameInfo *myGame = TheLAN->GetMyGame();
+	if (!myGame)
+		return;
+
+	LANGameSlot *slot = myGame->getLANSlot(i);
 	if (!slot)
 		return;
 
 	LANPlayer *player = slot->getUser();
 	if (!player)
 	{
-		DEBUG_ASSERTCRASH(TheLAN->GetMyGame()->getIP(i) == 0, ("No player info in listbox!"));
+		DEBUG_ASSERTCRASH(myGame->getIP(i) == 0, ("No player info in listbox!"));
 		TheMouse->setCursorTooltip( UnicodeString::TheEmptyString );
 		return;
 	}
@@ -387,7 +396,7 @@ static void handleColorSelection(int index)
 	GameWindow *combo = comboBoxColor[index];
 	Int color, selIndex;
 	GadgetComboBoxGetSelectedPos(combo, &selIndex);
-	color = static_cast<Int>(reinterpret_cast<intptr_t>(GadgetComboBoxGetItemData(combo, selIndex)));
+	color = (Int)(intptr_t)GadgetComboBoxGetItemData(combo, selIndex);
 
 	LANGameInfo *myGame = TheLAN->GetMyGame();
 
@@ -445,7 +454,7 @@ static void handlePlayerTemplateSelection(int index)
 	GameWindow *combo = comboBoxPlayerTemplate[index];
 	Int playerTemplate, selIndex;
 	GadgetComboBoxGetSelectedPos(combo, &selIndex);
-	playerTemplate = static_cast<Int>(reinterpret_cast<intptr_t>(GadgetComboBoxGetItemData(combo, selIndex)));
+	playerTemplate = (Int)(intptr_t)GadgetComboBoxGetItemData(combo, selIndex);
 	LANGameInfo *myGame = TheLAN->GetMyGame();
 
 	if (myGame)
@@ -557,7 +566,7 @@ static void handleTeamSelection(int index)
 	GameWindow *combo = comboBoxTeam[index];
 	Int team, selIndex;
 	GadgetComboBoxGetSelectedPos(combo, &selIndex);
-	team = static_cast<Int>(reinterpret_cast<intptr_t>(GadgetComboBoxGetItemData(combo, selIndex)));
+	team = (Int)(intptr_t)GadgetComboBoxGetItemData(combo, selIndex);
 	LANGameInfo *myGame = TheLAN->GetMyGame();
 
 	if (myGame)
@@ -614,15 +623,15 @@ void InitLanGameGadgets()
 	textEntryChatID = TheNameKeyGenerator->nameToKey( "LanGameOptionsMenu.wnd:TextEntryChat" );
 	textEntryMapDisplayID = TheNameKeyGenerator->nameToKey( "LanGameOptionsMenu.wnd:TextEntryMapDisplay" );
 	listboxChatWindowLanGameID = TheNameKeyGenerator->nameToKey( "LanGameOptionsMenu.wnd:ListboxChatWindowLanGame" );
-	buttonEmoteID = TheNameKeyGenerator->nameToKey( "LanGameOptionsMenu.wnd:ButtonEmote" );
+	buttonChatID = TheNameKeyGenerator->nameToKey( "LanGameOptionsMenu.wnd:ButtonEmote" ); // TODO Rename ButtonEmote to ButtonChat in .wnd file
 	buttonSelectMapID = TheNameKeyGenerator->nameToKey( "LanGameOptionsMenu.wnd:ButtonSelectMap" );
 	windowMapID = TheNameKeyGenerator->nameToKey( "LanGameOptionsMenu.wnd:MapWindow" );
 
 	// Initialize the pointers to our gadgets
 	parentLanGameOptions = TheWindowManager->winGetWindowFromId( nullptr, parentLanGameOptionsID );
 	DEBUG_ASSERTCRASH(parentLanGameOptions, ("Could not find the parentLanGameOptions"));
-	buttonEmote = TheWindowManager->winGetWindowFromId( parentLanGameOptions,buttonEmoteID  );
-	DEBUG_ASSERTCRASH(buttonEmote, ("Could not find the buttonEmote"));
+	buttonChat = TheWindowManager->winGetWindowFromId( parentLanGameOptions,buttonChatID  );
+	DEBUG_ASSERTCRASH(buttonChat, ("Could not find the buttonChat"));
 	buttonSelectMap = TheWindowManager->winGetWindowFromId( parentLanGameOptions,buttonSelectMapID  );
 	DEBUG_ASSERTCRASH(buttonSelectMap, ("Could not find the buttonSelectMap"));
 	buttonStart = TheWindowManager->winGetWindowFromId( parentLanGameOptions,buttonStartID  );
@@ -657,10 +666,16 @@ void InitLanGameGadgets()
 		if(localSlotNum != i)
 		{
 			GadgetComboBoxAddEntry(comboBoxPlayer[i],TheGameText->fetch("GUI:Open"),white);
+			GadgetComboBoxSetItemData(comboBoxPlayer[i], 0, (void *)SLOT_OPEN);
 			GadgetComboBoxAddEntry(comboBoxPlayer[i],TheGameText->fetch("GUI:Closed"),white);
+			GadgetComboBoxSetItemData(comboBoxPlayer[i], 1, (void *)SLOT_CLOSED);
 			GadgetComboBoxAddEntry(comboBoxPlayer[i],TheGameText->fetch("GUI:EasyAI"),white);
+			GadgetComboBoxSetItemData(comboBoxPlayer[i], 2, (void *)SLOT_EASY_AI);
 			GadgetComboBoxAddEntry(comboBoxPlayer[i],TheGameText->fetch("GUI:MediumAI"),white);
+			GadgetComboBoxSetItemData(comboBoxPlayer[i], 3, (void *)SLOT_MED_AI);
 			GadgetComboBoxAddEntry(comboBoxPlayer[i],TheGameText->fetch("GUI:HardAI"),white);
+			GadgetComboBoxSetItemData(comboBoxPlayer[i], 4, (void *)SLOT_BRUTAL_AI);
+			GeneralsX::AI::populateAIStrategyComboBox(comboBoxPlayer[i], white, GeneralsX::AI::AIGameMode::LAN);
 			GadgetComboBoxSetSelectedPos(comboBoxPlayer[i],0);
 		}
 		/*
@@ -712,12 +727,62 @@ void InitLanGameGadgets()
 	if( buttonAccept[0] )
 		GadgetButtonSetEnabledColor(buttonAccept[0], acceptTrueColor );
 
+	// GeneralsX @feature Antigravity 07/12/2026 Dynamically create local IP label between Back and Start buttons in LAN game room.
+	staticLocalIPID = TheNameKeyGenerator->nameToKey( "LanGameOptionsMenu.wnd:StaticLocalIP" );
+	staticLocalIP = TheWindowManager->winGetWindowFromId( parentLanGameOptions, staticLocalIPID );
+	if (!staticLocalIP && buttonBack && buttonStart && TheWindowManager)
+	{
+		GameWindow *gadgetParent = buttonBack->winGetParent();
+		if (gadgetParent && gadgetParent == buttonStart->winGetParent())
+		{
+			ICoord2D backPos, backSize, startPos, startSize;
+			buttonBack->winGetPosition(&backPos.x, &backPos.y);
+			buttonBack->winGetSize(&backSize.x, &backSize.y);
+			buttonStart->winGetPosition(&startPos.x, &startPos.y);
+			buttonStart->winGetSize(&startSize.x, &startSize.y);
+
+			Int leftEnd = (backPos.x < startPos.x) ? (backPos.x + backSize.x) : (startPos.x + startSize.x);
+			Int rightStart = (backPos.x < startPos.x) ? startPos.x : backPos.x;
+			Int x = leftEnd + 8;
+			Int width = rightStart - x - 8;
+			if (width > 40)
+			{
+				WinInstanceData instData;
+				TextData textData;
+				instData.init();
+				memset(&textData, 0, sizeof(textData));
+				textData.centered = 1;
+
+				instData.m_id = staticLocalIPID;
+				instData.m_style = GWS_STATIC_TEXT | GWS_MOUSE_TRACK;
+				instData.m_decoratedNameString = "LanGameOptionsMenu.wnd:StaticLocalIP";
+
+				staticLocalIP = TheWindowManager->gogoGadgetStaticText(
+					gadgetParent,
+					WIN_STATUS_ENABLED,
+					x, backPos.y,
+					width, backSize.y,
+					&instData,
+					&textData,
+					textEntryMapDisplay ? textEntryMapDisplay->winGetFont() : nullptr,
+					FALSE);
+
+				if (staticLocalIP)
+				{
+					staticLocalIP->winSetEnabledTextColors(
+						GameMakeColor(254, 254, 254, 255),
+						GameMakeColor(0, 0, 0, 255));
+				}
+			}
+		}
+	}
+
 }
 
 void DeinitLanGameGadgets()
 {
 	parentLanGameOptions = nullptr;
-	buttonEmote = nullptr;
+	buttonChat = nullptr;
 	buttonSelectMap = nullptr;
 	buttonStart = nullptr;
 	buttonBack = nullptr;
@@ -729,6 +794,7 @@ void DeinitLanGameGadgets()
 		windowMap->winSetUserData(nullptr);
 		windowMap = nullptr;
 	}
+	staticLocalIP = nullptr;
 	for (Int i = 0; i < MAX_SLOTS; i++)
 	{
 		comboBoxPlayer[i] = nullptr;
@@ -763,6 +829,20 @@ void LanGameOptionsMenuInit( WindowLayout *layout, void *userData )
 	EnableSlotListUpdates(FALSE);
 	InitLanGameGadgets();
 	EnableSlotListUpdates(TRUE);
+
+	if (staticLocalIP && TheLAN)
+	{
+		UnsignedInt localIP = TheLAN->GetLocalIP();
+		UnicodeString ipStr;
+		if (localIP != 0)
+		{
+			ipStr.format(L"IP: %d.%d.%d.%d", PRINTF_IP_AS_4_INTS(localIP));
+		}
+		// GeneralsX @feature Captain97r 12/12/2026 Show the host's clock alongside the local address, including Direct Connect.
+		if (LANGameInfo *room = TheLAN->GetMyGame())
+			ipStr.concat(room->getSimulationRate() == 60 ? L"  [60 Hz]" : L"  [30 Hz]");
+		GadgetStaticTextSetText(staticLocalIP, ipStr);
+	}
 	Int start = 0;
 
 	// Make sure the text fields are clear
@@ -780,15 +860,18 @@ void LanGameOptionsMenuInit( WindowLayout *layout, void *userData )
 		slot->setColor( pref.getPreferredColor() );
 		slot->setPlayerTemplate( pref.getPreferredFaction() );
 		slot->setNATBehavior(FirewallHelperClass::FIREWALL_TYPE_SIMPLE);
-		game->setMap( pref.getPreferredMap() );
-		AsciiString lowerMap = pref.getPreferredMap();
-		lowerMap.toLower();
-		std::map<AsciiString, MapMetaData>::iterator it = TheMapCache->find(lowerMap);
-		if (it != TheMapCache->end())
+		AsciiString mapName = pref.getPreferredMap();
+		const MapMetaData *mapData = TheMapCache ? TheMapCache->findMap(mapName) : nullptr;
+		if (mapData != nullptr)
+		{
+			mapName = mapData->m_fileName;
+		}
+		game->setMap(mapName);
+		if (mapData != nullptr)
 		{
 			TheLAN->GetMyGame()->getSlot(0)->setMapAvailability(true);
-			TheLAN->GetMyGame()->setMapCRC( it->second.m_CRC );
-			TheLAN->GetMyGame()->setMapSize( it->second.m_filesize );
+			TheLAN->GetMyGame()->setMapCRC( mapData->m_CRC );
+			TheLAN->GetMyGame()->setMapSize( mapData->m_filesize );
 
 			TheLAN->GetMyGame()->adjustSlotsForMap(); // BGC- adjust the slots for the selected map.
 		}
@@ -870,12 +953,7 @@ void updateGameOptions()
 		}
 		else
 		{
-			AsciiString s = TheLAN->GetMyGame()->getMap();
-			if (s.reverseFind('\\'))
-			{
-				s = s.reverseFind('\\') + 1;
-			}
-			mapDisplayName.format(L"%hs", s.str());
+			mapDisplayName.format(L"%hs", getFileName(TheLAN->GetMyGame()->getMap().str()));
 		}
 		UnicodeString old = GadgetStaticTextGetText(textEntryMapDisplay);
 		if(old.compare(mapDisplayName) != 0)
@@ -1083,19 +1161,22 @@ WindowMsgHandledType LanGameOptionsMenuSystem( GameWindow *window, UnsignedInt m
 						// Get
 						Int pos = -1;
 						GadgetComboBoxGetSelectedPos(comboBoxPlayer[i], &pos);
-						if( pos != SLOT_PLAYER && pos >= 0)
+						if( pos >= 0 )
 						{
+							const SlotState selectedState = (SlotState)(intptr_t)GadgetComboBoxGetItemData(comboBoxPlayer[i], pos);
+							if( selectedState == SLOT_PLAYER )
+								continue;
 							if( myGame->getLANSlot(i)->getState() == SLOT_PLAYER )
 							{
 								UnicodeString name = myGame->getPlayerName(i);
-								myGame->getLANSlot(i)->setState(SlotState(pos));
+								myGame->getLANSlot(i)->setState(selectedState);
 								myGame->resetAccepted();
 								TheLAN->OnPlayerLeave(name);
 							}
-							else if( myGame->getLANSlot(i)->getState() != pos )
+							else if( myGame->getLANSlot(i)->getState() != selectedState )
 							{
 								Bool wasAI = (myGame->getLANSlot(i)->isAI());
-								myGame->getLANSlot(i)->setState(SlotState(pos));
+								myGame->getLANSlot(i)->setState(selectedState);
 								Bool isAI = (myGame->getLANSlot(i)->isAI());
 								if (wasAI || isAI)
 									myGame->resetAccepted();
@@ -1132,7 +1213,7 @@ WindowMsgHandledType LanGameOptionsMenuSystem( GameWindow *window, UnsignedInt m
 					//TheShell->pop();
 
 				}
-				else if ( controlID == buttonEmoteID )
+				else if ( controlID == buttonChatID )
 				{
 					// read the user's input
 					txtInput.set(GadgetTextEntryGetText( textEntryChat ));
@@ -1142,7 +1223,9 @@ WindowMsgHandledType LanGameOptionsMenuSystem( GameWindow *window, UnsignedInt m
 					txtInput.trim();
 					// Echo the user's input to the chat window
 					if (!txtInput.isEmpty())
-						TheLAN->RequestChat(txtInput, LANAPIInterface::LANCHAT_EMOTE);
+					{
+						TheLAN->RequestPlayerChat(txtInput);
+					}
 				}
 				else if ( controlID == buttonSelectMapID )
 				{
@@ -1274,7 +1357,9 @@ WindowMsgHandledType LanGameOptionsMenuSystem( GameWindow *window, UnsignedInt m
 					txtInput.trim();
 					// Echo the user's input to the chat window
 					if (!txtInput.isEmpty())
-						TheLAN->RequestChat(txtInput, LANAPIInterface::LANCHAT_NORMAL);
+					{
+						TheLAN->RequestPlayerChat(txtInput);
+					}
 
 				}
 				break;

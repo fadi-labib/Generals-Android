@@ -19,7 +19,7 @@
 /*
 ** SDL3Main.cpp
 **
-** Entry point for Linux builds using SDL3 windowing and DXVK graphics.
+** Entry point for POSIX/Emscripten builds using SDL3 windowing and modular graphics drivers.
 **
 ** TheSuperHackers @feature CnC_Generals_Linux 07/02/2026
 ** Entry point replaces WinMain() for Linux builds.
@@ -30,7 +30,6 @@
 
 // SYSTEM INCLUDES
 #include <SDL3/SDL.h>
-#include <SDL3/SDL_vulkan.h>
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
 #endif
@@ -64,7 +63,6 @@
 #include <cstring>
 #include <cstdio>
 #include <unistd.h>   // _exit()
-#include <glob.h>     // glob() for Vulkan ICD discovery
 
 // USER INCLUDES (match WinMain.cpp pattern)
 #include "Lib/BaseType.h"
@@ -74,19 +72,19 @@
 #include "Common/GameEngine.h"
 #include "Common/GameMemory.h"
 #include "Common/Debug.h"
+#include "Common/OptionPreferences.h"
 #include "Common/version.h"  // GeneralsX @bugfix BenderAI 14/02/2026 Version class + TheVersion extern
-#include "SDL3GameEngine.h"
-
-// DXVK WSI
-#define DXVK_WSI_SDL3 1
-#include <wsi/native_wsi.h>
+#include "BuildVersion.h"
+#include "GeneratedVersion.h"
+#include "Platform/PlatformInput.h"
+#include "Platform/PlatformWindow.h"
+#include "GraphicsDriver/GraphicsDriver.h"
 
 // CRITICAL SECTIONS (Linux needs these too)
 static CriticalSection critSec1;
 static CriticalSection critSec2;
 static CriticalSection critSec3;
 static CriticalSection critSec4;
-static CriticalSection critSec5;
 
 // GLOBAL COMMAND LINE ARGUMENTS
 // TheSuperHackers @build felipebraz 13/02/2026
@@ -100,11 +98,6 @@ char** __argv = nullptr; ///< global argument vector
 // ApplicationHWnd is declared extern in GeneralsMD/Code/Main/WinMain.h
 // On Linux, we cast SDL_Window* to HWND type for compatibility
 HWND ApplicationHWnd = nullptr;  ///< our application window handle
-
-// GLOBAL SDL3 WINDOW
-// GeneralsX @feature felipebraz 16/02/2026
-// SDL3 window created in main() before GameMain(), stored globally for engine access
-SDL_Window* TheSDL3Window = nullptr;
 
 // GAME TEXT FILE PATHS
 // TheSuperHackers @build felipebraz 13/02/2026
@@ -382,129 +375,6 @@ static void gxSetupTurnipDriver()
 #endif // __ANDROID__
 
 /**
- * FilterSoftwareVulkanICDs
- *
- * Sets VK_DRIVER_FILES to only hardware Vulkan ICDs, excluding LLVMpipe/lavapipe.
- *
- * Workaround for Mesa/LLVM 20.x bug: libvulkan_lvp.so (LLVMpipe Vulkan ICD) crashes
- * during dlopen() static initialization with a null-ptr deref in llvm::Regex::Regex().
- * The Vulkan loader loads ALL ICDs found in the ICD directories when
- * vkEnumerateInstanceExtensionProperties() is called, which triggers the crash.
- * Filtering hardware-only ICDs via VK_DRIVER_FILES prevents loading libvulkan_lvp.so.
- *
- * Only applied when neither VK_DRIVER_FILES nor VK_ICD_FILENAMES is already set,
- * so the user can always override by setting those variables externally.
- *
- * GeneralsX @bugfix BenderAI 06/03/2026
- */
-static void FilterSoftwareVulkanICDs()
-{
-	if (getenv("VK_DRIVER_FILES") || getenv("VK_ICD_FILENAMES")) {
-		return;
-	}
-
-	auto icd_is_software = [](const char *name) -> bool {
-		char low[256] = "";
-		for (int i = 0; name[i] && i < 255; ++i) {
-			low[i] = (char)tolower((unsigned char)name[i]);
-		}
-		return strstr(low, "lvp") || strstr(low, "lavapipe") || strstr(low, "softpipe") || strstr(low, "llvmpipe");
-	};
-
-	static char hw_icds[4096] = "";
-	const char *patterns[] = {
-		"/usr/share/vulkan/icd.d/*.json",
-		"/etc/vulkan/icd.d/*.json",
-		nullptr
-	};
-
-	glob_t gl = {};
-	int gflags = 0;
-	for (int i = 0; patterns[i]; ++i) {
-		if (glob(patterns[i], gflags, nullptr, &gl) == 0) {
-			gflags = GLOB_APPEND;
-		}
-	}
-
-	bool found_hw = false;
-	for (size_t i = 0; i < gl.gl_pathc; ++i) {
-		const char *path = gl.gl_pathv[i];
-		const char *base = strrchr(path, '/');
-		base = base ? base + 1 : path;
-		if (icd_is_software(base)) {
-			fprintf(stderr, "INFO: Vulkan ICD filter: skipping software ICD '%s'\n", base);
-			continue;
-		}
-		if (found_hw) {
-			strncat(hw_icds, ":", sizeof(hw_icds) - strlen(hw_icds) - 1);
-		}
-		strncat(hw_icds, path, sizeof(hw_icds) - strlen(hw_icds) - 1);
-		found_hw = true;
-	}
-	globfree(&gl);
-
-	if (found_hw) {
-		setenv("VK_DRIVER_FILES", hw_icds, 1);
-		fprintf(stderr, "INFO: Vulkan ICD filter: VK_DRIVER_FILES=%s\n", hw_icds);
-	} else {
-		fprintf(stderr, "WARNING: Vulkan ICD filter: no hardware ICDs found, LLVMpipe exclusion skipped\n");
-		fprintf(stderr, "WARNING: If startup crashes in libvulkan_lvp.so, set VK_DRIVER_FILES manually\n");
-	}
-}
-
-/**
- * FilterPipeWireOpenAL
- *
- * Sets ALSOFT_DRIVERS to skip PipeWire, falling back to pulse/alsa.
- *
- * Workaround for openal-soft PipeWire backend crash: alcOpenDevice() segfaults
- * inside the PipeWire backend while opening the default playback device.
- * The crash occurs in PipeWire's stream/context internals and is unrecoverable
- * from userspace. Excluding PipeWire via ALSOFT_DRIVERS causes openal-soft to
- * fall back to the PulseAudio backend, which works correctly on PipeWire systems
- * via the PulseAudio compatibility layer.
- *
- * NOTE: openal-soft reads ALSOFT_DRIVERS from a static global constructor when
- * libopenal.so is loaded by the dynamic linker, which is before main() runs.
- * This function is therefore only effective for builds that use lazy
- * initialization. The authoritative fix is in the launch scripts (run-linux-zh.sh
- * etc.), which set ALSOFT_DRIVERS before the binary starts.
- *
- * Only applied when ALSOFT_DRIVERS is not already set by the user.
- *
- * GeneralsX @bugfix 09/03/2026
- */
-static void FilterPipeWireOpenAL()
-{
-	// GeneralsX @bugfix Copilot 24/03/2026 PipeWire/OpenAL workaround is Linux-only; keep macOS CoreAudio backend selection untouched.
-	// GeneralsX @android FadiLabib 07/07/2026 - __ANDROID__ also defines __linux__, but the
-	// desktop driver list (pulse,alsa,oss,jack,...) contains no backend that exists on
-	// Android, so openal-soft fell through to 'null'/'wave' and the game was silent.
-	// Android's libopenal.so ships the OpenSL backend; leave default selection intact.
-	// The movaps CPU-ext workaround is x86-only anyway (arm64 NEON has no such fault).
-	#if defined(__linux__) && !defined(__ANDROID__)
-	// Crash: alcOpenDevice() hits 'movaps %xmm1,0x26260(%rbx)' — SSE movaps requires
-	// 16-byte alignment; a misaligned ALCdevice struct faults regardless of backend.
-	// Disabling CPU extensions forces openal-soft to use scalar code that has no
-	// alignment requirements. Also exclude pipewire which has its own crash at
-	// device-open time on PipeWire 1.4.x.
-	// NOTE: these env vars are authoritative only when set before the binary loads
-	// (openal-soft reads them from a static constructor). The launch scripts set them
-	// first; this is a best-effort fallback for lazy-init builds.
-	if (!getenv("ALSOFT_DISABLE_CPU_EXTS")) {
-		setenv("ALSOFT_DISABLE_CPU_EXTS", "all", 1);
-		fprintf(stderr, "INFO: OpenAL: ALSOFT_DISABLE_CPU_EXTS=all (movaps alignment crash workaround)\n");
-	}
-	if (!getenv("ALSOFT_DRIVERS")) {
-		setenv("ALSOFT_DRIVERS", "pulse,alsa,oss,jack,null,wave", 1);
-		fprintf(stderr, "INFO: OpenAL: ALSOFT_DRIVERS=pulse,alsa,oss,jack,null,wave (pipewire excluded)\n");
-	}
-	#else
-	fprintf(stderr, "INFO: OpenAL: keeping default driver selection on non-Linux platform\n");
-	#endif
-}
-
-/**
  * CreateGameEngine
  *
  * Factory function for SDL3GameEngine on Linux.
@@ -515,8 +385,7 @@ static void FilterPipeWireOpenAL()
 GameEngine *CreateGameEngine(void)
 {
 	fprintf(stderr, "INFO: CreateGameEngine() - Creating SDL3GameEngine for Linux\n");
-	SDL3GameEngine *engine = NEW SDL3GameEngine();
-	return engine;
+	return GeneralsX::Platform::createGameEngine();
 }
 
 /**
@@ -750,8 +619,8 @@ int main(int argc, char* argv[])
 #endif
 
 	fprintf(stderr, "=================================================\n");
-	fprintf(stderr, " Command & Conquer Generals: Zero Hour (Linux)\n");
-	fprintf(stderr, " SDL3 + DXVK Build\n");
+	fprintf(stderr, " Command & Conquer Generals: Zero Hour\n");
+	fprintf(stderr, " SDL3 Modular Graphics & Audio Build\n");
 	fprintf(stderr, "=================================================\n\n");
 
 	try {
@@ -760,7 +629,6 @@ int main(int argc, char* argv[])
 		TheUnicodeStringCriticalSection = &critSec2;
 		TheDmaCriticalSection = &critSec3;
 		TheMemoryPoolCriticalSection = &critSec4;
-		TheDebugLogCriticalSection = &critSec5;
 
 		// Initialize memory manager early (required by NEW operator)
 		initMemoryManager();
@@ -769,6 +637,10 @@ int main(int argc, char* argv[])
 		// GameEngine::init() calls updateWindowTitle() which uses TheVersion
 		// Must be created before GameMain() to avoid nullptr dereference
 		TheVersion = NEW Version;
+		// GeneralsX @bugfix Mr. Meeseeks 27/12/2026 Populate TheVersion from generated version headers to match WinMain.cpp (issue #528).
+		TheVersion->setVersion(VERSION_MAJOR, VERSION_MINOR, VERSION_BUILDNUM, VERSION_LOCALBUILDNUM,
+			AsciiString(VERSION_BUILDUSER), AsciiString(VERSION_BUILDLOC),
+			AsciiString(__TIME__), AsciiString(__DATE__));
 
 		// Parse command line (CommandLine class handles argc/argv internally)
 		// TheSuperHackers @build felipebraz 10/02/2026 Phase 1.5
@@ -777,94 +649,48 @@ int main(int argc, char* argv[])
 		CommandLine::parseCommandLineForStartup();
 
 		// GeneralsX @bugfix Copilot 17/05/2026 Skip SDL3 window bootstrap for CLI/headless replay execution.
+#if defined(__EMSCRIPTEN__)
+		setenv("CNC_GENERALS_ZH_PATH", "/GeneralsZH", 0);
+		setenv("CNC_GENERALS_PATH", "/Generals", 0);
+#endif
 		const bool isHeadlessMode = (TheGlobalData != nullptr && TheGlobalData->m_headless);
 		if (isHeadlessMode) {
-			fprintf(stderr, "INFO: Headless mode detected, skipping SDL3 video/Vulkan window initialization\n");
+			fprintf(stderr, "INFO: Headless mode detected, skipping SDL3 video/graphics window initialization\n");
 		} else {
 
-		// GeneralsX @bugfix felipebraz 16/02/2026
-		// Initialize SDL3 and Vulkan BEFORE creating GameEngine (fighter19 pattern)
-		// This prevents LLVM SIGSEGV crash during Vulkan driver enumeration
-		// Must be done here, not in SDL3GameEngine::init() which is too late
-		fprintf(stderr, "INFO: Initializing SDL3 video subsystem...\n");
 #if (defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE) || defined(__ANDROID__)
 		// All mouse events are synthesized by the gesture translator in
 		// SDL3GameEngine.cpp; SDL's automatic touch->mouse synthesis would
 		// double-deliver finger 1 and fight the two-finger pan logic.
-		// GeneralsX @android FadiLabib 07/07/2026 - Android uses the same translator.
 		SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
 #endif
-		if (!SDL_InitSubSystem(SDL_INIT_VIDEO | SDL_INIT_AUDIO)) {
-			fprintf(stderr, "FATAL: Failed to initialize SDL3: %s\n", SDL_GetError());
-			return 1;
-		}
-
-		// Set DXVK WSI driver before loading Vulkan
-		setenv("DXVK_WSI_DRIVER", "SDL3", 1);
-
 #if defined(__ANDROID__)
 		// GeneralsX @android FadiLabib 07/07/2026 - Defer DXVK surface creation until
-		// first Present. An ANativeWindow allows exactly ONE producer connection, and
-		// W3D's device-creation retry loop (W3DDisplay::init / dx8wrapper) can build a
-		// doomed first device (e.g. D3DFMT_D32 depth, unsupported by the driver) whose
-		// implicit swapchain claims the window before failing; every later device then
-		// dies with VK_ERROR_NATIVE_WINDOW_IN_USE_KHR and the screen stays black. With
-		// deferSurfaceCreation only the device that actually presents touches the
-		// window. overwrite=0 so a user-set DXVK_CONFIG still wins.
-		// samplerAnisotropy=16: the DX8 engine never requests anisotropic
-		// filtering, so terrain smears under the tilted RTS camera. Mobile GPUs
-		// (Adreno/Turnip and Xclipse alike) support it; force it for sharp ground
-		// textures. A user-supplied dxvk.conf can still override via the file.
+		// first Present (ANativeWindow allows only one producer) and force 16x AF.
 		setenv("DXVK_CONFIG", "d3d9.deferSurfaceCreation = True;d3d9.samplerAnisotropy = 16", 0);
 #endif
-
-		// GeneralsX @bugfix BenderAI 06/03/2026 - Exclude LLVMpipe Vulkan ICD before loading Vulkan.
-		// libvulkan_lvp.so crashes during static initialization with LLVM 20.x when the Vulkan
-		// loader enumerates all ICDs. Restrict to hardware ICDs first.
-		FilterSoftwareVulkanICDs();
-		FilterPipeWireOpenAL();
-
-		// Load Vulkan library for DXVK DirectX8→Vulkan translation
-		fprintf(stderr, "INFO: Loading Vulkan library...\n");
-		if (!SDL_Vulkan_LoadLibrary(nullptr)) {
-			fprintf(stderr, "WARNING: Failed to load Vulkan: %s\n", SDL_GetError());
-			fprintf(stderr, "WARNING: Continuing without Vulkan (may use software rendering)\n");
+		if (TheGlobalData != nullptr && !TheGlobalData->getPath_UserData().isEmpty()) {
+			OptionPreferences prefs;
+			GeneralsX::Graphics::setConfiguredGraphicsDriver(prefs.getGraphicsDriver().str());
 		}
 
-		// Create SDL3 window with Vulkan support
-		fprintf(stderr, "INFO: Creating SDL3 Vulkan window...\n");
-		Uint32 windowFlags = SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIDDEN;  // Start hidden, show after D3D init
-#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
-		// Request a native-resolution Metal drawable (e.g. 2868x1320 instead of the
-		// 956x440 point size). Without this the swapchain renders at point size and
-		// the display upscales 3x, visibly blurring textures and terrain.
-		windowFlags |= SDL_WINDOW_HIGH_PIXEL_DENSITY;
+		GeneralsX::Platform::WindowInitConfig windowConfig;
+		windowConfig.title = "Command & Conquer Generals: Zero Hour";
+		windowConfig.width = 1024;
+		windowConfig.height = 768;
+		windowConfig.initAudioSubsystem = true;
+		windowConfig.preInitDrivers = true;
+#if defined(__ANDROID__)
+		windowConfig.showSplashOnInit = false;
+#else
+		windowConfig.showSplashOnInit = true;
 #endif
-		TheSDL3Window = SDL_CreateWindow(
-			"Command & Conquer Generals: Zero Hour",
-			1024, 768,  // Default resolution
-			windowFlags
-		);
-
-		if (!TheSDL3Window) {
-			fprintf(stderr, "FATAL: Failed to create SDL3 window: %s\n", SDL_GetError());
-			SDL_Quit();
+		if (!GeneralsX::Platform::initializeWindow(windowConfig, reinterpret_cast<void **>(&ApplicationHWnd))) {
 			return 1;
 		}
 
-		// Store window handle globally (cast SDL_Window* to HWND for compatibility)
-		ApplicationHWnd = (HWND)TheSDL3Window;
-		fprintf(stderr, "INFO: SDL3 window created successfully\n");
-
 #if (defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE) || defined(__ANDROID__)
-		// Match the game's internal resolution to the phone screen's aspect ratio.
-		// Without this the engine runs its 4:3 default inside the 19.5:9 display:
-		// pillarboxed picture and a skewed window->game coordinate mapping. Height
-		// stays at the engine's 600px design baseline (UI layouts assume >= 600);
-		// width follows the real aspect. Injected as -xres/-yres argv entries so
-		// the normal command-line path applies them (user-passed flags still win
-		// because the parser lets later arguments override earlier ones... ours go
-		// last, so only add them if the user didn't pass explicit -xres/-yres).
+		// Match the game's internal resolution to the device screen's aspect ratio.
 		{
 			bool userSetRes = false;
 			for (int i = 1; i < __argc; ++i) {
@@ -873,17 +699,8 @@ int main(int argc, char* argv[])
 					break;
 				}
 			}
-			// Use the pixel size of the high-density drawable: the game renders
-			// 1:1 into the native-resolution swapchain, and fonts/UI rescale via
-			// the engine's resolution-aware font scaling (GlobalLanguage).
 			int winW = 0, winH = 0;
 #if defined(__ANDROID__)
-			// GeneralsX @android FadiLabib 07/07/2026 - The fullscreen window's size
-			// isn't laid out yet at this point on Android (surface creation is
-			// deferred), so query the panel's native mode directly — always valid.
-			// Force landscape dims (the app is orientation-locked) so a portrait-
-			// reported mode still yields xres>yres. Measured 8.3% black pillarbox
-			// bars each side without this (4:3 default in a 16:10 panel).
 			if (const SDL_DisplayMode *dm = SDL_GetCurrentDisplayMode(SDL_GetPrimaryDisplay())) {
 				winW = dm->w > dm->h ? dm->w : dm->h;
 				winH = dm->w > dm->h ? dm->h : dm->w;
@@ -897,7 +714,7 @@ int main(int argc, char* argv[])
 				static char yresFlag[] = "-yres";
 				const int yres = winH;
 				int xres = winW;
-				xres &= ~1;  // keep it even
+				xres &= ~1;
 				snprintf(xresVal, sizeof(xresVal), "%d", xres);
 				snprintf(yresVal, sizeof(yresVal), "%d", yres);
 
@@ -934,12 +751,7 @@ int main(int argc, char* argv[])
 	}
 
 	// Cleanup SDL3 resources
-	if (TheSDL3Window) {
-		SDL_DestroyWindow(TheSDL3Window);
-		TheSDL3Window = nullptr;
-		ApplicationHWnd = nullptr;
-	}
-	SDL_Quit();
+	GeneralsX::Platform::shutdownWindow(reinterpret_cast<void **>(&ApplicationHWnd));
 
 	// GeneralsX @bugfix BenderAI 14/02/2026 Cleanup Version singleton
 	if (TheVersion) {
@@ -958,7 +770,6 @@ int main(int argc, char* argv[])
 	TheUnicodeStringCriticalSection = nullptr;
 	TheDmaCriticalSection = nullptr;
 	TheMemoryPoolCriticalSection = nullptr;
-	TheDebugLogCriticalSection = nullptr;
 
 	fprintf(stderr, "\nExiting with code %d\n", exitcode);
 

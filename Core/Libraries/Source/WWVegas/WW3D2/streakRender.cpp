@@ -29,11 +29,14 @@
 #include "ww3d.h"
 #include "rinfo.h"
 #include "dx8wrapper.h"
+#include "Renderer.h"
 #include "sortingrenderer.h"
-#include "vp.h"
-#include "Vector3i.h"
-#include "RANDOM.h"
-#include "v3_rnd.h"
+#include "WWMath/vp.h"
+#include "WWMath/Vector3i.h"
+#include "WWLib/RANDOM.h"
+#include "WWMath/v3_rnd.h"
+#include <Utility/cmath_adapter.h>
+#include <Utility/algorithm_adapter.h>
 
 
 /* We have chunking logic which handles N segments at a time. To simplify the subdivision logic,
@@ -176,7 +179,7 @@ TextureClass * StreakRendererClass::Get_Texture() const
 //		factor = 8.0f;
 //		WWDEBUG_SAY(("Texture Tile Factor too large in StreakRendererClass!"));
 //	} else {
-//		factor = MAX(factor, 0.0f);
+//		factor = std::max(0.0f, factor);
 //	}
 //	TextureTileFactor = factor;
 //}
@@ -311,11 +314,11 @@ void StreakRendererClass::RenderStreak
 )
 {
 	Matrix4x4 view;
-	DX8Wrapper::Get_Transform(D3DTS_VIEW,view);
+	Renderer::Get_Transform(RenderTransform_View,view);
 
 	Matrix4x4 identity(true);
-	DX8Wrapper::Set_Transform(D3DTS_WORLD,identity);
-	DX8Wrapper::Set_Transform(D3DTS_VIEW,identity);
+	Renderer::Set_Transform(RenderTransform_World,identity);
+	Renderer::Set_Transform(RenderTransform_View,identity);
 
 	/*
 	** Handle texture UV offset animation (done once for entire line).
@@ -333,7 +336,7 @@ void StreakRendererClass::RenderStreak
 	// LastUsedSyncTime = WW3D::Get_Sync_Time();
 
 	// Used later
-	TextureMapMode map_mode = Get_Texture_Mapping_Mode();
+	//TextureMapMode map_mode = Get_Texture_Mapping_Mode();
 
 	/*
 	** Process line geometry:
@@ -356,7 +359,7 @@ void StreakRendererClass::RenderStreak
 	for (unsigned int chunkIndex = 0; chunkIndex < num_points - 1; chunkIndex += (chunk_size - 1))
 	{
 		unsigned int point_cnt = num_points - chunkIndex;
-		point_cnt = MIN(point_cnt, chunk_size);
+		point_cnt = std::min(chunk_size, point_cnt);
 
 		// We use these different loop indices (which loop INSIDE a chunk) to improve readability:
 		unsigned int pointIndex;	// Point index
@@ -527,7 +530,8 @@ void StreakRendererClass::RenderStreak
 
 
 		for (segmentIndex = 1; segmentIndex < point_cnt; segmentIndex++)
-		{	// #segments = #points - 1 (+ 2 dummy segments)
+		{
+			// #segments = #points - 1 (+ 2 dummy segments)
 
 			radius = widths[segmentIndex]; /// NEW ///// // TODO: Does not work correctly when subdivision are not 0
 
@@ -745,7 +749,7 @@ void StreakRendererClass::RenderStreak
 
 			// Relevant midpoint:
 			Vector3 &midpoint = points[intersectionIndex - 1];
-			float mid_tex_v = tex_v[intersectionIndex - 1];
+//			float mid_tex_v = tex_v[intersectionIndex - 1];
 
 			// Initialize misc. fields
 			intersection[intersectionIndex][TOP_EDGE].PointCount = 1;
@@ -1137,7 +1141,7 @@ void StreakRendererClass::RenderStreak
 		unsigned int residual_bottom_points = intersection[1][BOTTOM_EDGE].PointCount;
 
 		// Reduce both pointcounts by the same amount so the smaller one is 1 (skip points)
-		unsigned int delta = MIN(residual_top_points, residual_bottom_points) - 1;
+		unsigned int delta = std::min(residual_bottom_points, residual_top_points) - 1;
 		residual_top_points -= delta;
 		residual_bottom_points -= delta;
 		pointIndex += delta;
@@ -1251,7 +1255,7 @@ void StreakRendererClass::RenderStreak
 			}
 
 			// Reduce both pointcounts by the same amount so the smaller one is 1 (skip points)
-			delta = MIN(residual_top_points, residual_bottom_points) - 1;
+			delta = std::min(residual_bottom_points, residual_top_points) - 1;
 			residual_top_points -= delta;
 			residual_bottom_points -= delta;
 			pointIndex += delta;
@@ -1285,7 +1289,7 @@ void StreakRendererClass::RenderStreak
 //		{
 //			//vertexArray[vertexIndex].diffuse = rgba;/// OLD WAY COLORS THEM ALL TO THE COLOR,OPACITY MEMBERS /////////////////
 //			unsigned int perPointARGB;
-//			colorIndex = MIN(vertexIndex / 2, point_cnt);
+//			colorIndex = std::min(point_cnt, vertexIndex / 2);
 //			perPointARGB = DX8Wrapper::Convert_Color( colors[colorIndex] );// twice as many verts as points? or so?
 //			vertexArray[vertexIndex].diffuse = perPointARGB;
 //			vertexArray[vertexIndex].u1 = (float)((vertexIndex&2) == 2);
@@ -1303,7 +1307,7 @@ void StreakRendererClass::RenderStreak
 
 		VertexMaterialClass *mat;
 		mat=VertexMaterialClass::Get_Preset(VertexMaterialClass::PRELIT_DIFFUSE);
-		DX8Wrapper::Set_Material(mat);
+		Renderer::Set_Material(mat);
 		REF_PTR_RELEASE(mat);
 
 		// If Texture is non-null enable texturing in shader - otherwise disable.
@@ -1327,33 +1331,18 @@ void StreakRendererClass::RenderStreak
 		{
 			DynamicVBAccessClass::WriteLockClass Lock(&Verts);
 			unsigned int i;
-			unsigned char *vb=(unsigned char*)Lock.Get_Formatted_Vertex_Array();
-			const FVFInfoClass& fvfinfo=Verts.FVF_Info();
-			int segIdx = 0;
-			unsigned int argb = 0x00000000;
-
-			unsigned int oddEven = 0;
-
-			//oddEven = ( personalities[0] & 1 );
-
-			const unsigned verticesOffset = fvfinfo.Get_Location_Offset();
-			const unsigned diffuseOffset = fvfinfo.Get_Diffuse_Offset();
-			const unsigned textureOffset = fvfinfo.Get_Tex_Offset(0);
-			const unsigned vbSize = fvfinfo.Get_FVF_Size();
+			VertexFormatXYZNDUV2* vb=Lock.Get_Formatted_Vertex_Array();
 
 			for (i=0; i<vnum; i++)
 			{
 				DEBUG_ASSERTCRASH(vertexArray[i].x != (float)0xdeadbeef && vertexArray[i].y != (float)0xdeadbeef && vertexArray[i].z != (float)0xdeadbeef && vertexArray[i].u1 != (float)0xdeadbeeef && vertexArray[i].v1 != (float)0xdeadbeef, ("Uninitialized vertexArray[%d]", i));
-				DEBUG_ASSERTCRASH((! _isnan(vertexArray[i].x) && _finite(vertexArray[i].x) && ! _isnan(vertexArray[i].y) && _finite(vertexArray[i].y) && ! _isnan(vertexArray[i].z) && _finite(vertexArray[i].z)) , ("Bad vertexArray[%d]", i));
-				Vector3 *vertex = reinterpret_cast<Vector3 *>(vb + verticesOffset);
-				vertex->X = vertexArray[i].x;
-				vertex->Y = vertexArray[i].y;
-				vertex->Z = vertexArray[i].z;
-				*reinterpret_cast<unsigned int *>(vb + diffuseOffset) = DX8Wrapper::Convert_Color_Clamp(colors[MIN((i/2), point_cnt)]); // TODO: Does not work correctly when subdivision are not 0
-				Vector2 *texture = reinterpret_cast<Vector2 *>(vb + textureOffset);
-				texture->U = vertexArray[i].u1;
-				texture->V = vertexArray[i].v1;
-				vb += vbSize;
+				DEBUG_ASSERTCRASH((! std::isnan(vertexArray[i].x) && std::isfinite(vertexArray[i].x) && ! std::isnan(vertexArray[i].y) && std::isfinite(vertexArray[i].y) && ! std::isnan(vertexArray[i].z) && std::isfinite(vertexArray[i].z)) , ("Bad vertexArray[%d]", i));
+				vb[i].x = vertexArray[i].x;
+				vb[i].y = vertexArray[i].y;
+				vb[i].z = vertexArray[i].z;
+				vb[i].diffuse = DX8Wrapper::Convert_Color_Clamp(colors[std::min(point_cnt, (i/2))]); // TODO: Does not work correctly when subdivision are not 0
+				vb[i].u1 = vertexArray[i].u1;
+				vb[i].v1 = vertexArray[i].v1;
 			}
 		}
 
@@ -1372,10 +1361,10 @@ void StreakRendererClass::RenderStreak
 		}
 
 
-		DX8Wrapper::Set_Index_Buffer(ib_access,0);
-		DX8Wrapper::Set_Vertex_Buffer(Verts);
-		DX8Wrapper::Set_Texture(0,Texture);
-		DX8Wrapper::Set_Shader(shader);
+		Renderer::Set_Index_Buffer(ib_access,0);
+		Renderer::Set_Vertex_Buffer(Verts);
+		Renderer::Set_Texture(0,Texture);
+		Renderer::Set_Shader(shader);
 
 		if (sorting)
 		{
@@ -1383,12 +1372,12 @@ void StreakRendererClass::RenderStreak
 		}
 		else
 		{
-			DX8Wrapper::Draw_Triangles(0,triangleIndex,0,vnum);
+			Renderer::Draw_Triangles(0,triangleIndex,0,vnum);
 		}
 
 	}
 
-	DX8Wrapper::Set_Transform(D3DTS_VIEW,view);
+	Renderer::Set_Transform(RenderTransform_View,view);
 
 }
 

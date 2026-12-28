@@ -76,7 +76,7 @@ typedef struct
 typedef struct
 {
 	Int			numFrames;						///< Number of frames to rotate.
-	Int			curFrame;							///< Current frame.
+	Real		curFrame;							///< Progress in frames, advanced by elapsed logic time.
 	Int			startTimeMultiplier;
 	Int			endTimeMultiplier;
 	Int			numHoldFrames;				///< Number of frames to hold the camera before finishing the movement
@@ -101,7 +101,7 @@ typedef struct
 typedef struct
 {
 	Int			numFrames;						///< Number of frames to pitch.
-	Int			curFrame;							///< Current frame.
+	Real		curFrame;							///< Progress in frames, advanced by elapsed logic time.
 	Real		angle;
 	Real		startPitch;
 	Real		endPitch;
@@ -115,7 +115,7 @@ typedef struct
 typedef struct
 {
 	Int			numFrames;						///< Number of frames to zoom.
-	Int			curFrame;							///< Current frame.
+	Real		curFrame;							///< Progress in frames, advanced by elapsed logic time.
 	Real		startZoom;
 	Real		endZoom;
 	Int			startTimeMultiplier;
@@ -162,11 +162,14 @@ public:
 
 	virtual void setWidth( Int width ) override;
 	virtual void setHeight( Int height ) override;
+	virtual void setFramingHeight( Int height ) override;	///< GeneralsX @feature ClaudeCode 22/11/2026 See View::setFramingHeight
 	virtual void setOrigin( Int x, Int y) override;			///< Sets location of top-left view corner on display
 
 	virtual void scrollBy( const Coord2D *delta ) override;  ///< Shift the view by the given delta
 
 	virtual void forceRedraw() override;
+	virtual void onHeightMapChanged() override { m_lastScreenToTerrainValid = false; }
+	virtual void onBridgeChanged() override { m_lastScreenToTerrainValid = false; }
 
 	virtual Bool isDoingScriptedCamera() override;
 	virtual void stopDoingScriptedCamera() override;
@@ -219,8 +222,8 @@ public:
 	virtual void setFieldOfView( Real angle ) override;							///< Set the horizontal field of view angle
 
   virtual WorldToScreenReturn worldToScreenTriReturn( const Coord3D *w, ICoord2D *s ) override;	///< Transform world coordinate "w" into screen coordinate "s"
-	virtual void screenToTerrain( const ICoord2D *screen, Coord3D *world ) override;  ///< transform screen coord to a point on the 3D terrain
-	virtual void screenToWorldAtZ( const ICoord2D *s, Coord3D *w, Real z ) override;  ///< transform screen point to world point at the specified world Z value
+	virtual Bool screenToTerrain( const ICoord2D *screen, Coord3D *world ) override;
+	virtual PlaneClass::IntersectionResType screenToWorldAtZ( const ICoord2D *screen, Coord3D *world, Real z ) override;
 
 	CameraClass *get3DCamera() const { return m_3DCamera; }
 
@@ -266,6 +269,7 @@ private:
 	Vector3 m_shakerAngles;													//WST 11/12/2002 new multiple instance camera shaker system
 
 	ScriptedState m_scriptedState; ///< Flags for scripted camera movements. Use functions addScriptedState, removeScriptedState for write.
+	double m_scriptedCameraFrameRemainder = 0.0;
 
 	TRotateCameraInfo m_rcInfo;
 	TPitchCameraInfo m_pcInfo;
@@ -278,8 +282,10 @@ private:
 	Bool		m_freezeTimeForCameraMovement;
 	Int			m_timeMultiplier;												///< Time speedup multiplier.
 
-	Bool		m_cameraHasMovedSinceRequest;					///< If true, throw out all saved locations
-	VecPosRequests	m_locationRequests;		///< These are cached. New requests are added here
+	// TheSuperHackers @performance Cache only the latest screen-to-terrain result.
+	Bool		m_lastScreenToTerrainValid;
+	ICoord2D	m_lastScreenToTerrainScreen;
+	Coord3D		m_lastScreenToTerrainWorld;
 
 	Coord3D m_previousLookAtPosition;
 	Coord2D m_scrollAmount;													///< scroll speed
@@ -296,6 +302,10 @@ private:
 	Bool m_recalcCameraConstraintsAfterScrolling; ///< Recalculates the camera area constraints after the user has moved the camera
 	Bool m_recalcCamera; ///< Recalculates the camera transform in the next render update
 
+	// GeneralsX @bugfix ClaudeCode 22/11/2026 Largest terrain draw size the view footprint has needed since the last reset.
+	// It only grows, so that zooming and scrolling do not keep rebuilding the terrain buffers.
+	ICoord2D m_footprintTerrainDrawSize;
+
 	Real getHeightAroundPos(Real x, Real y, Real terrainSampleSize = TERRAIN_SAMPLE_SIZE) const;
 	Real getCameraOffsetZ() const;
 	Real getDesiredHeight(Real x, Real y) const;
@@ -304,6 +314,10 @@ private:
 	Real getMaxZoom(Real x, Real y) const;
 	void updateCameraTransform(); ///< update the transform matrix of m_3DCamera, based on m_pos & m_angle
 	void updateCameraClipPlanes(const Matrix3D &transform);
+
+	// GeneralsX @feature ClaudeCode 22/11/2026 Single place that builds the 3D camera view plane (Hor+ widescreen).
+	Real getDefaultHorizontalFOV() const;
+	void updateViewPlane(Real baseHorizontalFOV);
 	void setCameraTransform(const Matrix3D &transform);
 	void buildCameraPosition(Vector3 &sourcePos, Vector3 &targetPos);
 	void buildCameraTransform(Matrix3D *transform, const Vector3 &sourcePos, const Vector3 &targetPos); ///< calculate (but do not set) the transform matrix of m_3DCamera, based on m_pos & m_angle
@@ -322,11 +336,14 @@ private:
 	void moveAlongWaypointPath(Real milliseconds); ///< Move camera along path.
 	void getPickRay(const ICoord2D *screen, Vector3 *rayStart, Vector3 *rayEnd);	///<returns a line segment (ray) originating at the given screen position
 	void setupWaypointPath(Bool orient);					///< Calculates distances & angles for moving along a waypoint path.
-	void rotateCameraOneFrame();							///< Do one frame of a rotate camera movement.
-	void zoomCameraOneFrame();							///< Do one frame of a zoom camera movement.
-	void pitchCameraOneFrame();							///< Do one frame of a pitch camera movement.
+	void rotateCameraOneFrame(Real milliseconds);							///< Advance the camera rotate by elapsed logic time.
+	void zoomCameraOneFrame(Real milliseconds);							///< Advance the camera zoom by elapsed logic time.
+	void pitchCameraOneFrame(Real milliseconds);							///< Advance the camera pitch by elapsed logic time.
 	void getAxisAlignedViewRegion(Region3D &axisAlignedRegion);	///< Find 3D Region enclosing all possible drawables.
 	void calcDeltaScroll(Coord2D &screenDelta);
+	bool getDesiredTerrainDrawSize(ICoord2D &dimensions) const;
+	// GeneralsX @bugfix ClaudeCode 22/11/2026 Terrain draw size needed to cover the ground the camera currently sees.
+	bool getViewFootprintTerrainDrawSize(ICoord2D &dimensions) const;
 	void updateTerrain();
 
 	// (gth) C&C3 animation controlled camera feature
@@ -335,6 +352,3 @@ private:
 	AsciiString		m_cameraSlaveObjectName;
 	AsciiString		m_cameraSlaveObjectBoneName;
 };
-
-// EXTERNALS //////////////////////////////////////////////////////////////////////////////////////
-extern Real TheW3DFrameLengthInMsec;

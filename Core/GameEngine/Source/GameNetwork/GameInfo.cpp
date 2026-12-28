@@ -39,11 +39,14 @@
 #include "Common/Xfer.h"
 #include "GameNetwork/FileTransfer.h"
 #include "GameNetwork/GameInfo.h"
+#include "GeneralsX/AI/AIStrategyRegistry.h"
 #include "GameNetwork/GameSpy/ThreadUtils.h"
 #include "GameNetwork/GameSpy/StagingRoomGameInfo.h"
 #include "GameNetwork/LANAPI.h"						// for testing packet size
 #include "GameNetwork/LANAPICallbacks.h"	// for testing packet size
-#include "strtok_r.h"
+#include "WWLib/strtok_r.h"
+#include "ICU/utf8.h"
+#include "Lib/PathUtil.h"
 
 
 
@@ -71,6 +74,7 @@ void GameSlot::reset()
 	m_NATBehavior = FirewallHelperClass::FIREWALL_TYPE_SIMPLE;
 	m_lastFrameInGame = 0;
 	m_disconnected = FALSE;
+	m_IP = 0;
 	m_port = 0;
 	m_isMuted = FALSE;
 	m_hasSavedOriginalSetup = FALSE;
@@ -200,17 +204,19 @@ void GameSlot::setMapAvailability( Bool hasMap )
 
 void GameSlot::setState( SlotState state, UnicodeString name, UnsignedInt IP )
 {
-	if (!(isAI() &&  (state == SLOT_EASY_AI || state == SLOT_MED_AI || state == SLOT_BRUTAL_AI)))
+	if (!(isAI() && (state == SLOT_EASY_AI || state == SLOT_MED_AI || state == SLOT_BRUTAL_AI || GeneralsX::AI::isCustomAISlotState(state))))
 	{
 		m_color = -1;
 		m_startPos = -1;
 		m_playerTemplate = -1;
 		m_teamNumber = -1;
 
+#if defined(SAGE_USE_GAMESPY)
 		if (state == SLOT_OPEN && TheGameSpyGame && TheGameSpyGame->getConstSlot(0) == this)
 		{
 			DEBUG_CRASH(("Game Is Hosed!"));
 		}
+#endif
 	}
 	if (state == SLOT_PLAYER)
 	{
@@ -238,8 +244,17 @@ void GameSlot::setState( SlotState state, UnicodeString name, UnsignedInt IP )
 			m_name = TheGameText->fetch("GUI:HardAI");
 			break;
 		case SLOT_CLOSED:
-		default:
 			m_name = TheGameText->fetch("GUI:Closed");
+			break;
+		default:
+			if (const GeneralsX::AI::AIStrategyDescriptor *desc = GeneralsX::AI::findAIStrategyBySlotState(state))
+			{
+				m_name = UnicodeString(desc->displayName);
+			}
+			else
+			{
+				m_name = TheGameText->fetch("GUI:Closed");
+			}
 			break;
 		}
 	}
@@ -255,12 +270,12 @@ Bool GameSlot::isHuman() const
 
 Bool GameSlot::isOccupied() const
 {
-	return m_state == SLOT_PLAYER || m_state == SLOT_EASY_AI || m_state == SLOT_MED_AI || m_state == SLOT_BRUTAL_AI;
+	return m_state == SLOT_PLAYER || isAI();
 }
 
 Bool GameSlot::isAI() const
 {
-	return m_state == SLOT_EASY_AI || m_state == SLOT_MED_AI || m_state == SLOT_BRUTAL_AI;
+	return m_state == SLOT_EASY_AI || m_state == SLOT_MED_AI || m_state == SLOT_BRUTAL_AI || GeneralsX::AI::isCustomAISlotState(m_state);
 }
 
 Bool GameSlot::isPlayer( AsciiString userName ) const
@@ -296,6 +311,14 @@ GameInfo::GameInfo()
 	reset();
 }
 
+GameInfo::~GameInfo()
+{
+	if (TheGameInfo == this)
+	{
+		TheGameInfo = nullptr;
+	}
+}
+
 void GameInfo::init()
 {
 	reset();
@@ -303,7 +326,7 @@ void GameInfo::init()
 
 void GameInfo::reset()
 {
-	m_crcInterval = NET_CRC_INTERVAL;
+	setCRCInterval(NET_CRC_INTERVAL);
 	m_inGame = false;
 	m_inProgress = false;
 	m_gameID = 0;
@@ -325,21 +348,6 @@ void GameInfo::reset()
 		if (m_slot[i])
 			m_slot[i]->reset();
 	}
-
-	m_preorderMask = 0;
-}
-
-Bool GameInfo::isPlayerPreorder(Int index)
-{
-	if (index >= 0 && index < MAX_SLOTS)
-		return ((m_preorderMask & (1 << index)) != 0);
-	return FALSE;
-}
-
-void GameInfo::markPlayerAsPreorder(Int index)
-{
-	if (index >= 0 && index < MAX_SLOTS)
-		m_preorderMask |= 1 << index;
 }
 
 
@@ -379,13 +387,11 @@ Int GameInfo::getMaxPlayers() const
 	if (!TheMapCache)
 		return -1;
 
-	AsciiString lowerMap = m_mapName;
-	lowerMap.toLower();
-	MapCache::iterator it = TheMapCache->find(lowerMap);
-	if (it == TheMapCache->end())
+	// GeneralsX @bugfix felipebraz 06/11/2026 Use findMap to handle mixed/normalized path separators on macOS/Linux (Issue #372).
+	const MapMetaData *data = TheMapCache->findMap(m_mapName);
+	if (!data)
 		return -1;
-	MapMetaData data = it->second;
-	return data.m_numPlayers;
+	return data->m_numPlayers;
 }
 
 void GameInfo::enterGame()
@@ -540,8 +546,7 @@ void GameInfo::setMap( AsciiString mapName )
 				// directory name, we can do this since the filename
 				// is just the directory name with the file extention
 				// added onto it.
-				// GeneralsX @bugfix fbraz 05/05/2026 Handle both forward and backward separators correctly when building map-sidecar lookup paths
-				while (!mapName.isEmpty() && (mapName.find('\\') != nullptr || mapName.find('/') != nullptr))
+				while (getLastPathSeparator(mapName.str()) != nullptr)
 				{
 					if (!newMapName.isEmpty())
 					{
@@ -622,33 +627,29 @@ void GameInfo::setMapCRC( UnsignedInt mapCRC )
 	// check the map cache
 	if (m_inGame && getLocalSlotNum() >= 0)
 	{
-		//TheMapCache->updateCache();
-		AsciiString lowerMap = m_mapName;
-		lowerMap.toLower();
-		//DEBUG_LOG(("GameInfo::setMapCRC - looking for map file \"%s\" in the map cache", lowerMap.str()));
-		std::map<AsciiString, MapMetaData>::iterator it = TheMapCache->find(lowerMap);
-		if (it == TheMapCache->end())
+		// GeneralsX @bugfix felipebraz 06/11/2026 Use findMap to handle mixed/normalized path separators on macOS/Linux (Issue #372).
+		const MapMetaData *md = TheMapCache->findMap(m_mapName);
+		if (!md)
 		{
-			/*
-			DEBUG_LOG(("GameInfo::setMapCRC - could not find map file."));
-			it = TheMapCache->begin();
-			while (it != TheMapCache->end())
-			{
-				DEBUG_LOG(("\t\"%s\"", it->first.str()));
-				++it;
-			}
-			*/
 			getSlot(getLocalSlotNum())->setMapAvailability(false);
 		}
-		else if (m_mapCRC != it->second.m_CRC)
+		else if (m_mapCRC != md->m_CRC)
 		{
-			DEBUG_LOG(("GameInfo::setMapCRC - map CRC's do not match (%X/%X).", m_mapCRC, it->second.m_CRC));
+			DEBUG_LOG(("GameInfo::setMapCRC - map CRC's do not match (%X/%X).", m_mapCRC, md->m_CRC));
 			getSlot(getLocalSlotNum())->setMapAvailability(false);
 		}
 		else
 		{
-			//DEBUG_LOG(("GameInfo::setMapCRC - map CRC's match."));
-			getSlot(getLocalSlotNum())->setMapAvailability(true);
+			// GeneralsX @bugfix felipebraz 07/11/2026 Verify local file identity and existence before confirming map availability.
+			// Keep the advertised portable map identity (m_mapName) separate from the local path for NGMP protocol integrity.
+			if (isMapPathMatching(m_mapName.str(), md->m_fileName.str()) && TheFileSystem && TheFileSystem->doesFileExist(md->m_fileName.str()))
+			{
+				getSlot(getLocalSlotNum())->setMapAvailability(true);
+			}
+			else
+			{
+				getSlot(getLocalSlotNum())->setMapAvailability(false);
+			}
 		}
 	}
 }
@@ -662,24 +663,30 @@ void GameInfo::setMapSize( UnsignedInt mapSize )
 	// check the map cache
 	if (m_inGame && getLocalSlotNum() >= 0)
 	{
-		//TheMapCache->updateCache();
-		AsciiString lowerMap = m_mapName;
-		lowerMap.toLower();
-		std::map<AsciiString, MapMetaData>::iterator it = TheMapCache->find(lowerMap);
-		if (it == TheMapCache->end())
+		// GeneralsX @bugfix felipebraz 06/11/2026 Use findMap to handle mixed/normalized path separators on macOS/Linux (Issue #372).
+		const MapMetaData *md = TheMapCache->findMap(m_mapName);
+		if (!md)
 		{
 			DEBUG_LOG(("GameInfo::setMapSize - could not find map file."));
 			getSlot(getLocalSlotNum())->setMapAvailability(false);
 		}
-		else if (m_mapCRC != it->second.m_CRC)
+		else if (m_mapCRC != md->m_CRC || m_mapSize != md->m_filesize)
 		{
-			DEBUG_LOG(("GameInfo::setMapSize - map CRC's do not match."));
+			DEBUG_LOG(("GameInfo::setMapSize - map CRC's or sizes do not match."));
 			getSlot(getLocalSlotNum())->setMapAvailability(false);
 		}
 		else
 		{
-			//DEBUG_LOG(("GameInfo::setMapSize - map CRC's match."));
-			getSlot(getLocalSlotNum())->setMapAvailability(true);
+			// GeneralsX @bugfix felipebraz 07/11/2026 Verify local file identity and existence before confirming map availability.
+			// Keep the advertised portable map identity (m_mapName) separate from the local path for NGMP protocol integrity.
+			if (isMapPathMatching(m_mapName.str(), md->m_fileName.str()) && TheFileSystem && TheFileSystem->doesFileExist(md->m_fileName.str()))
+			{
+				getSlot(getLocalSlotNum())->setMapAvailability(true);
+			}
+			else
+			{
+				getSlot(getLocalSlotNum())->setMapAvailability(false);
+			}
 		}
 	}
 }
@@ -895,12 +902,75 @@ Bool GameInfo::isSandbox()
 
 static const char slotListID		= 'S';
 
-AsciiString GameInfoToAsciiString( const GameInfo *game )
+// Shorten player names without cutting a UTF-8 character in half.
+static void truncatePlayerNameToByteCount(AsciiString& name, Int maxByteCount)
 {
-	if (!game)
-		return AsciiString::TheEmptyString;
+	const size_t truncatedLength = Utf8_Truncate_Len(name.str(), name.getLength(), maxByteCount);
+	name.truncateTo(static_cast<Int>(truncatedLength));
+}
 
-	AsciiString mapName = game->getMap();
+static Int getMinPlayerNameLength(const AsciiString& name)
+{
+	for (Int maxByteCount = 1; maxByteCount <= name.getLength(); ++maxByteCount)
+	{
+		const size_t truncatedLength = Utf8_Truncate_Len(name.str(), name.getLength(), maxByteCount);
+		if (truncatedLength > 0)
+		{
+			return static_cast<Int>(truncatedLength);
+		}
+	}
+
+	return 0;
+}
+
+static Bool truncatePlayerNames(const GameInfo& game, AsciiString playerNames[MAX_SLOTS], Int maxPlayerNamesLength)
+{
+	Int minLengths[MAX_SLOTS] = { 0 };
+	Int minTotalLength = 0;
+	Int playerCount = 0;
+	Int i;
+
+	for (i = 0; i < MAX_SLOTS; ++i)
+	{
+		const GameSlot *slot = game.getConstSlot(i);
+		if (slot && slot->isHuman())
+		{
+			minLengths[i] = getMinPlayerNameLength(playerNames[i]);
+			if (minLengths[i] == 0)
+			{
+				// Every serialized human must retain at least one complete UTF-8 character.
+				return false;
+			}
+			minTotalLength += minLengths[i];
+			++playerCount;
+		}
+	}
+
+	if (playerCount == 0 || maxPlayerNamesLength < minTotalLength)
+	{
+		return false;
+	}
+
+	Int remainingLength = maxPlayerNamesLength;
+	for (i = 0; i < MAX_SLOTS; ++i)
+	{
+		const GameSlot *slot = game.getConstSlot(i);
+		if (slot && slot->isHuman())
+		{
+			const Int extraLength = (remainingLength - minTotalLength) / playerCount;
+			truncatePlayerNameToByteCount(playerNames[i], minLengths[i] + extraLength);
+			remainingLength -= playerNames[i].getLength();
+			minTotalLength -= minLengths[i];
+			--playerCount;
+		}
+	}
+
+	return true;
+}
+
+static AsciiString buildGameInfoAsciiString(const GameInfo& game, const AsciiString playerNames[MAX_SLOTS])
+{
+	AsciiString mapName = game.getMap();
 	mapName = TheGameState->realMapPathToPortableMapPath(mapName);
 	AsciiString newMapName;
 	if (!mapName.isEmpty())
@@ -912,8 +982,7 @@ AsciiString GameInfoToAsciiString( const GameInfo *game )
 		// directory name, we can do this since the filename
 		// is just the directory name with the file extention
 		// added onto it.
-		// GeneralsX @bugfix fbraz 05/05/2026 Handle both forward and backward separators correctly when building map-sidecar lookup paths
-		while (!mapName.isEmpty() && (mapName.find('\\') != nullptr || mapName.find('/') != nullptr))
+		while (getLastPathSeparator(mapName.str()) != nullptr)
 		{
 			if (!newMapName.isEmpty())
 			{
@@ -927,12 +996,12 @@ AsciiString GameInfoToAsciiString( const GameInfo *game )
 
 	AsciiString optionsString;
 #if RTS_GENERALS
-	optionsString.format("M=%2.2x%s;MC=%X;MS=%d;SD=%d;C=%d;", game->getMapContentsMask(), percentEncodeMapName(newMapName).str(),
-		game->getMapCRC(), game->getMapSize(), game->getSeed(), game->getCRCInterval());
+	optionsString.format("M=%2.2x%s;MC=%X;MS=%d;SD=%d;C=%d;", game.getMapContentsMask(), percentEncodeMapName(newMapName).str(),
+		game.getMapCRC(), game.getMapSize(), game.getSeed(), game.getCRCInterval());
 #else
-	optionsString.format("US=%d;M=%2.2x%s;MC=%X;MS=%d;SD=%d;C=%d;SR=%u;SC=%u;O=%c;", game->getUseStats(), game->getMapContentsMask(), percentEncodeMapName(newMapName).str(),
-		game->getMapCRC(), game->getMapSize(), game->getSeed(), game->getCRCInterval(), game->getSuperweaponRestriction(),
-		game->getStartingCash().countMoney(), game->oldFactionsOnly() ? 'Y' : 'N' );
+	optionsString.format("US=%d;M=%2.2x%s;MC=%X;MS=%d;SD=%d;C=%d;SR=%u;SC=%u;O=%c;", game.getUseStats(), game.getMapContentsMask(), percentEncodeMapName(newMapName).str(),
+		game.getMapCRC(), game.getMapSize(), game.getSeed(), game.getCRCInterval(), game.getSuperweaponRestriction(),
+		game.getStartingCash().countMoney(), game.oldFactionsOnly() ? 'Y' : 'N' );
 #endif
 
 	//add player info for each slot
@@ -940,7 +1009,7 @@ AsciiString GameInfoToAsciiString( const GameInfo *game )
 	optionsString.concat('=');
 	for (Int i=0; i<MAX_SLOTS; ++i)
 	{
-		const GameSlot *slot = game->getConstSlot(i);
+		const GameSlot *slot = game.getConstSlot(i);
 
 		AsciiString str;
 		if (slot && slot->isHuman())
@@ -953,15 +1022,8 @@ AsciiString GameInfoToAsciiString( const GameInfo *game )
 				slot->getColor(), slot->getPlayerTemplate(),
 				slot->getStartPos(), slot->getTeamNumber(),
 				slot->getNATBehavior() );
-			//make sure name doesn't cause overflow of m_lanMaxOptionsLength
-			int lenCur = tmp.getLength() + optionsString.getLength() + 2;  //+2 for H and trailing ;
-			int lenRem = m_lanMaxOptionsLength - lenCur;  //length remaining before overflowing
-			int lenMax = lenRem / (MAX_SLOTS-i);  //share lenRem with all remaining slots
-			AsciiString name = WideCharStringToMultiByte(slot->getName().str()).c_str();
-			while( name.getLength() > lenMax )
-				name.removeLastChar();  //what a horrible way to truncate.  I hate AsciiString.
 
-			str.format( "H%s%s", name.str(), tmp.str() );
+			str.format( "H%s%s", playerNames[i].str(), tmp.str() );
 		}
 		else if (slot && slot->isAI())
 		{
@@ -970,6 +1032,8 @@ AsciiString GameInfoToAsciiString( const GameInfo *game )
 				c = 'E';
 			else if (slot->getState() == SLOT_MED_AI)
 				c = 'M';
+			else if (const GeneralsX::AI::AIStrategyDescriptor *desc = GeneralsX::AI::findAIStrategyBySlotState(slot->getState()))
+				c = desc->wireCode;
 			else
 				c = 'H';
 			str.format("C%c,%d,%d,%d,%d:", c,
@@ -993,15 +1057,55 @@ AsciiString GameInfoToAsciiString( const GameInfo *game )
 	}
 	optionsString.concat(';');
 
-	DEBUG_ASSERTCRASH(!TheLAN || (optionsString.getLength() < m_lanMaxOptionsLength),
-		("WARNING: options string is longer than expected!  Length is %d, but max is %d!",
-		optionsString.getLength(), m_lanMaxOptionsLength));
+	return optionsString;
+}
+
+AsciiString GameInfoToAsciiString( const GameInfo *game )
+{
+	if (!game)
+	{
+		return AsciiString::TheEmptyString;
+	}
+
+	AsciiString playerNames[MAX_SLOTS];
+	Int playerNamesLength = 0;
+	for (Int i = 0; i < MAX_SLOTS; ++i)
+	{
+		const GameSlot *slot = game->getConstSlot(i);
+		if (slot && slot->isHuman())
+		{
+			playerNames[i] = WideCharStringToMultiByte(slot->getName().str()).c_str();
+			playerNamesLength += playerNames[i].getLength();
+		}
+	}
+
+	// TheSuperHackers @bugfix bobtista 23/08/2026 Prevent an infinite loop when player names exceed
+	// the LAN options limit by rebuilding the payload with bounded UTF-8 names.
+	AsciiString optionsString = buildGameInfoAsciiString(*game, playerNames);
+	Bool optionsFit = TheLAN == nullptr || optionsString.getLength() <= m_lanMaxOptionsLength;
+	if (!optionsFit)
+	{
+		const Int fixedLength = optionsString.getLength() - playerNamesLength;
+		const Int maxPlayerNamesLength = m_lanMaxOptionsLength - fixedLength;
+		if (truncatePlayerNames(*game, playerNames, maxPlayerNamesLength))
+		{
+			optionsString = buildGameInfoAsciiString(*game, playerNames);
+			optionsFit = optionsString.getLength() <= m_lanMaxOptionsLength;
+		}
+	}
+
+	if (!optionsFit)
+	{
+		DEBUG_CRASH(("WARNING: options string cannot fit within the expected length!  Length is %d, but max is %d!",
+			optionsString.getLength(), m_lanMaxOptionsLength));
+		return AsciiString::TheEmptyString;
+	}
 
 	return optionsString;
 }
 
-// GeneralsX @feature fbraz 05/05/2026 Support special characters in map names via percent encoding.
-// This allows map names with brackets, spaces, and other chars commonly used by C&C community mapmakers.
+// GeneralsX @feature fbraz 05/05/2026 Support reserved characters in map names via percent encoding.
+// GeneralsX @bugfix arazmj 14/08/2026 Keep spaces literal for network compatibility with TheSuperHackers builds.
 static AsciiString percentEncodeMapName(const AsciiString& mapName)
 {
 	// Characters that MUST be encoded in replay header field values:
@@ -1010,7 +1114,6 @@ static AsciiString percentEncodeMapName(const AsciiString& mapName)
 	// ] (0x5D) - INI section marker  
 	// ; (0x3B) - field separator in replay header
 	// = (0x3D) - key-value separator in replay header
-	// Space (0x20) - for safety with paths
 	AsciiString result;
 	const char* src = mapName.str();
 	
@@ -1022,7 +1125,6 @@ static AsciiString percentEncodeMapName(const AsciiString& mapName)
 			case ']':  result.concat("%5D"); break;
 			case ';':  result.concat("%3B"); break;
 			case '=':  result.concat("%3D"); break;
-			case ' ':  result.concat("%20"); break;
 			default:   result.concat(src[i]); break;
 		}
 	}
@@ -1061,7 +1163,7 @@ static Int grabHexInt(const char *s)
 	Int b = strtol(tmp, nullptr, 16);
 	return b;
 }
-Bool ParseAsciiStringToGameInfo(GameInfo *game, AsciiString options)
+Bool ParseAsciiStringToGameInfo(GameInfo *game, AsciiString options, Int simulationRate)
 {
 	// Parse game options
 	char *buf = strdup(options.str());
@@ -1428,8 +1530,16 @@ Bool ParseAsciiStringToGameInfo(GameInfo *game, AsciiString options)
 								break;
 								default:
 								{
-									optionsOk = false;
-									DEBUG_LOG(("ParseAsciiStringToGameInfo - Unknown AI, quitting"));
+									const char wireCode = *(slotValue.str() + 1);
+									if (const GeneralsX::AI::AIStrategyDescriptor *desc = GeneralsX::AI::findAIStrategyByWireCode(wireCode))
+									{
+										newSlot[i].setState((SlotState)desc->slotState);
+									}
+									else
+									{
+										optionsOk = false;
+										DEBUG_LOG(("ParseAsciiStringToGameInfo - Unknown AI, quitting"));
+									}
 								}
 								break;
 							}
@@ -1612,7 +1722,8 @@ Bool ParseAsciiStringToGameInfo(GameInfo *game, AsciiString options)
 		game->setMapSize(mapSize);
 		game->setMapContentsMask(mapContentsMask);
 		game->setSeed(seed);
-		game->setCRCInterval(crc);
+		// GeneralsX @feature Captain97r 05/12/2026 Bound replay checkpoints using the recorded clock even during a menu preview.
+		game->setCRCInterval(crc, GameInfo::crcIntervalForRate(simulationRate));
 		game->setUseStats(useStats);
 		game->setSuperweaponRestriction(restriction);
 		game->setStartingCash(startingCash);
@@ -1630,6 +1741,22 @@ Bool ParseAsciiStringToGameInfo(GameInfo *game, AsciiString options)
 //----------------------------------------------------------------------------------------------------------
 
 //------------------------- SkirmishGameInfo ---------------------------------------------------------------
+
+void SkirmishGameInfo::restoreOriginalSetup()
+{
+	// TheSuperHackers @fix Caball009 19/03/2026 Random color, position and faction are based on the logical seed. For improved determinism,
+	// restarted games now set the original values so that the games start with the exact same logical seed values as the first time.
+	for (Int i = 0; i < MAX_SLOTS; ++i)
+	{
+		GameSlot* slot = getSlot(i);
+		if (slot->hasSavedOriginalSetup())
+		{
+			slot->setColor(slot->getOriginalColor());
+			slot->setStartPos(slot->getOriginalStartPos());
+			slot->setPlayerTemplate(slot->getOriginalPlayerTemplate());
+		}
+	}
+}
 
 // ------------------------------------------------------------------------------------------------
 /** CRC */
@@ -1652,7 +1779,9 @@ void SkirmishGameInfo::xfer( Xfer *xfer )
 	xfer->xferVersion( &version, currentVersion );
 
 
-	xfer->xferInt(&m_preorderMask);
+	// TheSuperHackers @info The preorder mask is no longer used, but remains in the save data for compatibility.
+	Int obsoletePreorderMask = 0;
+	xfer->xferInt(&obsoletePreorderMask);
 	xfer->xferInt(&m_crcInterval);
 	xfer->xferBool(&m_inGame);
 	xfer->xferBool(&m_inProgress);
@@ -1753,5 +1882,4 @@ void SkirmishGameInfo::xfer( Xfer *xfer )
 void SkirmishGameInfo::loadPostProcess()
 {
 }
-
 

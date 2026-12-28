@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.25)
+cmake_minimum_required(VERSION 3.28)
 
 # Use packagename_ROOT for FindPackage.
 if(POLICY CMP0074)
@@ -30,6 +30,10 @@ if (CMAKE_BINARY_DIR STREQUAL CMAKE_SOURCE_DIR)
     message(FATAL_ERROR "Building in-source is not supported! Create a build dir and remove ${CMAKE_SOURCE_DIR}/CMakeCache.txt")
 endif()
 
+# Define VCPKG feature before the project block
+# since they need to be initialized before the toolchain is
+include(cmake/config-vcpkg.cmake)
+
 # Top level project, doesn't really affect anything.
 project(genzh LANGUAGES C CXX)
 
@@ -37,7 +41,7 @@ project(genzh LANGUAGES C CXX)
 # Linux port: Make CompatLib headers globally accessible so Core libraries (WWLib, WWMath, etc.)
 # can access platform compatibility types when building for non-Windows platforms
 if(UNIX)
-    include_directories(${CMAKE_SOURCE_DIR}/Generals/Code/CompatLib/Include)
+    include_directories(${CMAKE_SOURCE_DIR}/Core/GeneralsX/CompatLib/Include)
 endif()
 
 # Compiler cache (ccache) – must be included before compilers.cmake so the
@@ -52,23 +56,37 @@ include(cmake/debug_strip.cmake)
 
 include(FetchContent)
 
+# GeneralsX @build Mr. Meeseeks 08/12/2026 Normalize graphics driver options early.
+include(cmake/graphics-options.cmake)
+
+# GeneralsX @feature Configure WebAssembly, WebGPU, and WebGL2 before backend selection.
+if(EMSCRIPTEN)
+    include(cmake/emscripten.cmake)
+endif()
+
+if(SAGE_GFX_WEBGPU)
+    include(cmake/webgpu.cmake)
+endif()
+
+if(SAGE_GFX_WEBGL2)
+    include(cmake/webgl.cmake)
+endif()
+
 # MinGW-w64 specific configuration
 if(MINGW)
     include(cmake/mingw.cmake)
-    include(cmake/reactos-atl.cmake)
-    include(cmake/widl.cmake)
 endif()
 
-# Find/Add build dependencies and stubs shared by all projects
-if((WIN32 OR "${CMAKE_SYSTEM}" MATCHES "Windows") AND ${CMAKE_SIZEOF_VOID_P} EQUAL 4)
-    include(cmake/miles.cmake)
-    include(cmake/bink.cmake)
-endif()
+# Always include Direct3D 8 API headers (decoupled from DXVK runtime)
+include(cmake/d3d8-headers.cmake)
+include(cmake/dxvk.cmake)
 
-# Always include DX8 headers (needed for both Windows and Linux builds)
-# On Windows: min-dx8-sdk headers
-# On Linux: DXVK headers (for D3D8→Vulkan translation)
-include(cmake/dx8.cmake)
+# GeneralsX @build BenderAI 10/02/2026
+# Linux/macOS port: Make D3D8/Wine compatibility headers accessible globally so Core libraries
+# (Debug, WWLib, WWMath, etc.) can access platform compatibility and Windows base types
+if(UNIX AND SAGE_D3D8_HEADER_INCLUDE_DIRS)
+    include_directories(${SAGE_D3D8_HEADER_INCLUDE_DIRS})
+endif()
 
 # SDL3 windowing/input for Linux builds (Phase 1)
 # GeneralsX @build BenderAI 11/02/2026
@@ -76,7 +94,6 @@ if(SAGE_USE_SDL3)
     include(cmake/sdl3.cmake)
 endif()
 
-# Define a dummy stlport target when not on VC6.
 if (IS_VS6_BUILD)
     include(cmake/stlport.cmake)
 else()
@@ -84,56 +101,77 @@ else()
 endif()
 
 include(cmake/config.cmake)
+include(cmake/fileinfo.cmake)
+include(cmake/icu.cmake)
 include(cmake/gamespy.cmake)
+if (IS_VS6_BUILD)
+    add_library(gamemath INTERFACE)
+else()
+    include(cmake/gamemath.cmake)
+endif()
 include(cmake/lzhl.cmake)
+include(cmake/stb.cmake)
 
 # GeneralsX @bugfix fbraz 10/03/2026 Include openal.cmake here (before Core subdirectory)
 # so OpenAL::OpenAL target is available when Core/GameEngineDevice/CMakeLists.txt processes.
 # openal.cmake is self-guarded with if(SAGE_USE_OPENAL), so this is always safe to include.
 include(cmake/openal.cmake)
 
+# GeneralsX @feature fbraz 11/06/2026 Include miniaudio.cmake here (before Core subdirectory)
+# so miniaudio_lib target is available when Core/GameEngineDevice/CMakeLists.txt processes.
+# miniaudio.cmake is self-guarded with if(SAGE_USE_MINIAUDIO), so this is always safe to include.
+include(cmake/miniaudio.cmake)
+
 # GeneralsX @feature BenderAI 21/04/2026 libcurl for in-game update checker (SAGE_UPDATE_CHECK builds)
 # curl.cmake is self-guarded with if(SAGE_UPDATE_CHECK), so always safe to include.
 include(cmake/curl.cmake)
 
-# GeneralsX @feature fbraz 03/05/2026 Phase 4: Deterministic math library integration
-# gamemath.cmake integrates fdlibm-based GameMath for cross-platform replay validation.
-# Upstream reference: Okladnoj, PR #2670
-# https://github.com/TheSuperHackers/GeneralsGameCode/pull/2670
-# Self-guarded with if(SAGE_USE_DETERMINISTIC_MATH), so always safe to include.
-include(cmake/gamemath.cmake)
+# GeneralsX @feature GeneralsOnline NGMP protocol dependency setup
+include(cmake/ngmp.cmake)
 
-if (IS_VS6_BUILD)
-    # The original max sdk does not compile against a modern compiler.
-    # If there is a desire to make this work, then a fixed max sdk needs to be created.
-    add_subdirectory(Dependencies/MaxSDK)
+if(RTS_BUILD_OPTION_TESTS)
+    # Must come before the subdirectories that add tests.
+    enable_testing()
+    include(cmake/googletest.cmake)
 endif()
-add_subdirectory(Dependencies/Utility)
 
-# To be removed when abandoning VC6
-if (IS_VS6_BUILD)
-    include_directories(Dependencies/Utility)
-    add_compile_options(/FIUtility/CppMacros.h)
+if(RTS_BUILD_OPTION_BENCHMARKS)
+    include(cmake/googlebenchmark.cmake)
 endif()
+
+add_subdirectory(Dependencies)
 
 add_subdirectory(resources)
 
 add_subdirectory(Core)
 
-# GeneralsX @bugfix GitHubCopilot 14/04/2026 CompatLib must be configured on UNIX even when
-# only Generals (not ZH) is built. It sets up d3d8lib INTERFACE includes for DXVK headers
-# (windows_base.h) that core_wwcommon depends on transitively. When ZH is built,
-# GeneralsMD/Code/CMakeLists.txt already includes CompatLib via add_subdirectory.
-if(UNIX AND NOT RTS_BUILD_ZEROHOUR)
-    add_subdirectory(GeneralsMD/Code/CompatLib)
+# GeneralsX @refactor Mr. Meeseeks 21/12/2026 Unified CompatLib (sets up corei_gx_compatlib_headers, d3dx8, d3d8lib, and CompatLib)
+if(UNIX OR (WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 8))
+    add_subdirectory(Core/GeneralsX/CompatLib)
 endif()
 
 # SagePatch (casual QoL extras: screenshot, cursor lock, brightness, etc.)
 # Must be added before the game targets so sage_patch target exists when we
 # declare the dependency below.
-if(RTS_BUILD_OPTION_SAGE_PATCH)
+if(RTS_BUILD_OPTION_SAGE_PATCH AND SAGE_USE_SDL3)
     add_subdirectory(Patches/SagePatch)
 endif()
+
+# GeneralsX @feature fbraz3 14/10/2026 Build generalsx.big archive from assets/generalsx-big
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
+set(GENERALSX_BIG_OUTPUT "${CMAKE_BINARY_DIR}/generalsx.big")
+file(GLOB_RECURSE GENERALSX_BIG_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/assets/generalsx-big/*")
+set(GENERALSX_BIG_MANIFEST "${CMAKE_BINARY_DIR}/generalsx_big_manifest.txt")
+string(REPLACE ";" "\n" GENERALSX_BIG_MANIFEST_CONTENT "${GENERALSX_BIG_SOURCES}")
+file(GENERATE OUTPUT "${GENERALSX_BIG_MANIFEST}" CONTENT "${GENERALSX_BIG_MANIFEST_CONTENT}\n")
+add_custom_command(
+    OUTPUT "${GENERALSX_BIG_OUTPUT}"
+    COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/scripts/tooling/build_big.py" pack "${CMAKE_CURRENT_SOURCE_DIR}/assets/generalsx-big" "${GENERALSX_BIG_OUTPUT}"
+    DEPENDS ${GENERALSX_BIG_SOURCES} "${CMAKE_CURRENT_SOURCE_DIR}/scripts/tooling/build_big.py" "${GENERALSX_BIG_MANIFEST}"
+    COMMENT "Building generalsx.big archive"
+    VERBATIM
+)
+add_custom_target(generalsx_big ALL DEPENDS "${GENERALSX_BIG_OUTPUT}")
 
 # Add main build targets
 if(RTS_BUILD_ZEROHOUR)
@@ -141,6 +179,10 @@ if(RTS_BUILD_ZEROHOUR)
     if(TARGET sage_patch)
         add_dependencies(z_generals sage_patch)
     endif()
+    if(TARGET dxvk_d3d8_install)
+        add_dependencies(z_generals dxvk_d3d8_install)
+    endif()
+    add_dependencies(z_generals generalsx_big)
 endif()
 
 if(RTS_BUILD_GENERALS)
@@ -148,6 +190,23 @@ if(RTS_BUILD_GENERALS)
     if(TARGET sage_patch)
         add_dependencies(g_generals sage_patch)
     endif()
+    if(TARGET dxvk_d3d8_install)
+        add_dependencies(g_generals dxvk_d3d8_install)
+    endif()
+    add_dependencies(g_generals generalsx_big)
+endif()
+
+option(RTS_BUILD_MAPEDITOR "Build the Qt 6 WorldBuilder / MapEditor" OFF)
+if(RTS_BUILD_MAPEDITOR)
+    add_subdirectory(Core/Tools/MapEditor)
+endif()
+
+if(RTS_BUILD_OPTION_TESTS)
+    add_subdirectory(Tests)
+endif()
+
+if(RTS_BUILD_OPTION_BENCHMARKS)
+    add_subdirectory(Benchmarks)
 endif()
 
 feature_summary(WHAT ENABLED_FEATURES DESCRIPTION "Enabled features:")

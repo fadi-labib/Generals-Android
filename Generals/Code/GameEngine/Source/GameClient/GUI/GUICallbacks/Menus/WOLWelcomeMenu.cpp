@@ -34,6 +34,8 @@
 #include "gamespy/peer/peer.h"
 
 #include "Common/GameEngine.h"
+#include "Common/AudioEventRTS.h"
+#include "Common/GameAudio.h"
 #include "Common/GameSpyMiscPreferences.h"
 #include "Common/CustomMatchPreferences.h"
 #include "Common/GlobalData.h"
@@ -64,12 +66,81 @@
 #include "GameNetwork/GameSpy/PersistentStorageThread.h"
 #include "GameNetwork/GameSpy/ThreadUtils.h"
 #include "GameNetwork/GameSpy/MainMenuUtils.h"
-#include "GameNetwork/WOLBrowser/WebBrowser.h"
+
+#if defined(_WIN32)
+#include <windows.h>
+#include <shellapi.h>
+#else
+#include "Platform/PlatformOS.h"
+#endif
+
+#include <map>
+#include <string>
+#include <Utility/algorithm_adapter.h>
 
 // PRIVATE DATA ///////////////////////////////////////////////////////////////////////////////////
 static Bool isShuttingDown = FALSE;
 static Bool buttonPushed = FALSE;
 static const char *nextScreen = nullptr;
+
+// GeneralsX @feature fbraz3 03/09/2026 Map MOTD listbox rows to clickable URLs
+static std::map<Int, std::string> s_motdRowUrls;
+
+// GeneralsX @refactor fbraz3 08/09/2026 Platform URL opening (ShellExecute on Windows, PlatformOS on POSIX)
+static void OpenBrowserURL(const std::string& url)
+{
+#if defined(_WIN32)
+	ShellExecuteA(NULL, "open", url.c_str(), NULL, NULL, SW_SHOWNORMAL);
+#else
+	GeneralsX::Platform::openBrowserURL(url.c_str());
+#endif
+}
+
+// GeneralsX @feature fbraz3 03/09/2026 Parse raw URLs or Markdown links [text](url) from MOTD line
+static std::string ExtractURLFromLine(std::string& inOutText)
+{
+	// Check for Markdown link: [display text](http://... or https://...)
+	size_t openBracket = inOutText.find('[');
+	size_t closeBracket = (openBracket != std::string::npos) ? inOutText.find(']', openBracket + 1) : std::string::npos;
+	if (openBracket != std::string::npos && closeBracket != std::string::npos &&
+		closeBracket + 1 < inOutText.length() && inOutText[closeBracket + 1] == '(')
+	{
+		size_t openParen = closeBracket + 1;
+		size_t closeParen = inOutText.find(')', openParen + 1);
+		if (closeParen != std::string::npos)
+		{
+			std::string url = inOutText.substr(openParen + 1, closeParen - openParen - 1);
+			if (url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0)
+			{
+				std::string displayText = inOutText.substr(openBracket + 1, closeBracket - openBracket - 1);
+				inOutText = inOutText.substr(0, openBracket) + displayText + inOutText.substr(closeParen + 1);
+				return url;
+			}
+		}
+	}
+
+	// Check for raw URL: http:// or https://
+	size_t pos = inOutText.find("http://");
+	if (pos == std::string::npos)
+		pos = inOutText.find("https://");
+	if (pos == std::string::npos)
+		return "";
+
+	size_t end = pos;
+	while (end < inOutText.length() && !std::isspace(static_cast<unsigned char>(inOutText[end])) &&
+		   inOutText[end] != '"' && inOutText[end] != '\'' && inOutText[end] != '<' && inOutText[end] != '>' &&
+		   inOutText[end] != '`')
+	{
+		end++;
+	}
+	while (end > pos && (inOutText[end - 1] == '.' || inOutText[end - 1] == ',' ||
+						 inOutText[end - 1] == ')' || inOutText[end - 1] == ']' ||
+						 inOutText[end - 1] == ';'))
+	{
+		end--;
+	}
+	return inOutText.substr(pos, end - pos);
+}
 
 // window ids ------------------------------------------------------------------------------
 static NameKeyType parentWOLWelcomeID = NAMEKEY_INVALID;
@@ -109,6 +180,7 @@ static GameWindow *staticTextHighscoreRank = nullptr;
 static GameWindow *staticTextHighscorePoints = nullptr;
 
 static UnicodeString gServerName;
+static Bool s_welcomeAudioPlayed = FALSE;
 void updateServerDisplay(UnicodeString serverName)
 {
 	if (staticTextServerName)
@@ -117,59 +189,6 @@ void updateServerDisplay(UnicodeString serverName)
 	}
 	gServerName = serverName;
 }
-
-/*
-void updateLocalPlayerScores(AsciiString name, const WOL::Ladder *ladder, const WOL::Highscore *highscore)
-{
-	if (ladder)
-	{
-		AsciiString a;
-		UnicodeString u;
-
-		a.format("%d", ladder->wins);
-		u.translate(a);
-		GadgetStaticTextSetText(staticTextLadderWins, u);
-
-		a.format("%d", ladder->losses);
-		u.translate(a);
-		GadgetStaticTextSetText(staticTextLadderLosses, u);
-
-		a.format("%d", ladder->rank);
-		u.translate(a);
-		GadgetStaticTextSetText(staticTextLadderRank, u);
-
-		a.format("%d", ladder->points);
-		u.translate(a);
-		GadgetStaticTextSetText(staticTextLadderPoints, u);
-
-		a.format("%d", ladder->disconnects);
-		u.translate(a);
-		GadgetStaticTextSetText(staticTextLadderDisconnects, u);
-	}
-	if (highscore)
-	{
-		AsciiString a;
-		UnicodeString u;
-
-		a.format("%d", highscore->wins);
-		u.translate(a);
-		GadgetStaticTextSetText(staticTextHighscoreWins, u);
-
-		a.format("%d", highscore->losses);
-		u.translate(a);
-		GadgetStaticTextSetText(staticTextHighscoreLosses, u);
-
-		a.format("%d", highscore->rank);
-		u.translate(a);
-		GadgetStaticTextSetText(staticTextHighscoreRank, u);
-
-		a.format("%d", highscore->points);
-		u.translate(a);
-		GadgetStaticTextSetText(staticTextHighscorePoints, u);
-	}
-}
-*/
-
 
 static void enableControls( Bool state )
 {
@@ -196,6 +215,10 @@ static void shutdownComplete( WindowLayout *layout )
 	if (nextScreen != nullptr)
 	{
 		TheShell->push(nextScreen);
+	}
+	else
+	{
+		s_welcomeAudioPlayed = FALSE;
 	}
 
 	nextScreen = nullptr;
@@ -231,6 +254,7 @@ static void updateNumPlayersOnline()
 
 	if (listboxInfo && TheGameSpyInfo)
 	{
+		s_motdRowUrls.clear();
 		GadgetListBoxReset(listboxInfo);
 		AsciiString aLine;
 		UnicodeString line;
@@ -267,6 +291,7 @@ static void updateNumPlayersOnline()
 			}
 
 			Color c = GameSpyColor[GSCOLOR_MOTD];
+			bool hasCustomColor = false;
 			if (aLine.startsWith("\\\\"))
 			{
 				aLine = aLine.str()+1;
@@ -282,10 +307,28 @@ static void updateNumPlayersOnline()
 				c = GameMakeColor(r, g, b, a);
 				DEBUG_LOG(("MOTD line '%s' has color %X", aLine.str(), c));
 				aLine = aLine.str() + 9;
+				hasCustomColor = true;
 			}
+
+			// GeneralsX @feature fbraz3 03/09/2026 Detect clickable URL or Markdown link in MOTD
+			std::string rawLine(aLine.str());
+			std::string detectedUrl = ExtractURLFromLine(rawLine);
+			if (!detectedUrl.empty())
+			{
+				if (!hasCustomColor)
+				{
+					c = GameMakeColor(100, 180, 255, 255); // Link highlight blue
+				}
+				aLine = rawLine.c_str();
+			}
+
 			line = UnicodeString(MultiByteToWideCharSingleLine(aLine.str()).c_str());
 
-			GadgetListBoxAddEntryText(listboxInfo, line, c, -1, -1);
+			Int row = GadgetListBoxAddEntryText(listboxInfo, line, c, -1, -1);
+			if (!detectedUrl.empty() && row >= 0)
+			{
+				s_motdRowUrls[row] = detectedUrl;
+			}
 		}
 	}
 }
@@ -293,8 +336,14 @@ static void updateNumPlayersOnline()
 void HandleNumPlayersOnline( Int numPlayersOnline )
 {
 	lastNumPlayersOnline = numPlayersOnline;
+#if !defined(SAGE_USE_NGMP)
 	if (lastNumPlayersOnline < 1)
 		lastNumPlayersOnline = 1;
+#else
+	// GeneralsX @tweak fbraz3 20/09/2026 Allow 0 players online for NGMP statistics
+	if (lastNumPlayersOnline < 0)
+		lastNumPlayersOnline = 0;
+#endif
 	updateNumPlayersOnline();
 }
 
@@ -315,13 +364,13 @@ OverallStats::OverallStats()
 static UnicodeString calcPercent(const OverallStats& stats, Int n, UnicodeString sideStr)
 {
 	// per side percentage of total wins
-	Real winPercentUSA   = s_statsUSA.wins[n]*100/INT_TO_REAL(max(1, s_statsUSA.wins[n]+s_statsUSA.losses[n])); // 0.0f - 100.0f
-	Real winPercentChina = s_statsChina.wins[n]*100/INT_TO_REAL(max(1, s_statsChina.wins[n]+s_statsChina.losses[n])); // 0.0f - 100.0f
-	Real winPercentGLA   = s_statsGLA.wins[n]*100/INT_TO_REAL(max(1, s_statsGLA.wins[n]+s_statsGLA.losses[n])); // 0.0f - 100.0f
-	Real thisWinPercent  = stats.wins[n]*100/INT_TO_REAL(max(1, stats.wins[n]+stats.losses[n])); // 0.0f - 100.0f
+	Real winPercentUSA   = s_statsUSA.wins[n]*100/INT_TO_REAL(std::max(s_statsUSA.wins[n]+s_statsUSA.losses[n], 1)); // 0.0f - 100.0f
+	Real winPercentChina = s_statsChina.wins[n]*100/INT_TO_REAL(std::max(s_statsChina.wins[n]+s_statsChina.losses[n], 1)); // 0.0f - 100.0f
+	Real winPercentGLA   = s_statsGLA.wins[n]*100/INT_TO_REAL(std::max(s_statsGLA.wins[n]+s_statsGLA.losses[n], 1)); // 0.0f - 100.0f
+	Real thisWinPercent  = stats.wins[n]*100/INT_TO_REAL(std::max(stats.wins[n]+stats.losses[n], 1)); // 0.0f - 100.0f
 	Real totalWinPercent = winPercentUSA + winPercentChina + winPercentGLA;
 
-	Real val = thisWinPercent*100/max(1.0f,totalWinPercent);
+	Real val = thisWinPercent*100/std::max(totalWinPercent, 1.0f);
 
 	UnicodeString s;
 	s.format(TheGameText->fetch("GUI:PerSideWinPercentage"), REAL_TO_INT(val), sideStr.str());
@@ -403,8 +452,6 @@ void WOLWelcomeMenuInit( WindowLayout *layout, void *userData )
 	isShuttingDown = FALSE;
 
 	welcomeLayout = layout;
-
-	//TheWOL->reset();
 
 	parentWOLWelcomeID = TheNameKeyGenerator->nameToKey( "WOLWelcomeMenu.wnd:WOLWelcomeMenuParent" );
 	buttonBackID = TheNameKeyGenerator->nameToKey( "WOLWelcomeMenu.wnd:ButtonBack" );
@@ -541,6 +588,13 @@ void WOLWelcomeMenuInit( WindowLayout *layout, void *userData )
 	raiseMessageBoxes = TRUE;
 	TheTransitionHandler->setGroup("WOLWelcomeMenuFade");
 
+	// GeneralsX @feature Play classic "Welcome to Generals Online" voice line once per login session
+	if (!s_welcomeAudioPlayed && !GameSpyIsOverlayOpen(GSOVERLAY_LOCALESELECT) && TheAudio)
+	{
+		AudioEventRTS welcomeSound("WelcomeToGeneralsOnline");
+		TheAudio->addAudioEvent(&welcomeSound);
+		s_welcomeAudioPlayed = TRUE;
+	}
 }
 
 //-------------------------------------------------------------------------------------------------
@@ -549,6 +603,7 @@ void WOLWelcomeMenuInit( WindowLayout *layout, void *userData )
 void WOLWelcomeMenuShutdown( WindowLayout *layout, void *userData )
 {
 	listboxInfo = nullptr;
+	s_motdRowUrls.clear();
 
 	delete TheFirewallHelper;
 	TheFirewallHelper = nullptr;
@@ -602,6 +657,14 @@ void WOLWelcomeMenuUpdate( WindowLayout * layout, void *userData)
 			delete TheFirewallHelper;
 			TheFirewallHelper = nullptr;
 		}
+	}
+
+	// GeneralsX @feature Play classic "Welcome to Generals Online" once locale overlay is closed
+	if (!isShuttingDown && !buttonPushed && !s_welcomeAudioPlayed && !GameSpyIsOverlayOpen(GSOVERLAY_LOCALESELECT) && TheAudio)
+	{
+		AudioEventRTS welcomeSound("WelcomeToGeneralsOnline");
+		TheAudio->addAudioEvent(&welcomeSound);
+		s_welcomeAudioPlayed = TRUE;
 	}
 
 	if (TheShell->isAnimFinished() && !buttonPushed && TheGameSpyPeerMessageQueue)
@@ -754,6 +817,27 @@ WindowMsgHandledType WOLWelcomeMenuSystem( GameWindow *window, UnsignedInt msg,
 				return MSG_HANDLED;
 			}
 
+		// GeneralsX @feature fbraz3 03/09/2026 Open MOTD link in system browser on row click
+		case GLM_SELECTED:
+			{
+				GameWindow *control = (GameWindow *)mData1;
+				Int controlID = control ? control->winGetWindowId() : NAMEKEY_INVALID;
+				Int selected = (Int)mData2;
+
+				if (controlID == listboxInfoID && selected >= 0)
+				{
+					auto it = s_motdRowUrls.find(selected);
+					if (it != s_motdRowUrls.end() && !it->second.empty())
+					{
+						fprintf(stderr, "[WOLWelcomeMenu] Opening MOTD URL: %s\n", it->second.c_str());
+						fflush(stderr);
+						OpenBrowserURL(it->second);
+						GadgetListBoxSetSelected(listboxInfo, -1);
+					}
+				}
+				break;
+			}
+
 		case GBM_SELECTED:
 			{
 				if (buttonPushed)
@@ -789,16 +873,6 @@ WindowMsgHandledType WOLWelcomeMenuSystem( GameWindow *window, UnsignedInt msg,
 					TheShell->pop();
 
 					/// @todo: log out instead of disconnecting
-					//TheWOL->addCommand( WOL::WOLCOMMAND_LOGOUT );
-					/**
-					closeAllOverlays();
-					TheShell->pop();
-					delete TheWOL;
-					TheWOL = nullptr;
-					delete TheWOLGame;
-					TheWOLGame = nullptr;
-					**/
-
 				}
 				else if (controlID == buttonOptionsID)
 				{
@@ -829,14 +903,6 @@ WindowMsgHandledType WOLWelcomeMenuSystem( GameWindow *window, UnsignedInt msg,
 					//peerListGroupRooms(TheGameSpyChat->getPeer(), ListGroupRoomsCallback, nullptr, PEERTrue);
 					TheGameSpyInfo->joinBestGroupRoom();
 					enableControls( FALSE );
-
-
-					/*
-					TheWOL->setScreen(WOL::WOLAPI_MENU_CUSTOMLOBBY);
-					TheWOL->setGameMode(WOL::WOLTYPE_CUSTOM);
-					TheWOL->setState( WOL::WOLAPI_LOBBY );
-					TheWOL->addCommand( WOL::WOLCOMMAND_REFRESH_CHANNELS );
-					*/
 				}
 				else if (controlID == buttonBuddiesID)
 				{

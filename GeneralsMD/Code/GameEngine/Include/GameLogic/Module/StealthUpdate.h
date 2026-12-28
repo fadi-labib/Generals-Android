@@ -29,6 +29,8 @@
 
 #pragma once
 
+#include "Common/SimulationValue.h"
+
 // INCLUDES ///////////////////////////////////////////////////////////////////////////////////////
 #include "GameLogic/Module/UpdateModule.h"
 
@@ -50,6 +52,8 @@ enum
 	STEALTH_NOT_WHILE_TAKING_DAMAGE			= 0x00000080,
   STEALTH_NOT_WHILE_RIDERS_ATTACKING  = 0x00000100,
 
+	STEALTH_LEVEL_END, // keep after the last named flag
+
 	STEALTH_NOT_WHILE_FIRING_WEAPON			= (STEALTH_NOT_WHILE_FIRING_PRIMARY | STEALTH_NOT_WHILE_FIRING_SECONDARY | STEALTH_NOT_WHILE_FIRING_TERTIARY),
 };
 
@@ -67,6 +71,7 @@ static const char *const TheStealthLevelNames[] =
   "RIDERS_ATTACKING",
 	nullptr
 };
+static_assert(equalsEnumBitFlagsCount(ARRAY_SIZE(TheStealthLevelNames) - 1, STEALTH_LEVEL_END), "Incorrect array size");
 #endif
 
 #define INVALID_OPACITY -1.0f
@@ -80,16 +85,16 @@ public:
 	ObjectStatusMaskType m_forbiddenStatus;
 	FXList				*m_disguiseRevealFX;
 	FXList				*m_disguiseFX;
-	Real					m_stealthSpeed;
+	SimulationRateValue<Real>					m_stealthSpeed;
 	Real					m_friendlyOpacityMin;
 	Real					m_friendlyOpacityMax;
 	Real					m_revealDistanceFromTarget;
-	UnsignedInt		m_disguiseTransitionFrames;
-	UnsignedInt		m_disguiseRevealTransitionFrames;
-	UnsignedInt		m_pulseFrames;
-	UnsignedInt		m_stealthDelay;
+	SimulationFrameValue<UnsignedInt>		m_disguiseTransitionFrames;
+	SimulationFrameValue<UnsignedInt>		m_disguiseRevealTransitionFrames;
+	SimulationFrameValue<UnsignedInt>		m_pulseFrames;
+	SimulationFrameValue<UnsignedInt>		m_stealthDelay;
 	UnsignedInt		m_stealthLevel;
-	UnsignedInt		m_blackMarketCheckFrames;
+	SimulationFrameValue<UnsignedInt>		m_blackMarketCheckFrames;
   EvaMessage    m_enemyDetectionEvaEvent;
   EvaMessage    m_ownDetectionEvaEvent;
   Bool					m_innateStealth;

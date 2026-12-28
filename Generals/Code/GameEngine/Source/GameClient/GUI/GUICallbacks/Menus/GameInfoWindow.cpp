@@ -43,6 +43,7 @@
 #include "Common/PlayerTemplate.h"
 #include "GameNetwork/GameInfo.h"
 #include "GameNetwork/LANAPI.h"
+#include "GeneralsX/AI/AIStrategyRegistry.h"
 
 
 static GameWindow *parent = nullptr;
@@ -109,25 +110,16 @@ void RefreshGameInfoWindow(GameInfo *gameInfo, UnicodeString gameName)
 	// set the map name
 	UnicodeString map;
 	AsciiString asciiMap = gameInfo->getMap();
-	asciiMap.toLower();
-	std::map<AsciiString, MapMetaData>::iterator it = TheMapCache->find(asciiMap);
-	if (it != TheMapCache->end())
+	// GeneralsX @bugfix felipebraz 06/11/2026 Use findMap to handle mixed/normalized path separators on macOS/Linux (Issue #372).
+	const MapMetaData *md = TheMapCache ? TheMapCache->findMap(asciiMap) : nullptr;
+	if (md != nullptr)
 	{
-		map = it->second.m_displayName;
+		map = md->m_displayName;
 	}
 	else
 	{
 		// can happen if the map will have to be transferred... so use the leaf name (srj)
-		const char *noPath = gameInfo->getMap().reverseFind('\\');
-		if (noPath)
-		{
-			++noPath;
-		}
-		else
-		{
-			noPath = gameInfo->getMap().str();
-		}
-		map.translate(noPath);
+		map.translate(getFileName(gameInfo->getMap().str()));
 	}
 	GadgetStaticTextSetText(staticTextMapName,map);
 
@@ -172,7 +164,13 @@ void RefreshGameInfoWindow(GameInfo *gameInfo, UnicodeString gameName)
 					break;
 				}
 				default:
+				{
+					if (const GeneralsX::AI::AIStrategyDescriptor *desc = GeneralsX::AI::findAIStrategyBySlotState(slot->getState()))
+					{
+						addedRow = GadgetListBoxAddEntryText(listBoxPlayers, UnicodeString(desc->displayName), playerColor, -1, 1);
+					}
 					break;
+				}
 			}
 		}
 		else if(slot->isHuman())

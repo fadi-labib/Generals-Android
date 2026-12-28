@@ -34,9 +34,11 @@
 #include "Common/GlobalData.h"
 #include "Common/PerfTimer.h"
 #include "Common/Player.h"
+#include "Common/SpecialPower.h"
 #include "Common/Team.h"
 #include "Common/ThingFactory.h"
 #include "Common/PlayerList.h"
+#include "Common/ActionManager.h"
 #include "Common/BuildAssistant.h"
 #include "Common/ThingTemplate.h"
 #include "Common/Upgrade.h"
@@ -47,12 +49,21 @@
 #include "GameLogic/GameLogic.h"
 #include "GameLogic/Object.h"
 #include "GameLogic/AIPlayer.h"
+#include "GeneralsX/AI/AIStrategyFactory.h"
+#include "GeneralsX/AI/AIStrategyRegistry.h"
+#include "GameLogic/TeamRecruitment.h"
 #include "GameLogic/SidesList.h"
 #include "GameLogic/AI.h"
 #include "GameLogic/AIPathfind.h"
 #include "GameLogic/TerrainLogic.h"
 #include "GameLogic/Module/AIUpdate.h"
+#include "GameLogic/Module/AutoHealBehavior.h"
+#include "GameLogic/Module/BodyModule.h"
+#include "GameLogic/Module/ContainModule.h"
 #include "GameLogic/Module/DozerAIUpdate.h"
+#include "GameLogic/Module/PropagandaTowerBehavior.h"
+#include "GameLogic/Module/SpecialPowerModule.h"
+#include "GameLogic/Weapon.h"
 #include "GameLogic/Module/UpdateModule.h"
 #include "GameLogic/ScriptEngine.h"
 #include "GameLogic/Module/ProductionUpdate.h"
@@ -83,7 +94,9 @@ m_dozerQueuedForRepair(false),
 m_supplySourceAttackCheckFrame(0),
 m_attackedSupplyCenter(INVALID_ID),
 m_teamSeconds(10),
-m_curWarehouseID(INVALID_ID)
+m_curWarehouseID(INVALID_ID),
+m_difficulty(DIFFICULTY_NORMAL),
+m_aiStrategy(nullptr)
 {
 	m_frameLastBuildingBuilt = TheGameLogic->getFrame();
 	p->setCanBuildUnits(false); // turn off ai production by default.
@@ -104,6 +117,28 @@ m_curWarehouseID(INVALID_ID)
 AIPlayer::~AIPlayer()
 {
 	clearTeamsInQueue();
+	delete m_aiStrategy;
+	m_aiStrategy = nullptr;
+}
+
+// ------------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------------
+Bool AIPlayer::setAIStrategy(GeneralsX::AI::AIStrategyType type)
+{
+	if (type == GeneralsX::AI::AIStrategyType::Retail)
+	{
+		delete m_aiStrategy;
+		m_aiStrategy = nullptr;
+		return TRUE;
+	}
+	if (m_aiStrategy && m_aiStrategy->getType() == type)
+		return TRUE;
+	GeneralsX::AI::IAIStrategy *next = GeneralsX::AI::createStrategy(type);
+	if (next == nullptr)
+		return FALSE;
+	delete m_aiStrategy;
+	m_aiStrategy = next;
+	return TRUE;
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -488,7 +523,7 @@ Object *AIPlayer::buildStructureNow(const ThingTemplate *bldgPlan, BuildListInfo
 		{
 			Coord3D rallyPoint;
 			Bool gotOffset = false;
-			if (fabs(info->getRallyOffset()->x) > 1.0f || fabs(info->getRallyOffset()->y)>1.0f) {
+			if (WWMath::Fabs(info->getRallyOffset()->x) > 1.0f || WWMath::Fabs(info->getRallyOffset()->y)>1.0f) {
 				gotOffset;
 			}
 			if (!exitInterface->getNaturalRallyPoint(rallyPoint)) {
@@ -646,7 +681,7 @@ Object *AIPlayer::buildStructureWithDozer(const ThingTemplate *bldgPlan, BuildLi
 		dx = dozer->getPosition()->x - pos.x;
 		dy = dozer->getPosition()->y - pos.y;
 
-		Int count = sqrt(dx*dx+dy*dy)/(PATHFIND_CELL_SIZE_F/2);
+		Int count = WWMath::Sqrt(dx*dx+dy*dy)/(PATHFIND_CELL_SIZE_F/2);
 		if (count<2) count = 2;
 		Int i;
 		color.green = 1;
@@ -668,7 +703,7 @@ Object *AIPlayer::buildStructureWithDozer(const ThingTemplate *bldgPlan, BuildLi
 		{
 			Coord3D rallyPoint;
 			Bool gotOffset = false;
-			if (fabs(info->getRallyOffset()->x) > 1.0f || fabs(info->getRallyOffset()->y)>1.0f) {
+			if (WWMath::Fabs(info->getRallyOffset()->x) > 1.0f || WWMath::Fabs(info->getRallyOffset()->y)>1.0f) {
 				gotOffset;
 			}
 			if (!exitInterface->getNaturalRallyPoint(rallyPoint)) {
@@ -928,20 +963,27 @@ void AIPlayer::guardSupplyCenter( Team *team, Int minSupplies )
 //-------------------------------------------------------------------------------------------------
 Bool AIPlayer::isSupplySourceAttacked()
 {
-	const Int SCAN_RATE = 10; // don't scan more often than every 10 seconds.
+	// TheSuperHackers @bugfix WebbontheWeb 27/09/2026 No longer scans for supply source attacks for just the last 10 frames.
+	// A prior EA comment indicated that the intent was to look for 10 seconds into the attack history.
+	const Int RefreshRate = 10;
+#if RETAIL_COMPATIBLE_CRC
+	const Int ScanWindow = 10;
+#else
+	const Int ScanWindow = 10 * LOGICFRAMES_PER_SECOND;
+#endif
 	UnsignedInt curFrame = TheGameLogic->getFrame();
 	if (curFrame==0) {
-		m_supplySourceAttackCheckFrame = curFrame+SCAN_RATE;
+		m_supplySourceAttackCheckFrame = curFrame + RefreshRate;
 		return false; // can't be attacked on first frame.
 	}
 	m_attackedSupplyCenter = INVALID_ID;
 	if (curFrame < m_supplySourceAttackCheckFrame) {
 		return false;
 	}
-	if (m_player->getAttackedFrame()+SCAN_RATE < curFrame) {
+	if (m_player->getAttackedFrame() + ScanWindow < curFrame) {
 		return false; // haven't been attacked recently.
 	}
-	m_supplySourceAttackCheckFrame = curFrame+SCAN_RATE;
+	m_supplySourceAttackCheckFrame = curFrame + RefreshRate;
 
 	// Scan my units.
 	Player::PlayerTeamList::const_iterator it;
@@ -968,7 +1010,8 @@ Bool AIPlayer::isSupplySourceAttacked()
 						if (info->out.m_noEffect) {
 							continue;
 						}
-						if (body->getLastDamageTimestamp() + SCAN_RATE > curFrame) {
+						const UnsignedInt *lastDamageTimestamp = body->getLastDamageTimestamp();
+						if (lastDamageTimestamp && *lastDamageTimestamp + ScanWindow > curFrame) {
 							// winner.
 							m_attackedSupplyCenter = obj->getID();
 							return true;
@@ -1051,6 +1094,16 @@ void AIPlayer::onUnitProduced( Object *factory, Object *unit )
 	// To keep retail compatibility it needs to be set true in VS6 builds.
 #if defined(_MSC_VER) && _MSC_VER < 1300
 	Bool supplyTruck = true;
+
+#if RTS_GENERALS
+	// A special initialization case for the call site in SpawnBehavior::createSpawn
+	// to mimic the initialization behavior in the retail Generals binary.
+	if (TheGameLogic->m_onUnitProducedZeroInit)
+	{
+		supplyTruck = false;
+	}
+#endif
+
 #else
 	Bool supplyTruck = false;
 #endif
@@ -1146,11 +1199,17 @@ void AIPlayer::onUnitProduced( Object *factory, Object *unit )
 /**
  * Find a good spot to fire a superweapon.
  */
-void AIPlayer::computeSuperweaponTarget(const SpecialPowerTemplate *power, Coord3D *retPos, Int playerNdx, Real weaponRadius)
+Bool AIPlayer::computeSuperweaponTarget(const SpecialPowerTemplate *power, Coord3D *retPos, Int playerNdx, Real weaponRadius)
 {
 
+	const Bool fogFilter = (m_aiStrategy && m_aiStrategy->usesFogFilteredSuperweapons());
 	Region2D bounds;
-	getPlayerStructureBounds(&bounds, playerNdx);
+	if (fogFilter) {
+		if (!m_aiStrategy->computeVisibleEnemyBounds(*this, playerNdx, bounds))
+			return FALSE;
+	} else {
+		getPlayerStructureBounds(&bounds, playerNdx);
+	}
 
 	if (weaponRadius<1.0f) {
 		weaponRadius = 1.0f; // sanity to avoid divide by 0.
@@ -1175,6 +1234,7 @@ void AIPlayer::computeSuperweaponTarget(const SpecialPowerTemplate *power, Coord
 	Int cash = -1;
 	Coord3D pos;
 	Coord3D bestPos;
+	Bool success = FALSE;
 	Int i, j;
 
 	for (i=0; i<xCount; i++) {
@@ -1182,13 +1242,22 @@ void AIPlayer::computeSuperweaponTarget(const SpecialPowerTemplate *power, Coord
 			pos.x = bounds.lo.x + (bounds.width()*i)/xCount;
 			pos.y = bounds.lo.y + (bounds.height()*j)/yCount;
 			pos.z = 0;
-			Int curCash = getPlayerSuperweaponValue(&pos, playerNdx, 2*weaponRadius);
-			if ( curCash > cash) {
+			Int curCash = getPlayerSuperweaponValue(&pos, playerNdx, 2*weaponRadius, fogFilter, m_player->getPlayerIndex());
+			if ( curCash > cash && (!fogFilter || curCash > 0)) {
 				cash = curCash;
 				bestPos = pos;
+				success = TRUE;
 			}
 		}
 	}
+
+	if (m_aiStrategy) {
+		if (m_aiStrategy->refineSuperweaponMilitaryTarget(*this, playerNdx, weaponRadius, TRUE, cash, bestPos))
+			success = TRUE;
+	}
+
+	if (!success)
+		return FALSE;
 
 	Coord3D veryBestPos;
 	xCount = 11;
@@ -1200,7 +1269,7 @@ void AIPlayer::computeSuperweaponTarget(const SpecialPowerTemplate *power, Coord
 			pos.x = bestPos.x + (i-5)*(weaponRadius/10);
 			pos.y = bestPos.y+ (j-5)*(weaponRadius/10);
 			pos.z = 0;
-			Int curCash = getPlayerSuperweaponValue(&pos, playerNdx, weaponRadius);
+			Int curCash = getPlayerSuperweaponValue(&pos, playerNdx, weaponRadius, fogFilter, m_player->getPlayerIndex());
 			if ( curCash > cash) {
 				cash = curCash;
 				veryBestPos = pos;
@@ -1212,19 +1281,22 @@ void AIPlayer::computeSuperweaponTarget(const SpecialPowerTemplate *power, Coord
 			}
 		}
 	}
+	if (fogFilter && cash <= 0)
+		return FALSE;
 	if (count>1) {
 		veryBestPos.x /= count;
 		veryBestPos.y /= count;
 	}
 	veryBestPos.z = TheTerrainLogic->getGroundHeight(veryBestPos.x, veryBestPos.y);
 	*retPos = veryBestPos;
+	return TRUE;
 }
 
 //----------------------------------------------------------------------------------------------------------
 /**
  * Get the target value for structures in an area.
  */
-Int AIPlayer::getPlayerSuperweaponValue(Coord3D *center, Int playerNdx, Real radius )
+Int AIPlayer::getPlayerSuperweaponValue(Coord3D *center, Int playerNdx, Real radius, Bool maverickFogFilter, Int observerNdx )
 {
 	if (radius < 4*PATHFIND_CELL_SIZE_F) {
 		radius = 4*PATHFIND_CELL_SIZE_F;
@@ -1242,6 +1314,13 @@ Int AIPlayer::getPlayerSuperweaponValue(Coord3D *center, Int playerNdx, Real rad
 			for (DLINK_ITERATOR<Object> iter = team->iterate_TeamMemberList(); !iter.done(); iter.advance()) {
 				Object *pObj = iter.cur();
 				if (!pObj) continue;
+				if (maverickFogFilter && observerNdx >= 0) {
+					const ObjectShroudStatus shroud = pObj->getShroudedStatus(observerNdx);
+					if (pObj->isKindOf(KINDOF_STRUCTURE) ? (shroud == OBJECTSHROUD_SHROUDED) : (shroud > OBJECTSHROUD_PARTIAL_CLEAR))
+						continue;
+					if (pObj->testStatus(OBJECT_STATUS_STEALTHED) && !pObj->testStatus(OBJECT_STATUS_DETECTED))
+						continue;
+				}
 				if (pObj->isKindOf(KINDOF_AIRCRAFT)) {
 					if (pObj->isSignificantlyAboveTerrain()) {
 						continue; // Don't target flying aircraft.  OK if in the airstrip.
@@ -1251,7 +1330,7 @@ Int AIPlayer::getPlayerSuperweaponValue(Coord3D *center, Int playerNdx, Real rad
 				Real dx = center->x - pos.x;
 				Real dy = center->y - pos.y;
 				if (dx*dx+dy*dy<radSqr) {
-					Real dist = sqrt(dx*dx+dy*dy);
+					Real dist = WWMath::Sqrt(dx*dx+dy*dy);
 					Real factor = 1.0f - (dist/(2*radius)); // 1.0 in center, 0.5 on edges.
 					Real value = pObj->getTemplate()->calcCostToBuild(pPlayer);
 					if (pObj->isKindOf(KINDOF_COMMANDCENTER)) {
@@ -1425,6 +1504,36 @@ Bool AIPlayer::isAGoodIdeaToBuildTeam( TeamPrototype *proto )
 
 // ------------------------------------------------------------------------------------------------
 /** See if any existing teams need reinforcements, and have higher priority. */
+// GeneralsX @bugfix fbraz3 19/12/2026 Team-aware defense helpers for strategy offense suppression
+static Bool isStrategyDefenseProto( const TeamPrototype *proto )
+{
+	const TeamTemplateInfo *info = proto ? proto->getTemplateInfo() : nullptr;
+	return (info != nullptr && (info->m_isBaseDefense || info->m_isPerimeterDefense)) ? TRUE : FALSE;
+}
+
+static Bool isStrategyDefenseTeam( const TeamInQueue *team )
+{
+	return (team != nullptr && team->m_team != nullptr && isStrategyDefenseProto( team->m_team->getPrototype() )) ? TRUE : FALSE;
+}
+
+// GeneralsX @bugfix fbraz3 20/12/2026 Recognize both harvester and replacement builder orders (without altering m_isResourceGatherer)
+static Bool isStrategyMaintenanceOrder( const WorkOrder *order )
+{
+	return (order != nullptr && (order->m_isResourceGatherer || (order->m_thing && order->m_thing->isKindOf( KINDOF_DOZER )))) ? TRUE : FALSE;
+}
+
+static Bool isStrategyEconomicTeam( const TeamInQueue *team )
+{
+	if (team == nullptr)
+		return FALSE;
+	for (const WorkOrder *order = team->m_workOrders; order; order = order->m_next)
+	{
+		if (isStrategyMaintenanceOrder( order ))
+			return TRUE;
+	}
+	return FALSE;
+}
+
 // ------------------------------------------------------------------------------------------------
 Bool AIPlayer::selectTeamToReinforce( Int minPriority )
 {
@@ -1436,6 +1545,9 @@ Bool AIPlayer::selectTeamToReinforce( Int minPriority )
 	for (t = m_player->getPlayerTeams()->begin(); t != m_player->getPlayerTeams()->end(); ++t)
 	{
 		TeamPrototype *proto = (*t);
+		if (m_aiStrategy && m_aiStrategy->isOffenseSuppressed() && !isStrategyDefenseProto(proto)) {
+			continue;
+		}
 		Bool busy = false;
 		for ( DLINK_ITERATOR<TeamInQueue> iter = iterate_TeamBuildQueue(); !iter.done(); iter.advance())
 		{
@@ -1554,6 +1666,9 @@ Bool AIPlayer::selectTeamToBuild()
 	Player::PlayerTeamList candidateList1;
 	for (t = m_player->getPlayerTeams()->begin(); t != m_player->getPlayerTeams()->end(); ++t)
 	{
+		if (m_aiStrategy && m_aiStrategy->isOffenseSuppressed() && !isStrategyDefenseProto(*t)) {
+			continue;
+		}
 		if (isAGoodIdeaToBuildTeam(*t))
 		{
 			candidateList1.push_back( (*t) );
@@ -1590,20 +1705,30 @@ Bool AIPlayer::selectTeamToBuild()
 		}
 	}
 
-	// pick a random team from the hi-priority set
-	Int which = GameLogicRandomValue( 0, count-1 );
-
 	TeamPrototype *teamProto = nullptr;
-	Int i = 0;
-	for (t = candidateList.begin(); t != candidateList.end(); ++t)
-	{
-		if (i == which)
-		{
-			teamProto = (*t);
-			break;
+	if (m_aiStrategy && count > 1) {
+		std::vector<TeamPrototype *> candArr;
+		candArr.reserve(count);
+		for (t = candidateList.begin(); t != candidateList.end(); ++t) {
+			candArr.push_back(*t);
 		}
+		teamProto = m_aiStrategy->selectCandidateTeam(*this, candArr.data(), (Int)candArr.size());
+	}
+	if (teamProto == nullptr) {
+		// pick a random team from the hi-priority set
+		Int which = GameLogicRandomValue( 0, count-1 );
 
-		i++;
+		Int i = 0;
+		for (t = candidateList.begin(); t != candidateList.end(); ++t)
+		{
+			if (i == which)
+			{
+				teamProto = (*t);
+				break;
+			}
+
+			i++;
+		}
 	}
 	if (teamProto) {
 		if (!teamProto->getTemplateInfo()->m_hasHomeLocation && !isSkirmishAI()) {
@@ -1641,7 +1766,7 @@ void AIPlayer::buildSpecificAIBuilding(const AsciiString &thingName)
 // ------------------------------------------------------------------------------------------------
 /** Build an upgrade. */
 // ------------------------------------------------------------------------------------------------
-void AIPlayer::buildUpgrade(const AsciiString &upgrade)
+Bool AIPlayer::buildUpgrade(const AsciiString &upgrade)
 {
 	const UpgradeTemplate *curUpgrade = TheUpgradeCenter->findUpgrade(upgrade);
 	if (curUpgrade==nullptr) {
@@ -1649,14 +1774,14 @@ void AIPlayer::buildUpgrade(const AsciiString &upgrade)
 		msg.concat(upgrade);
 		msg.concat(" does not exist.  Ignoring request.");
 		TheScriptEngine->AppendDebugMessage( msg, false);
-		return;
+		return FALSE;
 	}
  	if (curUpgrade->getUpgradeType()==UPGRADE_TYPE_OBJECT) {
 		AsciiString msg = "Player build upgrade: Upgrade ";
 		msg.concat(upgrade);
 		msg.concat(" is an object, not a player upgrade.  Ignoring request.");
 		TheScriptEngine->AppendDebugMessage( msg, false);
-		return;
+		return FALSE;
 	}
 	// See if it is in progress.
 	if (m_player->hasUpgradeInProduction(curUpgrade)) {
@@ -1665,7 +1790,7 @@ void AIPlayer::buildUpgrade(const AsciiString &upgrade)
 		msg.concat(upgrade);
 		msg.concat(" queued.  Ignoring request.");
 		TheScriptEngine->AppendDebugMessage( msg, false);
-		return;
+		return FALSE;
 	}
 	// See if it is in progress.
 	if (m_player->hasUpgradeComplete(curUpgrade)) {
@@ -1674,7 +1799,7 @@ void AIPlayer::buildUpgrade(const AsciiString &upgrade)
 		msg.concat(upgrade);
 		msg.concat(" completed.  Ignoring request.");
 		TheScriptEngine->AppendDebugMessage( msg, false);
-		return;
+		return FALSE;
 	}
 
 
@@ -1685,7 +1810,7 @@ void AIPlayer::buildUpgrade(const AsciiString &upgrade)
 		msg.concat(upgrade);
 		msg.concat(" at this time.  Ignoring request.");
 		TheScriptEngine->AppendDebugMessage( msg, false);
-		return;
+		return FALSE;
 	}
 	// Find a production queue.
 	for( const BuildListInfo *info = m_player->getBuildList(); info; info = info->getNext() )
@@ -1723,7 +1848,7 @@ void AIPlayer::buildUpgrade(const AsciiString &upgrade)
 				msg.concat(" at ");
 				msg.concat(factory->getTemplate()->getName());
 				TheScriptEngine->AppendDebugMessage( msg, false);
-				return;
+				return TRUE;
 			}
 		}
 	}
@@ -1733,6 +1858,7 @@ void AIPlayer::buildUpgrade(const AsciiString &upgrade)
 	msg.concat(upgrade);
 	msg.concat(" at this time.  Ignoring request.");
 	TheScriptEngine->AppendDebugMessage( msg, false);
+	return FALSE;
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -1915,7 +2041,10 @@ Object *AIPlayer::findSupplyCenter(Int minimumCash)
 				dx = obj->getPosition()->x - m_baseCenter.x;
 				dy = obj->getPosition()->y - m_baseCenter.y;
 				Real distSqr = dx*dx + dy*dy;
-				if (enemy) {
+				if (m_aiStrategy) {
+					if (!m_aiStrategy->isSupplySourceAcceptable(*this, obj, center, radius))
+						continue;
+				} else if (enemy) {
 					// make sure this isn't closer to our enemy than us.
 					dx = obj->getPosition()->x - enemyCenter.x;
 					dy = obj->getPosition()->y - enemyCenter.y;
@@ -2350,8 +2479,15 @@ void AIPlayer::queueUnits()
 	for ( DLINK_ITERATOR<TeamInQueue> iter = iterate_TeamBuildQueue(); !iter.done(); iter.advance())
 	{
 		TeamInQueue *team = iter.cur();
+		const Bool suppressedTeam = (m_aiStrategy && m_aiStrategy->isOffenseSuppressed() && !isStrategyDefenseTeam(team));
+		if (suppressedTeam && !isStrategyEconomicTeam(team)) {
+			continue;
+		}
 		for( WorkOrder *order = team->m_workOrders; order; order = order->m_next )
 		{
+			if (suppressedTeam && !isStrategyMaintenanceOrder( order )) {
+				continue;
+			}
 			// check if there is a unit on the map that we can steal (recruit) instead of building
 			// @todo: Should this try to alter the home location of the recruiting area to
 			// the center of the team, or to the home area of this player?
@@ -2427,7 +2563,8 @@ void AIPlayer::doBaseBuilding()
 			if (m_readyToBuildStructure) {
 				processBaseBuilding();
 			}
-			if (m_buildDelay<1) {	// processBaseBuilding may reset m_buildDelay.
+			if (m_buildDelay<1) {
+				// processBaseBuilding may reset m_buildDelay.
 				m_buildDelay = 2*LOGICFRAMES_PER_SECOND; // check again in 2 seconds.
 			}
 			// Note that this timer gets shortcut when a building is completed.
@@ -2441,11 +2578,31 @@ void AIPlayer::doBaseBuilding()
  */
 void AIPlayer::checkReadyTeams()
 {
-	// See if any ready teams are gathered at their rally point
-	{	// needed to scope iter.  silly ms c++.
+	// GeneralsX @bugfix fbraz3 20/12/2026 Pause ready-team deadline in a single non-restarted pass so activations never double-increment m_frameStarted
+	const Bool offenseSuppressed = (m_aiStrategy && m_aiStrategy->isOffenseSuppressed());
+	if (offenseSuppressed)
+	{
+		const Int now = (Int)TheGameLogic->getFrame();
 		for ( DLINK_ITERATOR<TeamInQueue> iter = iterate_TeamReadyQueue(); !iter.done(); iter.advance())
 		{
 			TeamInQueue *team = iter.cur();
+			if (team && !isStrategyDefenseTeam(team) && !isStrategyEconomicTeam(team) && team->m_frameStarted < now)
+			{
+				++team->m_frameStarted;
+			}
+		}
+	}
+
+	// See if any ready teams are gathered at their rally point
+	{
+		// needed to scope iter.  silly ms c++.
+		for ( DLINK_ITERATOR<TeamInQueue> iter = iterate_TeamReadyQueue(); !iter.done(); iter.advance())
+		{
+			TeamInQueue *team = iter.cur();
+			// GeneralsX @bugfix fbraz3 19/12/2026 Hold offensive ready teams during suppression while allowing defense and economic teams to activate
+			if (offenseSuppressed && !isStrategyDefenseTeam(team) && !isStrategyEconomicTeam(team)) {
+				continue;
+			}
 			// If 60 seconds passed, start anyway.
 			Bool timeExpired = team->m_frameStarted+60*LOGICFRAMES_PER_SECOND < TheGameLogic->getFrame();
 			Bool allIdle=TRUE;
@@ -2522,11 +2679,30 @@ void AIPlayer::checkReadyTeams()
  */
 void AIPlayer::checkQueuedTeams()
 {
-	// See if any teams are expired.
-	{	// needed to scope iter.  silly ms c++.
+	// GeneralsX @bugfix fbraz3 20/12/2026 Pause recruitment deadline in a single non-restarted pass so queue restarts never double-increment m_frameStarted
+	const Bool offenseSuppressed = (m_aiStrategy && m_aiStrategy->isOffenseSuppressed());
+	if (offenseSuppressed)
+	{
+		const Int now = (Int)TheGameLogic->getFrame();
 		for ( DLINK_ITERATOR<TeamInQueue> iter = iterate_TeamBuildQueue(); !iter.done(); iter.advance())
 		{
 			TeamInQueue *team = iter.cur();
+			if (team && !isStrategyDefenseTeam(team) && !isStrategyEconomicTeam(team) && team->m_frameStarted < now)
+			{
+				++team->m_frameStarted;
+			}
+		}
+	}
+
+	// See if any teams are expired.
+	{
+		// needed to scope iter.  silly ms c++.
+		for ( DLINK_ITERATOR<TeamInQueue> iter = iterate_TeamBuildQueue(); !iter.done(); iter.advance())
+		{
+			TeamInQueue *team = iter.cur();
+			if (team && offenseSuppressed && !isStrategyDefenseTeam(team) && !isStrategyEconomicTeam(team)) {
+				continue;
+			}
 			if (team && team->isBuildTimeExpired())	{
 				if (team->isMinimumBuilt())
 				{
@@ -2552,7 +2728,8 @@ void AIPlayer::checkQueuedTeams()
 	}
 
 	// See if any teams are ready.
-	{	// needed to scope iter.  silly ms c++.
+	{
+		// needed to scope iter.  silly ms c++.
 		for ( DLINK_ITERATOR<TeamInQueue> iter = iterate_TeamBuildQueue(); !iter.done(); iter.advance())
 		{
 			TeamInQueue *team = iter.cur();
@@ -2593,6 +2770,10 @@ void AIPlayer::doTeamBuilding()
 	if (m_player->getCanBuildUnits()) {
 		// See if we are ready to start trying a team.
 		if (!m_readyToBuildTeam) {
+			// GeneralsX @feature fbraz3 01/12/2026 Accelerate team cadence when Maverick floats surplus cash
+			if (m_aiStrategy) {
+				m_aiStrategy->adjustTeamTimer(m_player->getMoney()->countMoney(), m_teamTimer, FALSE);
+			}
 			m_teamTimer--;
 			if (m_teamTimer<=0) {
 				m_readyToBuildTeam = true;
@@ -2605,7 +2786,8 @@ void AIPlayer::doTeamBuilding()
 		m_teamDelay--;
 		if (m_teamDelay<1) {
 			queueUnits(); // update the queues.
-			if (m_readyToBuildTeam) {
+			// GeneralsX @bugfix fbraz3 20/12/2026 Allow defense-only team selection/reinforcement during strategy suppression even while offensive m_teamTimer is held
+			if (m_readyToBuildTeam || (m_aiStrategy && m_aiStrategy->isOffenseSuppressed())) {
 				processTeamBuilding();
 			}
 			m_teamDelay = 5*LOGICFRAMES_PER_SECOND; // check again in 5 seconds.
@@ -2675,6 +2857,15 @@ void AIPlayer::doUpgradesAndSkills()
 		Int i;
 		for (i=0; i<skillset->m_numSkills; i++) {
 			ScienceType science = skillset->m_skills[i];
+			if (m_aiStrategy) {
+				const GeneralsX::AI::ScienceAction action = m_aiStrategy->evaluateSciencePurchase(*m_player, science);
+				if (action == GeneralsX::AI::ScienceAction::Skip) {
+					continue;
+				}
+				if (action == GeneralsX::AI::ScienceAction::WaitAndStop) {
+					break;
+				}
+			}
 			if (m_player->isCapableOfPurchasingScience(science)) {
 				if (m_player->attemptToPurchaseScience(science)) {
 						AsciiString msg = TheNameKeyGenerator->keyToName(m_player->getPlayerNameKey());
@@ -2712,6 +2903,10 @@ void AIPlayer::update()
 	doUpgradesAndSkills(); // See if it's time to build an upgrade or buy a skill.
 
 	updateBridgeRepair(); // Handle any bridge repairs.
+
+	if (m_aiStrategy) {
+		m_aiStrategy->onUpdate(*this);
+	}
 
 }
 
@@ -2812,7 +3007,7 @@ void AIPlayer::computeCenterAndRadiusOfBase(Coord3D *center, Real *radius)
 		Real radSqr = dx*dx+dy*dy;
 		if (radSqr>maxRadSqr) maxRadSqr=radSqr;
 	}
-	*radius = sqrt(maxRadSqr);
+	*radius = WWMath::Sqrt(maxRadSqr);
 }
 
 //----------------------------------------------------------------------------------------------------------
@@ -2821,7 +3016,8 @@ void AIPlayer::computeCenterAndRadiusOfBase(Coord3D *center, Real *radius)
  */
 Bool AIPlayer::dozerInQueue()
 {
-	{	// needed to scope iter.  silly ms c++.
+	{
+		// needed to scope iter.  silly ms c++.
 		for ( DLINK_ITERATOR<TeamInQueue> iter = iterate_TeamBuildQueue(); !iter.done(); iter.advance())
 		{
 			TeamInQueue *team = iter.cur();
@@ -2905,6 +3101,8 @@ Object * AIPlayer::findDozer( const Coord3D *pos )
 	Bool needDozer = true;
 	Object *closestDozer=nullptr;
 	Real closestDistSqr = 0;
+	Object *fallbackWorker = nullptr;
+	Real fallbackWorkerDistSqr = 0.0f;
 
 	for( obj = TheGameLogic->getFirstObject(); obj; obj = obj->getNextObject() )
 	{
@@ -2925,9 +3123,18 @@ Object * AIPlayer::findDozer( const Coord3D *pos )
 					// Since workers can be dozers, hmmm....
 					SupplyTruckAIInterface* supplyTruckAI = ai->getSupplyTruckAIInterface();
 					if( !dozerAI->isAnyTaskPending() && supplyTruckAI ) {
-						// If it is gathering supplies, don't steal it.
+						// If it is gathering supplies, don't steal it unless Maverick has no idle builder.
 						if (supplyTruckAI->isCurrentlyFerryingSupplies() || supplyTruckAI->isForcedIntoWantingState())
 						{
+							if (m_aiStrategy && m_aiStrategy->shouldAllowGatheringWorkerFallback() && obj->getID() != m_repairDozer && !dozerAI->isTaskPending(DOZER_TASK_BUILD)) {
+								const Real dx = pos->x - obj->getPosition()->x;
+								const Real dy = pos->y - obj->getPosition()->y;
+								const Real dSqr = dx*dx + dy*dy;
+								if (fallbackWorker == nullptr || dSqr < fallbackWorkerDistSqr) {
+									fallbackWorker = obj;
+									fallbackWorkerDistSqr = dSqr;
+								}
+							}
 							continue;
 						}
 					}
@@ -2968,7 +3175,9 @@ Object * AIPlayer::findDozer( const Coord3D *pos )
 		queueDozer();
 	}
 	if (closestDozer) return closestDozer;
-	return dozer;
+	if (dozer) return dozer;
+	if (m_aiStrategy && m_aiStrategy->shouldAllowGatheringWorkerFallback() && fallbackWorker) return fallbackWorker;
+	return nullptr;
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -2985,6 +3194,8 @@ void AIPlayer::crc( Xfer *xfer )
 	* 1: Initial version
 	* 2: added m_teamSeconds delay.
 	* 3: Added m_curWarehouseID.
+	* 4: Persist versioned modular AIStrategyType ID.
+	* 5: Persist Maverick General's Challenge offensive grace deadline.
 	* 1: Reset back to 1 with major save file changes.
 */
 // ------------------------------------------------------------------------------------------------
@@ -2992,7 +3203,7 @@ void AIPlayer::xfer( Xfer *xfer )
 {
 
 	// version
-	XferVersion currentVersion = 1;
+	XferVersion currentVersion = 5;
 	XferVersion version = currentVersion;
 	xfer->xferVersion( &version, currentVersion );
 
@@ -3153,6 +3364,48 @@ void AIPlayer::xfer( Xfer *xfer )
 	xfer->xferBool( &m_dozerIsRepairing );
 	xfer->xferInt( &m_bridgeTimer );
 
+	if( version >= 4 )
+	{
+		Int strategyId = m_aiStrategy ? (Int)m_aiStrategy->getType() : (Int)GeneralsX::AI::AIStrategyType::Retail;
+		xfer->xferInt( &strategyId );
+		if( xfer->getXferMode() == XFER_LOAD )
+		{
+			const GeneralsX::AI::AIStrategyType strategyType = (GeneralsX::AI::AIStrategyType)strategyId;
+			if( strategyType != GeneralsX::AI::AIStrategyType::Retail &&
+				GeneralsX::AI::findAIStrategyByType( strategyType ) == nullptr )
+			{
+				DEBUG_CRASH(( "AIPlayer::xfer - unknown AI strategy ID %d", strategyId ));
+				throw SC_INVALID_DATA;
+			}
+			if( !setAIStrategy( strategyType ) )
+			{
+				DEBUG_CRASH(( "AIPlayer::xfer - failed to create AI strategy ID %d", strategyId ));
+				throw SC_INVALID_DATA;
+			}
+		}
+		if( m_aiStrategy )
+			m_aiStrategy->xferPlayerState( xfer, version );
+		else
+			GeneralsX::AI::xferDefaultPlayerState( xfer, version );
+	}
+	else if( version >= 2 )
+	{
+		Bool isMaverick = isMaverickAI();
+		xfer->xferBool( &isMaverick );
+		if( xfer->getXferMode() == XFER_LOAD )
+		{
+			if( !setAIStrategy( isMaverick ? GeneralsX::AI::AIStrategyType::Maverick : GeneralsX::AI::AIStrategyType::Retail ) )
+			{
+				DEBUG_CRASH(( "AIPlayer::xfer - failed to restore legacy Maverick AI strategy" ));
+				throw SC_INVALID_DATA;
+			}
+		}
+		if( m_aiStrategy )
+			m_aiStrategy->xferPlayerState( xfer, version );
+		else
+			GeneralsX::AI::xferDefaultPlayerState( xfer, version );
+	}
+
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -3200,13 +3453,9 @@ Bool TeamInQueue::isAllBuilt()
 // ------------------------------------------------------------------------------------------------
 Bool TeamInQueue::isBuildTimeExpired()
 {
-	if (m_team->getPrototype()->getTemplateInfo()->m_initialIdleFrames<1) {
-		return false; // Unlimited time.
-	}
-	if (TheGameLogic->getFrame() > m_frameStarted + m_team->getPrototype()->getTemplateInfo()->m_initialIdleFrames) {
-		return true;
-	}
-	return false;
+	const Int idleFrames = m_team->getPrototype()->getTemplateInfo()->m_initialIdleFrames;
+	const UnsignedInt elapsed = TheGameLogic->getFrame() - m_frameStarted;
+	return teamRecruitmentExpired(elapsed, idleFrames);
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -3431,7 +3680,7 @@ void WorkOrder::xfer( Xfer *xfer )
 {
 
 	// version
-	XferVersion currentVersion = 1;
+	XferVersion currentVersion = 2;
 	XferVersion version = currentVersion;
 	xfer->xferVersion( &version, currentVersion );
 
@@ -3456,6 +3705,9 @@ void WorkOrder::xfer( Xfer *xfer )
 	// is resource gatherer
 	xfer->xferBool( &m_isResourceGatherer );
 
+	if( version >= 2 )
+		xfer->xferBool( &m_isScout );
+
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -3471,18 +3723,24 @@ void WorkOrder::loadPostProcess()
 /**
  * Get the bounds for a player's structure.
  */
-void AIPlayer::getPlayerStructureBounds(Region2D *bounds, Int playerNdx )
+void AIPlayer::getPlayerStructureBounds(Region2D *bounds, Int playerNdx)
 {
-	Player::PlayerTeamList::const_iterator it;
-	Bool firstObject = true;
-	Bool firstStructure = true;
-	bounds->hi.x = bounds->lo.x = bounds->hi.y = bounds->lo.x = 0;
-	Region2D objBounds;
-	objBounds.hi.x = objBounds.lo.x = objBounds.hi.y = objBounds.lo.x = 0;
+#if RTS_GENERALS && RETAIL_COMPATIBLE_CRC
+	// TheSuperHackers @info In the Generals code, lo.y used to be uninitialized for both Region2D variables in this function.
+#endif
+	bounds->zero();
 
 	Player* pPlayer = ThePlayerList->getNthPlayer(playerNdx);
-	if (pPlayer == nullptr) return;
-	for (it = pPlayer->getPlayerTeams()->begin(); it != pPlayer->getPlayerTeams()->end(); ++it) {
+	if (pPlayer == nullptr)
+		return;
+
+	Bool firstObject = true;
+	Bool firstStructure = true;
+	Region2D objBounds;
+	objBounds.zero();
+
+	const Player::PlayerTeamList& list = *pPlayer->getPlayerTeams();
+	for (Player::PlayerTeamList::const_iterator it = list.begin(); it != list.end(); ++it) {
 		for (DLINK_ITERATOR<Team> iter = (*it)->iterate_TeamInstanceList(); !iter.done(); iter.advance()) {
 			Team *team = iter.cur();
 			if (!team) continue;
@@ -3496,20 +3754,14 @@ void AIPlayer::getPlayerStructureBounds(Region2D *bounds, Int playerNdx )
 						objBounds.lo.y = objBounds.hi.y = pos.y;
 						firstObject = false;
 					}	else {
-						if (objBounds.lo.x>pos.x) objBounds.lo.x = pos.x;
-						if (objBounds.lo.y>pos.y) objBounds.lo.y = pos.y;
-						if (objBounds.hi.x<pos.x) objBounds.hi.x = pos.x;
-						if (objBounds.hi.y<pos.y) objBounds.hi.y = pos.y;
+						objBounds.uniteWith(pos.asCoord2D());
 					}
 					if (firstStructure) {
 						bounds->lo.x = bounds->hi.x = pos.x;
 						bounds->lo.y = bounds->hi.y = pos.y;
 						firstStructure = false;
 					}	else {
-						if (bounds->lo.x>pos.x) bounds->lo.x = pos.x;
-						if (bounds->lo.y>pos.y) bounds->lo.y = pos.y;
-						if (bounds->hi.x<pos.x) bounds->hi.x = pos.x;
-						if (bounds->hi.y<pos.y) bounds->hi.y = pos.y;
+						bounds->uniteWith(pos.asCoord2D());
 					}
 				}
 			}

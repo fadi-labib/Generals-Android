@@ -21,6 +21,9 @@
 // LZH wrapper taken from Nox, originally from Jeff Brown
 //////////////////////////////////////////////////////////////////////////////
 
+#include <math.h>
+#include <string.h>
+
 #include "Compression.h"
 #include "LZHCompress/NoxCompress.h"
 
@@ -32,13 +35,15 @@
 #include "EAC/huffcodex.h"
 #include "EAC/refcodex.h"
 
+#include <Utility/algorithm_adapter.h>
+
 
 // TheSuperHackers @todo Recover debug logging in this file?
-#define DEBUG_LOG(x) {}
+#define DEBUG_LOG(x)
 
 const char *CompressionManager::getCompressionNameByType( CompressionType compType )
 {
-	static const char *s_compressionNames[COMPRESSION_MAX+1] = {
+	static const char *s_compressionNames[] = {
 		"No compression",
 		"RefPack",
 		"LZHL",
@@ -54,13 +59,14 @@ const char *CompressionManager::getCompressionNameByType( CompressionType compTy
 		"BTree",
 		"Huff",
 	};
+	static_assert(ARRAY_SIZE(s_compressionNames) == COMPRESSION_COUNT, "Incorrect array size");
 	return s_compressionNames[compType];
 }
 
 // For perf timers, so we can have separate ones for compression/decompression
 const char *CompressionManager::getDecompressionNameByType( CompressionType compType )
 {
-	static const char *s_decompressionNames[COMPRESSION_MAX+1] = {
+	static const char *s_decompressionNames[] = {
 		"d_None",
 		"d_RefPack",
 		"d_NoxLZW",
@@ -76,6 +82,7 @@ const char *CompressionManager::getDecompressionNameByType( CompressionType comp
 		"d_BTree",
 		"d_Huff",
 	};
+	static_assert(ARRAY_SIZE(s_decompressionNames) == COMPRESSION_COUNT, "Incorrect array size");
 	return s_decompressionNames[compType];
 }
 
@@ -301,7 +308,7 @@ Int CompressionManager::decompressData( void *srcVoid, Int srcLen, void *destVoi
 	if (compType == COMPRESSION_REFPACK)
 	{
 		Int slen = srcLen - 8;
-		Int ret = REF_decode(dest, src+8, &slen);
+		Int ret = REF_decode_bounded(dest, destLen, src+8, slen, &slen);
 		if (ret)
 			return ret;
 		else
@@ -355,7 +362,7 @@ struct CompData
 {
 public:
 	Int origSize;
-	Int compressedSize[COMPRESSION_MAX+1];
+	Int compressedSize[COMPRESSION_COUNT];
 };
 
 void DoCompressTest()
@@ -363,9 +370,9 @@ void DoCompressTest()
 
 	Int i;
 
-	PerfGather *s_compressGathers[COMPRESSION_MAX+1];
-	PerfGather *s_decompressGathers[COMPRESSION_MAX+1];
-	for (i = 0; i < COMPRESSION_MAX+1; ++i)
+	PerfGather *s_compressGathers[COMPRESSION_COUNT];
+	PerfGather *s_decompressGathers[COMPRESSION_COUNT];
+	for (i = 0; i < COMPRESSION_COUNT; ++i)
 	{
 		s_compressGathers[i] = new PerfGather(CompressionManager::getCompressionNameByType((CompressionType)i));
 		s_decompressGathers[i] = new PerfGather(CompressionManager::getDecompressionNameByType((CompressionType)i));
@@ -463,8 +470,8 @@ void DoCompressTest()
 			CompData d = cd->second;
 
 			Real ratio = d.compressedSize[i]/(Real)d.origSize;
-			maxCompression = min(maxCompression, ratio);
-			minCompression = max(minCompression, ratio);
+			maxCompression = std::min(ratio, maxCompression);
+			minCompression = std::max(ratio, minCompression);
 
 			totalUncompressedBytes += d.origSize;
 			totalCompressedBytes += d.compressedSize[i];
@@ -483,7 +490,7 @@ void DoCompressTest()
 	PerfGather::resetAll();
 	CopyFile( "AAAPerfStats.csv", "AAACompressPerfStats.csv", FALSE );
 
-	for (i = 0; i < COMPRESSION_MAX+1; ++i)
+	for (i = 0; i < COMPRESSION_COUNT; ++i)
 	{
 		delete s_compressGathers[i];
 		s_compressGathers[i] = nullptr;

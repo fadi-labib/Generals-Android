@@ -30,6 +30,7 @@
 #pragma once
 
 // USER INCLUDES //////////////////////////////////////////////////////////////////////////////////
+#include "Common/GameCommon.h"
 #include "GameClient/ParticleSys.h"
 #include "GameLogic/Module/UpdateModule.h"
 
@@ -61,8 +62,11 @@ struct BoneLocInfo
 struct BaseBoneListInfo
 {
 	BoneLocInfo locInfo;
+	// Store the two random ranges in retail frames. Sampling uses the match clock.
 	GameClientRandomVariable gameClientDelay;
 	GameLogicRandomVariable gameLogicDelay;
+	Int sampleClientDelay() const { return REAL_TO_INT(gameClientDelay.getValue() * logicFramesFromBaseFrames(1)); }
+	Int sampleLogicDelay() const { return REAL_TO_INT(gameLogicDelay.getValue() * logicFramesFromBaseFrames(1)); }
 	Bool onlyOnce;
 };
 
@@ -206,7 +210,7 @@ public:
 			{ "RubbleParticleSystem7",				BoneFXUpdateModuleData::parseParticleSystem,			nullptr, offsetof( BoneFXUpdateModuleData, m_particleSystem[ BODY_RUBBLE ][ 6 ] ) },
 			{ "RubbleParticleSystem8",				BoneFXUpdateModuleData::parseParticleSystem,			nullptr, offsetof( BoneFXUpdateModuleData, m_particleSystem[ BODY_RUBBLE ][ 7 ] ) },
 
-			{ 0, 0, 0, 0 }
+			{ nullptr, nullptr, nullptr, 0 }
 		};
     p.add(dataFieldParse);
 

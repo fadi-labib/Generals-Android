@@ -32,18 +32,17 @@
  *                                                                                             *
  *                    $Revision:: 22                                                          $*
  *                                                                                             *
- *---------------------------------------------------------------------------------------------*
- * Functions:                                                                                  *
  * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - */
 
 #pragma once
 
-#include "always.h"
-#include "meshmdl.h"
+#include "WWLib/always.h"
+#include "WW3D2/meshmdl.h"
 #include "dx8list.h"
 #include "sortingrenderer.h"
-#include "mesh.h"
+#include "WW3D2/mesh.h"
 #include "dx8wrapper.h"
+#include "Renderer.h"
 
 class DX8PolygonRendererClass;
 class DX8TextureCategoryClass;
@@ -79,11 +78,16 @@ public:
 	virtual ~DX8PolygonRendererClass() override;
 
 	void								Render(/*const Matrix3D & tm,*/int base_vertex_offset);
+	bool								Render_Instanced(int base_vertex_offset, const Matrix3D *transforms, unsigned instance_count);
 	void								Render_Sorted(/*const Matrix3D & tm,*/int base_vertex_offset,const SphereClass & bounding_sphere);
 	void								Set_Vertex_Index_Range(unsigned min_vertex_index_,unsigned vertex_index_range_);
 
 	unsigned							Get_Vertex_Offset()	{ return vertex_offset; }
 	unsigned							Get_Index_Offset()	{ return index_offset; }
+	unsigned							Get_Index_Count() const { return index_count; }
+	unsigned							Get_Min_Vertex_Index() const { return min_vertex_index; }
+	unsigned							Get_Vertex_Index_Range() const { return vertex_index_range; }
+	bool								Is_Strip() const { return strip; }
 	unsigned						Get_Pass()	{ return pass; }
 
 	MeshModelClass*				Get_Mesh_Model_Class() { return mmc; }
@@ -114,10 +118,10 @@ inline void DX8PolygonRendererClass::Render(/*const Matrix3D & tm,*/int base_ver
 //	SNAPSHOT_SAY(("Set_Transform"));
 	SNAPSHOT_SAY(("Set_Index_Buffer_Index_Offset(%d)",base_vertex_offset));
 
-	DX8Wrapper::Set_Index_Buffer_Index_Offset(base_vertex_offset);
+	Renderer::Set_Index_Buffer_Index_Offset(base_vertex_offset);
 	if (strip) {
 		SNAPSHOT_SAY(("Draw_Strip(%d,%d,%d,%d)",index_offset,index_count-2,min_vertex_index,vertex_index_range));
-		DX8Wrapper::Draw_Strip(
+		Renderer::Draw_Strip(
 			index_offset,
 			index_count-2,
 			min_vertex_index,
@@ -125,12 +129,33 @@ inline void DX8PolygonRendererClass::Render(/*const Matrix3D & tm,*/int base_ver
 	}
 	else {
 		SNAPSHOT_SAY(("Draw_Triangles(%d,%d,%d,%d)",index_offset,index_count-2,min_vertex_index,vertex_index_range));
-		DX8Wrapper::Draw_Triangles(
+		Renderer::Draw_Triangles(
 			index_offset,
 			index_count/3,
 			min_vertex_index,
 			vertex_index_range);
 	}
+}
+
+inline bool DX8PolygonRendererClass::Render_Instanced(int base_vertex_offset, const Matrix3D *transforms, unsigned instance_count)
+{
+	Renderer::Set_Index_Buffer_Index_Offset(base_vertex_offset);
+	if (strip) {
+		return Renderer::Draw_Strip_Instanced(
+			index_offset,
+			index_count - 2,
+			min_vertex_index,
+			vertex_index_range,
+			transforms,
+			instance_count);
+	}
+	return Renderer::Draw_Triangles_Instanced(
+		index_offset,
+		index_count / 3,
+		min_vertex_index,
+		vertex_index_range,
+		transforms,
+		instance_count);
 }
 
 inline void DX8PolygonRendererClass::Render_Sorted(/*const Matrix3D & tm,*/int base_vertex_offset,const SphereClass & bounding_sphere)
@@ -141,7 +166,7 @@ inline void DX8PolygonRendererClass::Render_Sorted(/*const Matrix3D & tm,*/int b
 	SNAPSHOT_SAY(("Set_Index_Buffer_Index_Offset(%d)",base_vertex_offset));
 	SNAPSHOT_SAY(("Insert_Sorting_Triangles(%d,%d,%d,%d)",index_offset,index_count-2,min_vertex_index,vertex_index_range));
 
-	DX8Wrapper::Set_Index_Buffer_Index_Offset(base_vertex_offset);
+	Renderer::Set_Index_Buffer_Index_Offset(base_vertex_offset);
 	SortingRendererClass::Insert_Triangles(
 		bounding_sphere,
 		index_offset,

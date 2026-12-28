@@ -33,20 +33,21 @@
  *                    $Revision:: 5                                                           $*
  *                                                                                             *
  * 06/26/02 KM Matrix name change to avoid MAX conflicts                                       *
- *---------------------------------------------------------------------------------------------*
- * Functions:                                                                                  *
  * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - */
 
 #include "seglinerenderer.h"
 #include "ww3d.h"
 #include "rinfo.h"
 #include "dx8wrapper.h"
+#include "Renderer.h"
 #include "sortingrenderer.h"
-#include "vp.h"
-#include "Vector3i.h"
-#include "RANDOM.h"
-#include "v3_rnd.h"
+#include "WWMath/vp.h"
+#include "WWMath/Vector3i.h"
+#include "WWLib/RANDOM.h"
+#include "WWMath/v3_rnd.h"
 #include "meshgeometry.h"
+
+#include <Utility/algorithm_adapter.h>
 
 
 /* We have chunking logic which handles N segments at a time. To simplify the subdivision logic,
@@ -194,7 +195,7 @@ void SegLineRendererClass::Set_Texture_Tile_Factor(float factor)
 		WWDEBUG_SAY(("Texture (%s) Tile Factor (%.2f) too large in SegLineRendererClass!", Peek_Texture()->Get_Texture_Name().str(), TextureTileFactor));
 		factor = MAX_LINE_TILING_FACTOR;
 	} else {
-		factor = MAX(factor, 0.0f);
+		factor = std::max(0.0f, factor);
 	}
 	TextureTileFactor = factor;
 }
@@ -218,11 +219,11 @@ void SegLineRendererClass::Render
 )
 {
 	Matrix4x4 view;
-	DX8Wrapper::Get_Transform(D3DTS_VIEW,view);
+	Renderer::Get_Transform(RenderTransform_View,view);
 
 	Matrix4x4 identity(true);
-	DX8Wrapper::Set_Transform(D3DTS_WORLD,identity);
-	DX8Wrapper::Set_Transform(D3DTS_VIEW,identity);
+	Renderer::Set_Transform(RenderTransform_World,identity);
+	Renderer::Set_Transform(RenderTransform_View,identity);
 
 	/*
 	** Handle texture UV offset animation (done once for entire line).
@@ -262,7 +263,7 @@ void SegLineRendererClass::Render
 	// iteration so we don't need another one).
 	for (unsigned int chidx = 0; chidx < num_points - 1; chidx += (chunk_size - 1)) {
 		unsigned int point_cnt = num_points - chidx;
-		point_cnt = MIN(point_cnt, chunk_size);
+		point_cnt = std::min(chunk_size, point_cnt);
 
 		// We use these different loop indices (which loop INSIDE a chunk) to improve readability:
 		unsigned int pidx;	// Point index
@@ -410,7 +411,8 @@ void SegLineRendererClass::Render
 		// segment.
 		LineSegmentIntersection intersection[MAX_SEGLINE_POINT_BUFFER_SIZE + 1][NUM_EDGES];
 
-		for (sidx = 1; sidx < point_cnt; sidx++) {	// #segments = #points - 1 (+ 2 dummy segments)
+		for (sidx = 1; sidx < point_cnt; sidx++) {
+			// #segments = #points - 1 (+ 2 dummy segments)
 
 			Vector3 &curr_point = points[sidx - 1];
 			Vector3 &next_point = points[sidx];
@@ -965,7 +967,7 @@ void SegLineRendererClass::Render
 		unsigned int residual_bottom_points = intersection[1][BOTTOM_EDGE].PointCount;
 
 		// Reduce both pointcounts by the same amount so the smaller one is 1 (skip points)
-		unsigned int delta = MIN(residual_top_points, residual_bottom_points) - 1;
+		unsigned int delta = std::min(residual_bottom_points, residual_top_points) - 1;
 		residual_top_points -= delta;
 		residual_bottom_points -= delta;
 		pidx += delta;
@@ -1076,7 +1078,7 @@ void SegLineRendererClass::Render
 			}
 
 			// Reduce both pointcounts by the same amount so the smaller one is 1 (skip points)
-			delta = MIN(residual_top_points, residual_bottom_points) - 1;
+			delta = std::min(residual_bottom_points, residual_top_points) - 1;
 			residual_top_points -= delta;
 			residual_bottom_points -= delta;
 			pidx += delta;
@@ -1137,26 +1139,17 @@ void SegLineRendererClass::Render
 		{
 			DynamicVBAccessClass::WriteLockClass Lock(&Verts);
 			unsigned int i;
-			unsigned char *vb=(unsigned char*)Lock.Get_Formatted_Vertex_Array();
-			const FVFInfoClass& fvfinfo=Verts.FVF_Info();
-
-			const unsigned int verticesOffset = fvfinfo.Get_Location_Offset();
-			const unsigned diffuseOffset = fvfinfo.Get_Diffuse_Offset();
-			const unsigned textureOffset = fvfinfo.Get_Tex_Offset(0);
-			const unsigned vbSize = fvfinfo.Get_FVF_Size();
+			VertexFormatXYZNDUV2* vb=Lock.Get_Formatted_Vertex_Array();
 
 			for (i=0; i<vnum; i++)
 			{
-				// Copy Locations
-				Vector3 *vertex = reinterpret_cast<Vector3 *>(vb + verticesOffset);
-				vertex->X = vArray[i].x;
-				vertex->Y = vArray[i].y;
-				vertex->Z = vArray[i].z;
-				*reinterpret_cast<unsigned int *>(vb + diffuseOffset) = vArray[i].diffuse;
-				Vector2 *texture = reinterpret_cast<Vector2 *>(vb + textureOffset);
-				texture->U = vArray[i].u1;
-				texture->V = vArray[i].v1;
-				vb += vbSize;
+				// Copy the location, color and texture coordinates
+				vb[i].x = vArray[i].x;
+				vb[i].y = vArray[i].y;
+				vb[i].z = vArray[i].z;
+				vb[i].diffuse = vArray[i].diffuse;
+				vb[i].u1 = vArray[i].u1;
+				vb[i].v1 = vArray[i].v1;
 			}
 		}
 
@@ -1174,23 +1167,23 @@ void SegLineRendererClass::Render
 			}
 		}
 
-		DX8Wrapper::Set_Index_Buffer(ib_access,0);
-		DX8Wrapper::Set_Vertex_Buffer(Verts);
-		DX8Wrapper::Set_Material(mat);
-		DX8Wrapper::Set_Texture(0,Texture);
-		DX8Wrapper::Set_Shader(shader);
+		Renderer::Set_Index_Buffer(ib_access,0);
+		Renderer::Set_Vertex_Buffer(Verts);
+		Renderer::Set_Material(mat);
+		Renderer::Set_Texture(0,Texture);
+		Renderer::Set_Shader(shader);
 
 		if (sorting) {
 			SortingRendererClass::Insert_Triangles(obj_sphere,0,tidx,0,vnum);
 		} else {
-			DX8Wrapper::Draw_Triangles(0,tidx,0,vnum);
+			Renderer::Draw_Triangles(0,tidx,0,vnum);
 		}
 
 		REF_PTR_RELEASE(mat);
 
 	}
 
-	DX8Wrapper::Set_Transform(D3DTS_VIEW,view);
+	Renderer::Set_Transform(RenderTransform_View,view);
 
 }
 

@@ -50,6 +50,8 @@
 #include "Common/ThingFactory.h"
 #include "Common/ThingTemplate.h"
 
+#include <Utility/algorithm_adapter.h>
+
 
 
 
@@ -96,7 +98,7 @@ void MobMemberSlavedUpdate::onObjectCreated()
 {
 
 	const MobMemberSlavedUpdateModuleData* data = getMobMemberSlavedUpdateModuleData();
-	m_squirrellinessRatio = MIN(MAX_SQUIRRELLINESS, MAX(0, data->m_squirrellinessRatio));
+	m_squirrellinessRatio = std::min(std::max(data->m_squirrellinessRatio, 0.0f), MAX_SQUIRRELLINESS);
 
 }
 
@@ -225,7 +227,7 @@ UpdateSleepTime MobMemberSlavedUpdate::update()
 			else
 			{
 				Coord3D goalDelta = *myAI->getGoalPosition();
-				goalDelta.sub( &nuPos );
+				goalDelta.sub( nuPos );
 
 				if ( goalDelta.length() > 5.0f * PATHFIND_CELL_SIZE_F )// only if I am not headed there already
 				{
@@ -357,7 +359,7 @@ void MobMemberSlavedUpdate::doCatchUpLogic( Coord3D *pos )
 	// recalc where we want to be if we wander around
 	Real randomDirection = GameLogicRandomValue( 0, 2*PI );
 	Real randomRadius = GameLogicRandomValue( 0, data->m_noNeedToCatchUpRadius );
-	nuPos.set(pos);
+	nuPos.set(*pos);
 	nuPos.x += randomRadius * Cos( randomDirection );
 	nuPos.y += randomRadius * Sin( randomDirection );
 	nuPos.z = TheTerrainLogic->getGroundHeight( nuPos.x, nuPos.y );

@@ -33,6 +33,7 @@
 #include "Common/GlobalData.h"
 #include "Common/Player.h"
 #include "Common/PlayerList.h"
+#include "Common/Recorder.h"
 #include "Common/Team.h"
 #include "Common/ThingFactory.h"
 #include "Common/BuildAssistant.h"
@@ -40,13 +41,16 @@
 #include "Common/ThingTemplate.h"
 #include "Common/WellKnownKeys.h"
 #include "Common/Xfer.h"
+#include "GameClient/InGameUI.h"
 #include "GameLogic/GameLogic.h"
 #include "GameLogic/Object.h"
 #include "GameLogic/AISkirmishPlayer.h"
+#include "GeneralsX/AI/AIStrategyFactory.h"
 #include "GameLogic/SidesList.h"
 #include "GameLogic/AI.h"
 #include "GameLogic/AIPathfind.h"
 #include "GameLogic/TerrainLogic.h"
+#include "GameLogic/VictoryConditions.h"
 #include "GameLogic/Module/AIUpdate.h"
 #include "GameLogic/Module/DozerAIUpdate.h"
 #include "GameLogic/Module/RebuildHoleBehavior.h"
@@ -215,7 +219,8 @@ void AISkirmishPlayer::processBaseBuilding()
 				}
 				continue;
 			}
-			if (TheBuildAssistant->canMakeUnit(dozer, bldgPlan)!=CANMAKE_OK) {
+			const ThingTemplate *templateToCheck = (m_aiStrategy && m_aiStrategy->shouldCheckCurrentBuildPlan()) ? curPlan : bldgPlan;
+			if (TheBuildAssistant->canMakeUnit(dozer, templateToCheck)!=CANMAKE_OK) {
 				if (info->isBuildable()) {
 					AsciiString bldgName = info->getTemplateName();
 					bldgName.concat(" - Dozer unable to build - money or technology missing.");
@@ -496,24 +501,29 @@ void AISkirmishPlayer::acquireEnemy()
 			enemyPos.y = bounds.lo.y + bounds.height()/2;
 			Real curDistSqr = sqr(enemyPos.x-m_baseCenter.x) + sqr(enemyPos.y-m_baseCenter.y);
 
-			//Fudge for in bad shape.	 If an enemy is crippled, concentrate on the other ones.
-			if (inBadShape) {
-				curDistSqr = HUGE_DIST*HUGE_DIST*0.5f;
-			}
-			// See if other ai's are attacking this target.
-			// We don't want the ai's to gang up on one enemy.
-			Int k;
-			for (k=0; k<ThePlayerList->getPlayerCount(); k++) {
-				if (k==i) continue;  // don't count self.
-				Player *somePlayer = ThePlayerList->getNthPlayer(k);
-				if (somePlayer->isSkirmishAIPlayer() && (somePlayer->getCurrentEnemy()==curPlayer)) {
-					// Some ai is already targeting this guy.  Add a distance penalty.
-					curDistSqr += (500*500);
+			// GeneralsX @bugfix fbraz3 28/11/2026 Preserve exact retail acquireEnemy scoring for non-Maverick AIs (fixes 6p replay CRC regression from #463)
+			if (m_aiStrategy) {
+				curDistSqr = m_aiStrategy->scoreEnemyForAcquire(*this, curPlayer, curDistSqr, inBadShape);
+			} else {
+				//Fudge for in bad shape.	 If an enemy is crippled, concentrate on the other ones.
+				if (inBadShape) {
+					curDistSqr = HUGE_DIST*HUGE_DIST*0.5f;
 				}
-				if (somePlayer->isSkirmishAIPlayer() && (somePlayer->getCurrentEnemy()==m_player)) {
-					// he is attacking me.  So I will (gently) prefer to attack him.
-					curDistSqr -= (25*25);
-					if (curDistSqr<0) curDistSqr = 0;
+				// See if other ai's are attacking this target.
+				// We don't want the ai's to gang up on one enemy.
+				Int k;
+				for (k=0; k<ThePlayerList->getPlayerCount(); k++) {
+					if (k==i) continue;  // don't count self.
+					Player *somePlayer = ThePlayerList->getNthPlayer(k);
+					if (somePlayer->isSkirmishAIPlayer() && (somePlayer->getCurrentEnemy()==curPlayer)) {
+						// Some ai is already targeting this guy.  Add a distance penalty.
+						curDistSqr += (500*500);
+					}
+					if (somePlayer->isSkirmishAIPlayer() && (somePlayer->getCurrentEnemy()==m_player)) {
+						// he is attacking me.  So I will (gently) prefer to attack him.
+						curDistSqr -= (25*25);
+						if (curDistSqr<0) curDistSqr = 0;
+					}
 				}
 			}
 
@@ -627,7 +637,7 @@ void AISkirmishPlayer::buildAIBaseDefenseStructure(const AsciiString &thingName,
 
 		Real structureRadius = tTemplate->getTemplateGeometryInfo().getBoundingCircleRadius();
 		Real baseCircumference = 2*PI*m_baseRadius;
-		Real angleOffset = 2*PI*(structureRadius*4/baseCircumference);
+		Real angleOffset = 2*PI*WWMath::Div_Safe(structureRadius*4, baseCircumference);
 
 		Int selector;
 		Real angle;
@@ -663,8 +673,8 @@ void AISkirmishPlayer::buildAIBaseDefenseStructure(const AsciiString &thingName,
 		}
 
 		if (angle > PI/3) break;
-		Real s = sin(angle);
-		Real c = cos(angle);
+		Real s = WWMath::Sin(angle);
+		Real c = WWMath::Cos(angle);
 
 // TheSuperHackers @info helmutbuhler 21/04/2025 This debug mutates the code to become CRC incompatible
 #if defined(RTS_DEBUG) || !RETAIL_COMPATIBLE_CRC
@@ -877,7 +887,8 @@ void AISkirmishPlayer::doBaseBuilding()
 			if (m_readyToBuildStructure) {
 				processBaseBuilding();
 			}
-			if (m_buildDelay<1) {	// processBaseBuilding may reset m_buildDelay.
+			if (m_buildDelay<1) {
+				// processBaseBuilding may reset m_buildDelay.
 				m_buildDelay = 2*LOGICFRAMES_PER_SECOND; // check again in 2 seconds.
 			}
 			// Note that this timer gets shortcut when a building is completed.
@@ -921,6 +932,10 @@ void AISkirmishPlayer::doTeamBuilding()
 			if (m_teamTimer > 3*LOGICFRAMES_PER_SECOND) {
 				m_teamTimer = 3*LOGICFRAMES_PER_SECOND;
 			}
+			// GeneralsX @feature fbraz3 01/12/2026 Spend surplus cash into combat blobs faster in Skirmish
+			if (m_aiStrategy) {
+				m_aiStrategy->adjustTeamTimer(m_player->getMoney()->countMoney(), m_teamTimer, TRUE);
+			}
 		}
 
 		// This timer is to keep from banging on the logic each frame.  If something interesting
@@ -944,6 +959,10 @@ void AISkirmishPlayer::doTeamBuilding()
 void AISkirmishPlayer::update()
 {
 	AIPlayer::update();
+	if (m_aiStrategy)
+	{
+		m_aiStrategy->onSkirmishUpdate(*this);
+	}
 }
 
 //----------------------------------------------------------------------------------------------------------
@@ -1029,8 +1048,8 @@ void AISkirmishPlayer::adjustBuildList(BuildListInfo *list)
 
 	angle += 3*PI/4;
 
-	Real s = sin(angle);
-	Real c = cos(angle);
+	Real s = WWMath::Sin(angle);
+	Real c = WWMath::Cos(angle);
 
 	cur = list;
 	while (cur) {
@@ -1120,7 +1139,7 @@ Object * AISkirmishPlayer::findDozer( const Coord3D *pos )
 /**
  * Find a good spot to fire a superweapon.
  */
-void AISkirmishPlayer::computeSuperweaponTarget(const SpecialPowerTemplate *power, Coord3D *retPos, Int playerNdx, Real weaponRadius)
+Bool AISkirmishPlayer::computeSuperweaponTarget(const SpecialPowerTemplate *power, Coord3D *retPos, Int playerNdx, Real weaponRadius)
 {
 
 	Region2D bounds;
@@ -1158,9 +1177,9 @@ void AISkirmishPlayer::computeSuperweaponTarget(const SpecialPowerTemplate *powe
 		retPos->x += offset.x;
 		retPos->y += offset.y;
 		retPos->z = TheTerrainLogic->getGroundHeight(retPos->x, retPos->y);
-		return;
+		return TRUE;
 	}
-	AIPlayer::computeSuperweaponTarget(power, retPos, playerNdx, weaponRadius);
+	return AIPlayer::computeSuperweaponTarget(power, retPos, playerNdx, weaponRadius);
 
 }
 
@@ -1181,12 +1200,20 @@ void AISkirmishPlayer::xfer( Xfer *xfer )
 {
 
 	// version
-	XferVersion currentVersion = 1;
+	XferVersion currentVersion = 2;
 	XferVersion version = currentVersion;
 	xfer->xferVersion( &version, currentVersion );
 
 	// xfer base class info
 	AIPlayer::xfer( xfer );
+
+	if( version >= 2 )
+	{
+		if( m_aiStrategy )
+			m_aiStrategy->xferSkirmishState( xfer, version );
+		else
+			GeneralsX::AI::xferDefaultSkirmishState( xfer, version );
+	}
 
 	// front base defense
 	xfer->xferInt( &m_curFrontBaseDefense );

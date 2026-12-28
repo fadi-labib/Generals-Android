@@ -561,7 +561,7 @@ void FlightDeckBehavior::calcPPInfo( ObjectID id, PPInfo *info )
 
 		//Cache the runway's takeoff distance used by JetAIUpdate for calculating lift.
 		Coord3D vector = info->runwayStart;
-		vector.sub( &info->runwayEnd );
+		vector.sub( info->runwayEnd );
 		info->runwayTakeoffDist = vector.length();
 
 		for (std::vector<RunwayInfo>::iterator it = m_runways.begin(); it != m_runways.end(); ++it)
@@ -874,7 +874,7 @@ Bool FlightDeckBehavior::calcBestParkingAssignment( ObjectID id, Coord3D *pos, I
 
 			if( pos )
 			{
-				pos->set( &myIt->m_prep );
+				pos->set( myIt->m_prep );
 			}
 			break;
 		}
@@ -942,7 +942,7 @@ Bool FlightDeckBehavior::calcBestParkingAssignment( ObjectID id, Coord3D *pos, I
 					checkForPlaneInWay = TRUE;
 					if( pos )
 					{
-						pos->set( &thatIt->m_prep );
+						pos->set( thatIt->m_prep );
 					}
 				}
 			}
@@ -952,7 +952,7 @@ Bool FlightDeckBehavior::calcBestParkingAssignment( ObjectID id, Coord3D *pos, I
  				checkForPlaneInWay = FALSE;
 				if( pos )
 				{
-					pos->set( &myIt->m_prep ); //reset the original position.
+					pos->set( myIt->m_prep ); //reset the original position.
 					bestIt = m_spaces.end();
 				}
 			}
@@ -965,7 +965,7 @@ Bool FlightDeckBehavior::calcBestParkingAssignment( ObjectID id, Coord3D *pos, I
 
 //-------------------------------------------------------------------------------------------------
 // don't really need to autoheal every frame....
-const Int HEAL_RATE_FRAMES = LOGICFRAMES_PER_SECOND / 5;
+static inline Int getHealRateFrames() { return LOGICFRAMES_PER_SECOND / 5; }
 
 //-------------------------------------------------------------------------------------------------
 void FlightDeckBehavior::resetWakeFrame()
@@ -976,7 +976,7 @@ void FlightDeckBehavior::resetWakeFrame()
 	}
 	else
 	{
-		m_nextHealFrame = TheGameLogic->getFrame() + HEAL_RATE_FRAMES;
+		m_nextHealFrame = TheGameLogic->getFrame() + getHealRateFrames();
 	}
 }
 
@@ -1103,7 +1103,7 @@ UpdateSleepTime FlightDeckBehavior::update()
 	UnsignedInt now = TheGameLogic->getFrame();
 	if( now >= m_nextHealFrame )
 	{
-		m_nextHealFrame = now + HEAL_RATE_FRAMES;
+		m_nextHealFrame = now + getHealRateFrames();
 		for (std::list<HealingInfo>::iterator it = m_healing.begin(); it != m_healing.end(); /*++it*/)
 		{
 			if (it->m_gettingHealedID != INVALID_ID)
@@ -1119,7 +1119,7 @@ UpdateSleepTime FlightDeckBehavior::update()
 					healInfo.in.m_damageType = DAMAGE_HEALING;
 					healInfo.in.m_deathType = DEATH_NONE;
 					healInfo.in.m_sourceID = getObject()->getID();
-					healInfo.in.m_amount = HEAL_RATE_FRAMES * data->m_healAmount * SECONDS_PER_LOGICFRAME_REAL;
+					healInfo.in.m_amount = getHealRateFrames() * data->m_healAmount * SECONDS_PER_LOGICFRAME_REAL;
 					BodyModuleInterface *body = objToHeal->getBodyModule();
 					body->attemptHealing( &healInfo );
 					++it;
@@ -1400,13 +1400,13 @@ void FlightDeckBehavior::aiDoCommand(const AICommandParms* parms)
 		{
 			case AICMD_GUARD_POSITION:
 				m_designatedTarget = INVALID_ID;
-				m_designatedPosition.set( &parms->m_pos );
+				m_designatedPosition.set( parms->m_pos );
 				m_designatedCommand = parms->m_cmd;
 				propagateOrdersToPlanes();
 				break;
 			case AICMD_ATTACK_POSITION:
 				m_designatedTarget = INVALID_ID;
-				m_designatedPosition.set( &parms->m_pos );
+				m_designatedPosition.set( parms->m_pos );
 				m_designatedCommand = parms->m_cmd;
 				propagateOrdersToPlanes();
 				break;
@@ -1419,7 +1419,7 @@ void FlightDeckBehavior::aiDoCommand(const AICommandParms* parms)
 				break;
 			case AICMD_ATTACKMOVE_TO_POSITION:
 				m_designatedTarget = INVALID_ID;
-				m_designatedPosition.set( &parms->m_pos );
+				m_designatedPosition.set( parms->m_pos );
 				m_designatedCommand = parms->m_cmd;
 				propagateOrdersToPlanes();
 				break;
@@ -1684,7 +1684,7 @@ void FlightDeckBehavior::xfer( Xfer *xfer )
 	xfer->xferUnsignedInt( &m_startedProductionFrame );
 	xfer->xferUnsignedInt( &m_nextAllowedProductionFrame );
 	xfer->xferObjectID( &m_designatedTarget );
-	Int commandType;
+	Int commandType = (Int)m_designatedCommand;
 	xfer->xferInt( &commandType );
 	m_designatedCommand = (AICommandType)commandType;
 	xfer->xferCoord3D( &m_designatedPosition );
@@ -1701,7 +1701,8 @@ void FlightDeckBehavior::xfer( Xfer *xfer )
 			xfer->xferUnsignedInt( &m_rampUpFrame[ i ] );
 			xfer->xferUnsignedInt( &m_catapultSystemFrame[ i ] );
 			xfer->xferUnsignedInt( &m_lowerRampFrame[ i ] );
-			xfer->xferBool( &m_rampUp[ MAX_RUNWAYS ] );
+			// TheSuperHackers @bugfix bobtista 22/07/2026 Index the ramp state by runway instead of reading and writing one element past the array.
+			xfer->xferBool( &m_rampUp[ i ] );
 		}
 		else
 		{

@@ -125,6 +125,7 @@ struct FindPositionOptions
 	FindPositionOptions()
 	{
 		flags									= FPF_NONE;
+		ignoreKindOfMask      = KINDOFMASK_NONE;
 		minRadius							= 0.0f;
 		maxRadius							= 0.0f;
 		startAngle						= RANDOM_START_ANGLE;
@@ -134,6 +135,7 @@ struct FindPositionOptions
 		relationshipObject		= nullptr;
 	};
 	FindPositionFlags flags;					///< flags for finding the legal position
+	KindOfMaskType ignoreKindOfMask;  ///< types of objects to ignore
 	Real minRadius;										///< min radius to search around
 	Real maxRadius;										///< max radius to search around
 	Real startAngle;									///< use this angle to start the search at
@@ -151,7 +153,9 @@ enum DistanceCalculationType CPP_11(: Int)
 	FROM_CENTER_2D					= 0,	///< measure from Object center in 2d.
 	FROM_CENTER_3D					= 1,	///< measure from Object center in 3d.
 	FROM_BOUNDINGSPHERE_2D	= 2,	///< measure from Object bounding sphere in 2d.
-	FROM_BOUNDINGSPHERE_3D	= 3		///< measure from Object bounding sphere in 3d.
+	FROM_BOUNDINGSPHERE_3D	= 3,	///< measure from Object bounding sphere in 3d.
+
+	DISTANCE_CALCULATION_TYPE_COUNT
 };
 
 //=====================================
@@ -190,7 +194,8 @@ class CellAndObjectIntersection	// not MPO: we allocate these in arrays
 private:
 	PartitionCell							*m_cell;									///< the cell being touched
 	PartitionData							*m_module;								///< the module (and thus, Object) touching
-	CellAndObjectIntersection *m_prevCoi, *m_nextCoi;		///< if in use, next/prev in this cell. if not in use, next/prev free in this module.
+	// GeneralsX @performance Mr. Meeseeks 26/12/2026 Wave 7.2 intrusive index in PartitionCell::m_cois (-1 if not in cell)
+	Int												m_cellListIndex;
 
 public:
 
@@ -221,19 +226,9 @@ public:
 	*/
 	PartitionData *getModule() { return m_module; }
 
-	/**
-		return the previous COI in the Cell's list of COIs.
-	*/
-	CellAndObjectIntersection *getPrevCoi() { return m_prevCoi; }
-
-	/**
-		return the next COI in the Cell's list of COIs.
-	*/
-	CellAndObjectIntersection *getNextCoi() { return m_nextCoi; }
-
 	// only for use by PartitionCell.
-	void friend_addToCellList(CellAndObjectIntersection **pListHead);
-	void friend_removeFromCellList(CellAndObjectIntersection **pListHead);
+	Int friend_getCellListIndex() const { return m_cellListIndex; }
+	void friend_setCellListIndex(Int idx) { m_cellListIndex = idx; }
 };
 
 /**
@@ -291,8 +286,16 @@ struct ShroudStatusStoreRestore
 //=====================================
 class PartitionCell : public Snapshot	// not MPO: allocated in an array
 {
+public:
+	// GeneralsX @performance Mr. Meeseeks 26/12/2026 Wave 7.2 contiguous COI array entry preserving LIFO iteration order
+	struct CellCoiEntry
+	{
+		PartitionData *module;
+		CellAndObjectIntersection *coi;
+	};
+
 private:
-	CellAndObjectIntersection*		m_firstCoiInCell;	///< list of COIs in this cell (may be null).
+	std::vector<CellCoiEntry>			m_cois;							///< contiguous COIs in this cell (append-ordered; iterate in reverse for exact LIFO parity).
 	ShroudLevel										m_shroudLevel[MAX_PLAYER_COUNT];
 #ifdef PM_CACHE_TERRAIN_HEIGHT
 	Real													m_loTerrainZ;			///< lowest terrain-pt in this cell
@@ -348,7 +351,8 @@ public:
 
 	void getCellCenterPos(Real& x, Real& y);
 
-	CellAndObjectIntersection *getFirstCoiInCell() { return m_firstCoiInCell; }
+	const std::vector<CellCoiEntry> &getCois() const { return m_cois; }
+	Bool hasCois() const { return !m_cois.empty(); }
 
 	#ifdef RTS_DEBUG
 	void validateCoiList();

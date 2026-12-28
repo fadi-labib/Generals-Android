@@ -27,7 +27,6 @@
 // Desc:       Interface for the mouse using only the Win32 messages
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 
-#define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
 #include "Common/Debug.h"
@@ -369,7 +368,8 @@ void Win32Mouse::initCursorResources()
 	{
 		for (Int direction=0; direction<m_cursorInfo[cursor].numDirections; direction++)
 		{	if (!cursorResources[cursor][direction] && !m_cursorInfo[cursor].textureName.isEmpty())
-			{	//this cursor has never been loaded before.
+			{
+				//this cursor has never been loaded before.
 				char resourcePath[256];
 				//Check if this is a directional cursor
 				if (m_cursorInfo[cursor].numDirections > 1)
@@ -381,18 +381,17 @@ void Win32Mouse::initCursorResources()
 
 				// check for a MOD cursor.
 				Bool loaded = FALSE;
-				if (TheGlobalData->m_modDir.isNotEmpty())
+				const std::vector<AsciiString>& modDirs = TheGlobalData->m_modDirs;
+				for (std::vector<AsciiString>::const_iterator it = modDirs.begin(); it != modDirs.end(); ++it)
 				{
-					AsciiString fname;
-					if (m_cursorInfo[cursor].numDirections > 1)
-						fname.format("%sdata\\cursors\\%s%d.ANI", TheGlobalData->m_modDir.str(), m_cursorInfo[cursor].textureName.str(), direction);
-					else
-						fname.format("%sdata\\cursors\\%s.ANI", TheGlobalData->m_modDir.str(), m_cursorInfo[cursor].textureName.str());
+					AsciiString fname = *it;
+					fname.concat(resourcePath);
 
 					if (TheLocalFileSystem->doesFileExist(fname.str()))
 					{
 						cursorResources[cursor][direction]=LoadCursorFromFile(fname.str());
 						loaded = TRUE;
+						break;
 					}
 				}
 

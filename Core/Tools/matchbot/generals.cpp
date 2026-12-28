@@ -32,6 +32,8 @@
 #include <algorithm>
 #include <strstream>
 
+#include <Utility/algorithm_adapter.h>
+
 #ifdef _UNIX
 using namespace std;
 #endif
@@ -128,7 +130,7 @@ int MapSetCount(const MapBitSet& a)
 // Users
 // =====================================================================
 
-GeneralsUser::GeneralsUser(void)
+GeneralsUser::GeneralsUser()
 {
 	status = STATUS_INCHANNEL;
 	points = 1;
@@ -197,12 +199,12 @@ GeneralsMatcher::GeneralsMatcher()
 	m_nextPoolSizeAnnouncement = time(nullptr);
 }
 
-void GeneralsMatcher::init(void)
+void GeneralsMatcher::init()
 {}
 
 
 #define W(x) setw(x) <<
-void GeneralsMatcher::dumpUsers(void)
+void GeneralsMatcher::dumpUsers()
 {}
 
 
@@ -431,7 +433,7 @@ void GeneralsMatcher::sendMatchInfo(std::string name1, std::string name2, std::s
 	peerMessagePlayer(m_peer, n.c_str(), s.c_str(), NormalMessage);
 }
 
-void GeneralsMatcher::checkMatches(void)
+void GeneralsMatcher::checkMatches()
 {
 	bool showPoolSize = false;
 	time_t now = time(nullptr);
@@ -462,7 +464,7 @@ double GeneralsMatcher::computeMatchFitness(const std::string& i1, const General
 		return 0.0;
 
 	// check point percentage ranges
-	int p1 = max(1,u1->points), p2 = max(1,u2->points);
+	int p1 = std::max(u1->points, 1), p2 = std::max(u2->points, 1);
 	double p1percent = (double)p2/(double)p1;
 	double p2percent = (double)p1/(double)p2;
 	//DBGMSG("points: " << p1 << "," << p2 << " - " << p1percent << "," << p2percent);
@@ -473,8 +475,8 @@ double GeneralsMatcher::computeMatchFitness(const std::string& i1, const General
 		return 0.0;
 
 
-	int minP = min(p1, p2);
-	int maxP = max(p1, p2);
+	int minP = std::min(p2, p1);
+	int maxP = std::max(p2, p1);
 	double pointPercent = (double)minP/(double)maxP;
 	//DBGMSG("\tpointPercent = "<<pointPercent);
 
@@ -917,7 +919,7 @@ bool GeneralsMatcher::handleUserInfo(const char *nick, const std::string& msg)
 		}
 		else if (k == "Points")
 		{
-			userInfo->points = max(1, atoi(v.c_str()));
+			userInfo->points = std::max(atoi(v.c_str()), 1);
 		}
 		else if (k == "Discons")
 		{
@@ -1290,13 +1292,13 @@ GeneralsClientMatcher::GeneralsClientMatcher()
 		quiet = false;
 }
 
-void GeneralsClientMatcher::init(void)
+void GeneralsClientMatcher::init()
 {
 	m_baseNick.setFormatted("qmBot%d", time(nullptr));
 	m_profileID = 0;
 }
 
-void GeneralsClientMatcher::checkMatches(void)
+void GeneralsClientMatcher::checkMatches()
 {}
 
 void GeneralsClientMatcher::handleDisconnect( const char *reason )

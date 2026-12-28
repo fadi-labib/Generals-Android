@@ -19,6 +19,9 @@
 #pragma once
 
 #include "GameNetwork/NetworkDefs.h"
+#include "Utility/stringex.h"
+
+#include <Utility/algorithm_adapter.h>
 
 class AsciiString;
 class UnicodeString;
@@ -56,11 +59,95 @@ class NetLoadCompleteCommandMsg;
 class NetTimeOutGameStartCommandMsg;
 
 ////////////////////////////////////////////////////////////////////////////////
+// Helper class to pass buffer pointer and size
+// Does not take ownership of the buffer.
+////////////////////////////////////////////////////////////////////////////////
+
+class NetPacketBuf
+{
+public:
+	NetPacketBuf(const UnsignedByte *data, size_t size)
+		: m_data(data)
+		, m_size(size)
+	{}
+
+	const UnsignedByte *data() const
+	{
+		return m_data;
+	}
+
+	UnsignedByte operator[](size_t index) const
+	{
+		return m_data[index];
+	}
+
+	size_t size() const
+	{
+		return m_size;
+	}
+
+	NetPacketBuf offset(size_t size) const
+	{
+		const size_t safeSize = std::min(m_size, size);
+		return NetPacketBuf(m_data + safeSize, m_size - safeSize);
+	}
+
+private:
+	const UnsignedByte *m_data;
+	size_t m_size;
+};
+
+////////////////////////////////////////////////////////////////////////////////
 // Helper functions for raw byte data handling
 ////////////////////////////////////////////////////////////////////////////////
 
 namespace network
 {
+
+template<typename T>
+size_t readObject(T &value, NetPacketBuf src)
+{
+	const size_t readLen = std::min(src.size(), sizeof(value));
+	memcpy(&value, src.data(), readLen);
+	return readLen;
+}
+
+inline size_t readBytes(UnsignedByte *dest, size_t destLen, NetPacketBuf src)
+{
+	const size_t readLen = std::min(src.size(), destLen);
+	memcpy(dest, src.data(), readLen);
+	return readLen;
+}
+
+inline size_t readStringWithoutNull(UnicodeString &str, size_t maxStrLen, NetPacketBuf src)
+{
+	const size_t strLen = std::min(src.size() / sizeof(WideChar), maxStrLen);
+	const size_t cpyLen = strLen * sizeof(WideChar);
+
+	if (strLen > 0)
+	{
+		WideChar *strBuf = str.getBufferForRead(strLen);
+		memcpy(strBuf, src.data(), cpyLen);
+		strBuf[strLen] = 0;
+	}
+	return cpyLen;
+}
+
+inline size_t readStringWithNull(AsciiString &str, size_t maxStrLen, NetPacketBuf src)
+{
+	const size_t realStrLen = strnlen(reinterpret_cast<const char*>(src.data()), src.size());
+	const size_t usedStrLen = std::min(maxStrLen, realStrLen);
+	const size_t realCpyLen = realStrLen * sizeof(char);
+	const size_t usedCpyLen = usedStrLen * sizeof(char);
+
+	if (usedStrLen > 0)
+	{
+		char *strBuf = str.getBufferForRead(usedStrLen);
+		memcpy(strBuf, src.data(), usedCpyLen);
+		strBuf[usedStrLen] = 0;
+	}
+	return realCpyLen + sizeof(char);
+}
 
 template<typename T>
 size_t writePrimitive(UnsignedByte *dest, T value)
@@ -82,12 +169,21 @@ inline size_t writeBytes(UnsignedByte *dest, const UnsignedByte* src, size_t len
 	return len;
 }
 
+// GeneralsX @bugfix khiziresmars 19/12/2026 Network wide strings use fixed 2-byte code units on every platform.
+// WideChar is wchar_t, which is 4 bytes on macOS/Linux and 2 bytes on Windows, so writing sizeof(WideChar)
+// per character made cross-platform peers misparse chat commands (same approach as WideCharWindows in LANAPI.h).
+typedef uint16_t NetWideChar;
+
 inline size_t writeStringWithoutNull(UnsignedByte *dest, const UnicodeString& value, size_t maxLen)
 {
 	const size_t copyLen = std::min<size_t>(value.getLength(), maxLen);
-	const size_t copyBytes = copyLen * sizeof(WideChar);
-	memcpy(dest, value.str(), copyBytes);
-	return copyBytes;
+	const WideChar *src = value.str();
+	for (size_t i = 0; i < copyLen; ++i)
+	{
+		const NetWideChar c = static_cast<NetWideChar>(src[i]);
+		memcpy(dest + i * sizeof(NetWideChar), &c, sizeof(NetWideChar));
+	}
+	return copyLen * sizeof(NetWideChar);
 }
 
 inline size_t writeStringWithNull(UnsignedByte *dest, const AsciiString& value)

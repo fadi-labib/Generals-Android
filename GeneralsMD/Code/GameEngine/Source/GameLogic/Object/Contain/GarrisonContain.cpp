@@ -56,7 +56,7 @@
 
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
-enum { MUZZLE_FLASH_LIFETIME = LOGICFRAMES_PER_SECOND / 7 };
+static Int getMuzzleFlashLifetime() { return LOGICFRAMES_PER_SECOND / 7; }
 
 // ------------------------------------------------------------------------------------------------
 // ------------------------------------------------------------------------------------------------
@@ -71,7 +71,7 @@ GarrisonContainModuleData::GarrisonContainModuleData()
 
 	m_mobileGarrison = FALSE;
 	m_doIHealObjects = false;			///< if T, then I heal objects that are inside of me
-	m_framesForFullHeal = 1.0f;		///< the number of frames something inside of me takes to heal
+	m_framesForFullHeal.setFixedValue(1.0f);		///< the number of frames something inside of me takes to heal
 	m_immuneToClearBuildingAttacks = false;
   m_isEnclosingContainer = TRUE; ///< a sensible default for a garrison container... few exceptions, firebase is one
 
@@ -93,6 +93,9 @@ Int GarrisonContain::findClosestFreeGarrisonPointIndex( Int conditionIndex,
 // TheSuperHackers @info helmutbuhler 05/05/2025 This debug mutates the code to become CRC incompatible
 #if defined(RTS_DEBUG) || !RETAIL_COMPATIBLE_CRC
 	DEBUG_ASSERTCRASH(m_garrisonPointsInitialized, ("garrisonPoints are not inited"));
+
+	DEBUG_ASSERTCRASH(conditionIndex >= 0 && conditionIndex < MAX_GARRISON_POINT_CONDITIONS,
+		("GarrisonContain::findClosestFreeGarrisonPointIndex - Invalid condition index '%d'", conditionIndex));
 #endif
 
 	// sanity
@@ -300,7 +303,7 @@ Bool GarrisonContain::calcBestGarrisonPosition( Coord3D *sourcePos, const Coord3
 		return FALSE;
 	}
 
-	sourcePos->set( &(m_garrisonPoint[ conditionIndex ][ placeIndex ]) );
+	sourcePos->set( m_garrisonPoint[ conditionIndex ][ placeIndex ] );
 	return TRUE;
 }
 
@@ -887,7 +890,7 @@ void GarrisonContain::updateEffects()
 
 		if( m_garrisonPointData[ i ].effect &&
 				m_garrisonPointData[ i ].lastEffectFrame != 0 &&
-				currentFrame - m_garrisonPointData[ i ].lastEffectFrame > MUZZLE_FLASH_LIFETIME  )
+				currentFrame - m_garrisonPointData[ i ].lastEffectFrame > getMuzzleFlashLifetime()  )
 		{
 
 			// clear the model condition

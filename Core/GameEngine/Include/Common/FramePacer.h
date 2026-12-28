@@ -39,6 +39,7 @@ public:
 	~FramePacer();
 
 	void update(); ///< Signal that the app/render update is done and wait for the fps limit if applicable.
+	void reset(); ///< Move the frame timing anchor to now and predict the next update time from the target frame rate. Call after a long blocking operation so its duration does not leak into the next frame delta.
 
 	void setFramesPerSecondLimit( Int fps ); ///< Set the update fps limit.
 	Int  getFramesPerSecondLimit() const; ///< Get the update fps limit.
@@ -55,9 +56,17 @@ public:
 	void setGameHalted(Bool halted); ///< Set game halted. Does not allow scripted camera movement.
 	Bool isTimeFrozen() const;
 	Bool isGameHalted() const;
+	Bool isLogicFastForwarding() const; ///< Returns whether the fast forward mode is active. Does not consider whether the game is paused.
 
 	void setLogicTimeScaleFps( Int fps ); ///< Set the logic time scale fps and therefore scale the simulation time. Is capped by the max render fps and does not apply to network matches.
 	Int  getLogicTimeScaleFps() const; ///< Get the raw logic time scale fps value.
+	void configureGameLogicRate(Int fps);
+	void configureSkirmishLogicRate(Int gameSpeed);
+	// GeneralsX @bugfix Captain97r 12/12/2026 Preserve native ticks per second across an in-game load.
+	Int getOfflineTickRate() const;
+	void configureOfflineTickRate(Int tickRate);
+	Int takeOfflineLogicFrames(Bool fastMode);
+	void changeOfflineLogicTimeScale(FpsValueChange change);
 	void enableLogicTimeScale( Bool enable ); ///< Enable or disable the logic time scale setup. If disabled, the simulation time scale is bound to the render frame time or network update time.
 	Bool isLogicTimeScaleEnabled() const; ///< Check whether the logic time scale setup is enabled.
 	Int  getActualLogicTimeScaleFps(LogicTimeQueryFlags flags = 0) const; ///< Get the real logic time scale fps, depending on the max render fps, network state and enabled state.
@@ -66,14 +75,19 @@ public:
 	Real getLogicTimeStepSeconds(LogicTimeQueryFlags flags = 0) const; ///< Get the logic time step in seconds
 	Real getLogicTimeStepMilliseconds(LogicTimeQueryFlags flags = 0) const; ///< Get the logic time step in milliseconds
 
+	Real getLogicFramePhase() const; ///< Get how far the current render step reaches into the current logic frame, in [0,1]. Used to interpolate render updates between logic updates.
+
 protected:
 
 	FrameRateLimit m_frameRateLimit;
+	enum { MaxCatchUpFrames = 8 };
+	double m_pendingOfflineFrames = 0.0;
 
 	Int m_maxFPS; ///< Maximum frames per second for rendering
 	Int m_logicTimeScaleFPS; ///< Maximum frames per second for logic time scale
 
 	Real m_updateTime; ///< Last update delta time in seconds
+	Real m_logicFramePhase; ///< How far the current render step reaches into the current logic frame, ranging 0 to 1.
 
 	Bool m_enableFpsLimit;
 	Bool m_enableLogicTimeScale;

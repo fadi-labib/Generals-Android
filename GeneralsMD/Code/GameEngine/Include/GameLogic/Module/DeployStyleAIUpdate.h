@@ -29,6 +29,8 @@
 
 #pragma once
 
+#include "Common/SimulationValue.h"
+
 #include "Common/StateMachine.h"
 #include "GameLogic/Module/AIUpdate.h"
 
@@ -46,8 +48,8 @@ enum DeployStateTypes CPP_11(: Int)
 class DeployStyleAIUpdateModuleData : public AIUpdateModuleData
 {
 public:
-	UnsignedInt			m_unpackTime;
-	UnsignedInt			m_packTime;
+	SimulationFrameValue<UnsignedInt>			m_unpackTime;
+	SimulationFrameValue<UnsignedInt>			m_packTime;
 	Bool						m_resetTurretBeforePacking;
 	Bool						m_turretsFunctionOnlyWhenDeployed;
 	Bool						m_turretsMustCenterBeforePacking;
@@ -75,7 +77,7 @@ public:
 			{ "TurretsFunctionOnlyWhenDeployed", INI::parseBool,		nullptr, offsetof( DeployStyleAIUpdateModuleData, m_turretsFunctionOnlyWhenDeployed ) },
 			{ "TurretsMustCenterBeforePacking", INI::parseBool,			nullptr, offsetof( DeployStyleAIUpdateModuleData, m_turretsMustCenterBeforePacking ) },
 			{ "ManualDeployAnimations",	INI::parseBool,							nullptr, offsetof( DeployStyleAIUpdateModuleData, m_manualDeployAnimations ) },
-			{ 0, 0, 0, 0 }
+			{ nullptr, nullptr, nullptr, 0 }
 		};
 		p.add(dataFieldParse);
 	}

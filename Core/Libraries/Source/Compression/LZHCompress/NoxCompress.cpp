@@ -21,16 +21,17 @@
 // Author: Jeff Brown, January 1999
 
 #include <stdlib.h>
-#include "Lib/BaseTypeCore.h"
 #include "NoxCompress.h"
 #include "CompLibHeader/lzhl.h"
+
+#include <Utility/algorithm_adapter.h>
 
 
 #define BLOCKSIZE 500000
 #define NoxRead fread
 #define DbgMalloc malloc
 #define DbgFree free
-#define DEBUG_LOG(x) {}
+#define DEBUG_LOG(x)
 
 Bool DecompressFile		(char *infile, char *outfile)
 {
@@ -164,7 +165,7 @@ Bool CompressFile			(char *infile, char *outfile)
 		compressor = LZHLCreateCompressor();
 		for ( i = 0; i < rawSize; i += BLOCKSIZE )
 		{
-			blocklen = MIN((UnsignedInt)BLOCKSIZE, rawSize - i);
+			blocklen = std::min(rawSize - i, (UnsignedInt)BLOCKSIZE);
 			compressed = LZHLCompress(compressor, outBlock + compressedSize, inBlock + i, blocklen);
 			compressedSize += compressed;
 		}
@@ -282,7 +283,7 @@ Bool CompressMemory			(void *inBufferVoid, Int inSize, void *outBufferVoid, Int&
 	compressor = LZHLCreateCompressor();
 	for ( i = 0; i < rawSize; i += BLOCKSIZE )
 	{
-		blocklen = MIN((UnsignedInt)BLOCKSIZE, rawSize - i);
+		blocklen = std::min(rawSize - i, (UnsignedInt)BLOCKSIZE);
 		compressed = LZHLCompress(compressor, outBuffer + compressedSize, inBuffer + i, blocklen);
 		compressedSize += compressed;
 	}

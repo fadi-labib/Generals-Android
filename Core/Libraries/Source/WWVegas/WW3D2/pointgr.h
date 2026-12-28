@@ -30,18 +30,17 @@
  *                                                                         *
  *                    $Revision:: 10                                      $*
  *                                                                         *
- *-------------------------------------------------------------------------*
- * Functions:                                                              *
  * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - */
 
 #pragma once
 
-#include "sharebuf.h"
-#include "shader.h"
-#include "vector4.h"
-#include "vector3.h"
-#include "vector2.h"
-#include "Vector.h"
+#include "WWLib/sharebuf.h"
+#include "WW3D2/shader.h"
+#include "WWMath/vector4.h"
+#include "WWMath/vector3.h"
+#include "WWMath/vector2.h"
+#include "WWMath/rect.h"
+#include "WWLib/Vector.h"
 
 class VertexMaterialClass;
 class RenderInfoClass;
@@ -86,6 +85,7 @@ public:
 									int active_point_count = -1,
 									float vpxmin = 0.0f, float vpymin = 0.0f,
 									float vpxmax = 0.0f, float vpymax = 0.0f);
+	void						Set_Texture_UV_Rects(const RectClass* rects);
 	void						Set_Point_Size(float size);
 	float						Get_Point_Size();
 	void						Set_Point_Color(Vector3 color);
@@ -130,7 +130,8 @@ protected:
 									int active_points,
 									int total_points,
 									int &vnum,
-									int &pnum);
+									int &pnum,
+									bool skip_uv_init = false);
 
 	// These shared buffers are used for communication to the point group - to
 	// pass point locations, colors and enables. The location and color arrays
@@ -158,6 +159,7 @@ protected:
 	ShareBufferClass<unsigned char> *	PointFrame; // (null if not used) frame indices
 	int											PointCount;	// Active (if APT) or total point count
 
+	const RectClass *	TextureUVRects; // (null if not used) uv rectangle per point
 	// See comments for Get/Set_Frame_Row_Column_Count_Log2 above
 	unsigned char			FrameRowColumnCountLog2;		// MUST be equal or lesser than 4
 
@@ -209,6 +211,8 @@ public:
 private:
 	static Vector3 _TriVertexLocationOrientationTable[256][3];
 	static Vector3 _QuadVertexLocationOrientationTable[256][4];
+	static float   _QuadHalfCosTable[256];
+	static float   _QuadHalfSinTable[256];
 	static Vector3 _ScreenspaceVertexLocationSizeTable[2][3];
 	static Vector2 *_TriVertexUVFrameTable[5];
 	static Vector2 *_QuadVertexUVFrameTable[5];

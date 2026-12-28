@@ -30,23 +30,23 @@
  *                                                                                             *
  *                    $Revision:: 23                                                          $*
  *                                                                                             *
- *---------------------------------------------------------------------------------------------*
- * Functions:                                                                                  *
  * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - */
 
 #include "streak.h"
 #include "ww3d.h"
 #include "rinfo.h"
 #include "predlod.h"
-#include "v3_rnd.h"
+#include "WWMath/v3_rnd.h"
 #include "texture.h"
 #include "coltest.h"
 #include "w3d_file.h"
 #include "texture.h"
 #include "dx8wrapper.h"
-#include "vp.h"
-#include "Vector3i.h"
+#include "WWMath/vp.h"
+#include "WWMath/Vector3i.h"
 #include "sortingrenderer.h"
+
+#include <Utility/algorithm_adapter.h>
 
 static SegLineRendererClass _LineRenderer;
 
@@ -176,9 +176,7 @@ void StreakLineClass::Set_LocsWidthsColors( unsigned int num_points,
 		Set_Widths( num_points, widths );
 
 		//sanity check
-		int locCount = PointLocations.Count();
-		int widCount = PointWidths.Count();
-		WWASSERT(locCount == widCount);
+		WWASSERT(PointLocations.Count() == PointWidths.Count());
 
 	}
 
@@ -187,9 +185,7 @@ void StreakLineClass::Set_LocsWidthsColors( unsigned int num_points,
 		Set_Colors( num_points, colors );
 
 		//sanity check
-		int locCount = PointLocations.Count();
-		int colCount = PointColors.Count();
-		WWASSERT(locCount == colCount);
+		WWASSERT(PointLocations.Count() == PointColors.Count());
 
 	}
 
@@ -342,8 +338,8 @@ void StreakLineClass::Set_Width(float width)
 {
 	// Widths need to be clamped because they are not automatically clamped later (like colors and
 	// alphas are).
-	LineRenderer.Set_Width(MAX(width, 0.0f));
-	StreakRenderer.Set_Width(MAX(width, 0.0f));
+	LineRenderer.Set_Width(std::max(0.0f, width));
+	StreakRenderer.Set_Width(std::max(0.0f, width));
 
 	Invalidate_Cached_Bounding_Volumes();
 }
@@ -362,7 +358,7 @@ void StreakLineClass::Set_Opacity(float opacity)
 
 void StreakLineClass::Set_Noise_Amplitude(float amplitude)
 {
-	LineRenderer.Set_Noise_Amplitude(WWMath::Fabs(amplitude));
+	LineRenderer.Set_Noise_Amplitude(WWMath::Fabsf_Legacy(amplitude));
 
 	Invalidate_Cached_Bounding_Volumes();
 }
@@ -374,7 +370,7 @@ void StreakLineClass::Set_Merge_Abort_Factor(float factor)
 
 void StreakLineClass::Set_Subdivision_Levels(unsigned int levels)
 {
-	MaxSubdivisionLevels = MIN(levels, MAX_SEGLINE_SUBDIV_LEVELS);
+	MaxSubdivisionLevels = std::min<unsigned int>(MAX_SEGLINE_SUBDIV_LEVELS, levels);
 
 	Invalidate_Cached_Bounding_Volumes();
 }
@@ -548,7 +544,7 @@ void StreakLineClass::Prepare_LOD(CameraClass &camera)
 
 	// Ensure subdivision level is legal
 	unsigned int lvl = LineRenderer.Get_Current_Subdivision_Level();
-	lvl = MIN(lvl, MaxSubdivisionLevels);
+	lvl = std::min(MaxSubdivisionLevels, lvl);
 	LineRenderer.Set_Current_Subdivision_Level(lvl);
 
 	// Prepare LOD processing if the line has subdivision enabled:
@@ -565,7 +561,7 @@ void StreakLineClass::Increment_LOD()
 {
 	unsigned int lvl = LineRenderer.Get_Current_Subdivision_Level();
 
-	lvl = MIN(lvl+1,MaxSubdivisionLevels);
+	lvl = std::min(MaxSubdivisionLevels, lvl+1);
 
 	LineRenderer.Set_Current_Subdivision_Level(lvl);
 }
@@ -610,8 +606,8 @@ float StreakLineClass::Get_Post_Increment_Value() const
 
 void StreakLineClass::Set_LOD_Level(int lod)
 {
-	lod = MAX(0, lod);
-	lod = MIN(lod, (int)MaxSubdivisionLevels);
+	lod = std::max(lod, 0);
+	lod = std::min((int)MaxSubdivisionLevels, lod);
 
 	LineRenderer.Set_Current_Subdivision_Level((unsigned int)lod);
 }

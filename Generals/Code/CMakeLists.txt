@@ -8,7 +8,10 @@ add_library(gi_always_no_pch INTERFACE) # Use this for Shared Libs with MFC AFX
 target_include_directories(gi_gameengine_include INTERFACE "GameEngine/Include")
 target_include_directories(gi_libraries_source_wwvegas INTERFACE "Libraries/Source/WWVegas")
 target_include_directories(gi_main INTERFACE "Main")
-target_include_directories(gi_always INTERFACE "CompatLib/Include")
+# GeneralsX @refactor Mr. Meeseeks 21/12/2026 Consume unified CompatLib header contract
+if(TARGET corei_gx_compatlib_headers)
+    target_link_libraries(gi_always INTERFACE corei_gx_compatlib_headers)
+endif()
 
 target_compile_definitions(gi_always INTERFACE
     RTS_GENERALS=1

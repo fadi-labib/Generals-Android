@@ -30,6 +30,12 @@
 // INCLUDES ///////////////////////////////////////////////////////////////////////////////////////
 #include "PreRTS.h"	// This must go first in EVERY cpp file in the GameEngine
 #include <cstdint>
+#include <set>
+
+#include "PlatformPaths.h"
+#include "Lib/PathUtil.h"
+
+static std::set<std::string> s_failedMapLookups;
 
 #include "Common/crc.h"
 #include "Common/FileSystem.h"
@@ -62,40 +68,12 @@
 #include "GameNetwork/GameInfo.h"
 #include "GameNetwork/NetworkDefs.h"
 
+#include <Utility/algorithm_adapter.h>
+
 
 //-------------------------------------------------------------------------------
 // PRIVATE DATA ///////////////////////////////////////////////////////////////////////////////////
 static const char *mapExtension = ".map";
-
-// GeneralsX @bugfix Copilot 27/04/2026 Accept both '\' and '/' separators so user custom maps work on macOS/Linux paths.
-static const char *findLastPathSeparator(const AsciiString& path)
-{
-	const char *backslash = path.reverseFind('\\');
-	const char *slash = path.reverseFind('/');
-
-	if (!backslash)
-	{
-		return slash;
-	}
-
-	if (!slash)
-	{
-		return backslash;
-	}
-
-	return slash > backslash ? slash : backslash;
-}
-
-static Bool hasValidMapLeafLayout(const AsciiString& filepathLower, const AsciiString& filenameLower)
-{
-	AsciiString endingStrBackslash;
-	endingStrBackslash.format("%s\\%s%s", filenameLower.str(), filenameLower.str(), mapExtension);
-
-	AsciiString endingStrSlash;
-	endingStrSlash.format("%s/%s%s", filenameLower.str(), filenameLower.str(), mapExtension);
-
-	return filepathLower.endsWithNoCase(endingStrBackslash.str()) || filepathLower.endsWithNoCase(endingStrSlash.str());
-}
 
 static Int m_width = 0;						///< Height map width.
 static Int m_height = 0;					///< Height map height (y size of array).
@@ -137,8 +115,30 @@ static UnsignedInt calcCRC( AsciiString fname )
 	return theCRC.get();
 }
 
+// GeneralsX @bugfix khiziresmars 21/12/2026 Passed to map parsers so each chunk can be bounded by the bytes
+// actually left in the file: a chunk's declared size is not checked against the stream before its parser runs.
+struct MapLoadStreamInfo
+{
+	ChunkInputStream *stream;
+	UnsignedInt size;
+	Bool hasHeightMapData;
+};
+
+static void requireChunkFitsInStream(const DataChunkInfo *info, const void *userData)
+{
+	const MapLoadStreamInfo *streamInfo = static_cast<const MapLoadStreamInfo *>(userData);
+	if (streamInfo != nullptr && streamInfo->stream != nullptr) {
+		const UnsignedInt pos = streamInfo->stream->tell();
+		const UnsignedInt bytesLeft = pos < streamInfo->size ? streamInfo->size - pos : 0;
+		if (info->dataSize < 0 || (UnsignedInt)info->dataSize > bytesLeft) {
+			throw ERROR_CORRUPT_FILE_FORMAT;
+		}
+	}
+}
+
 static Bool ParseObjectDataChunk(DataChunkInput &file, DataChunkInfo *info, void *userData)
 {
+	requireChunkFitsInStream(info, userData);
 	Bool readDict = info->version >= K_OBJECTS_VERSION_2;
 
 	Coord3D loc;
@@ -188,6 +188,7 @@ static Bool ParseObjectDataChunk(DataChunkInput &file, DataChunkInfo *info, void
 
 static Bool ParseObjectsDataChunk(DataChunkInput &file, DataChunkInfo *info, void *userData)
 {
+	requireChunkFitsInStream(info, userData);
 	file.m_currentObject = nullptr;
 	file.registerParser( "Object", info->label, ParseObjectDataChunk );
 	return (file.parse(userData));
@@ -195,12 +196,26 @@ static Bool ParseObjectsDataChunk(DataChunkInput &file, DataChunkInfo *info, voi
 
 static Bool ParseWorldDictDataChunk(DataChunkInput &file, DataChunkInfo *info, void *userData)
 {
+	requireChunkFitsInStream(info, userData);
 	worldDict = file.readDict();
 	return true;
 }
 
 static Bool ParseSizeOnly(DataChunkInput &file, DataChunkInfo *info, void *userData)
 {
+	// GeneralsX @bugfix khiziresmars 21/12/2026 Reject a truncated chunk whose declared size runs past the end of
+	// the file: reads past the end return short counts that readInt() ignores, leaving indeterminate values.
+	requireChunkFitsInStream(info, userData);
+	MapLoadStreamInfo *streamInfo = static_cast<MapLoadStreamInfo *>(userData);
+	// GeneralsX @bugfix khiziresmars 20/12/2026 Reject a chunk too short for its fixed header before reading it:
+	// release builds do not bound readInt() by the chunk, so a short chunk read past it and left a bogus
+	// (unsigned-wrapped) remaining size for the border-count check below.
+	Int headerInts = 2;
+	if (info->version >= K_HEIGHT_MAP_VERSION_3) ++headerInts;
+	if (info->version >= K_HEIGHT_MAP_VERSION_4) ++headerInts;
+	if (info->dataSize < 0 || info->dataSize < headerInts * (Int)sizeof(Int)) {
+		throw ERROR_CORRUPT_FILE_FORMAT;
+	}
 	m_width = file.readInt();
 	m_height = file.readInt();
 	if (info->version >= K_HEIGHT_MAP_VERSION_3) {
@@ -211,11 +226,20 @@ static Bool ParseSizeOnly(DataChunkInput &file, DataChunkInfo *info, void *userD
 
 	if (info->version >= K_HEIGHT_MAP_VERSION_4) {
 		Int numBorders = file.readInt();
+		// GeneralsX @bugfix khiziresmars 20/12/2026 Reject a corrupt border count before resizing: a negative
+		// value threw std::length_error (not an ErrorCode) and a huge one could exhaust memory, so the map
+		// cache scan still aborted instead of skipping the bad map. Each border is two Ints in this chunk.
+		if (numBorders < 0 || (unsigned int)numBorders > file.getChunkDataSizeLeft() / (2 * sizeof(Int))) {
+			throw ERROR_CORRUPT_FILE_FORMAT;
+		}
 		m_boundaries.resize(numBorders);
 		for (int i = 0; i < numBorders; ++i) {
 			m_boundaries[i].x = file.readInt();
 			m_boundaries[i].y = file.readInt();
 		}
+	}
+	if (streamInfo != nullptr) {
+		streamInfo->hasHeightMapData = true;
 	}
 	return true;
 
@@ -264,7 +288,16 @@ static Bool loadMap( AsciiString filename )
 	file.registerParser( "HeightMapData", AsciiString::TheEmptyString, ParseSizeOnlyInChunk );
 	file.registerParser( "WorldInfo", AsciiString::TheEmptyString, ParseWorldDictDataChunk );
 	file.registerParser( "ObjectsList", AsciiString::TheEmptyString, ParseObjectsDataChunk );
-	if (!file.parse(nullptr)) {
+	// GeneralsX @bugfix khiziresmars 21/12/2026 Measure the stream (absoluteSeek clamps to its end) so the
+	// height-map parser can reject chunks that claim more bytes than the file holds.
+	MapLoadStreamInfo streamInfo;
+	streamInfo.stream = pStrm;
+	streamInfo.hasHeightMapData = false;
+	const UnsignedInt startPos = pStrm->tell();
+	pStrm->absoluteSeek(0xFFFFFFFFu);
+	streamInfo.size = pStrm->tell();
+	pStrm->absoluteSeek(startPos);
+	if (!file.parse(&streamInfo) || !streamInfo.hasHeightMapData) {
 		throw(ERROR_CORRUPT_FILE_FORMAT);
 	}
 
@@ -284,6 +317,13 @@ static void resetMap()
 
 	m_techPositions.clear();
 	m_supplyPositions.clear();
+	// GeneralsX @bugfix fbraz3 22/12/2026 Clear dimensions and boundaries so failed/partial loads never leak stale state
+	m_width = 0;
+	m_height = 0;
+	m_borderSize = 0;
+	m_mapDX = 0;
+	m_mapDY = 0;
+	m_boundaries.clear();
 }
 
 static void getExtent( Region3D *extent )
@@ -338,7 +378,7 @@ void WaypointMap::update()
 		}
 	}
 
-	m_numStartSpots = max(1, m_numStartSpots);
+	m_numStartSpots = std::max(m_numStartSpots, 1);
 }
 
 const char *const MapCache::m_mapCacheName = "MapCache.ini";
@@ -360,15 +400,20 @@ AsciiString MapCache::getMapExtension() const
 	return "map";
 }
 
+AsciiString MapCache::getCachePath( const AsciiString &mapDir )
+{
+	AsciiString path = mapDir;
+	FileSystem::ensureTrailingPathSeparatorInPath(path);
+	path.concat(m_mapCacheName);
+	return path;
+}
+
 void MapCache::writeCacheINI( const AsciiString &mapDir )
 {
-	AsciiString filepath = mapDir;
-	// GeneralsX @bugfix fbraz 06/05/2026 Use portable separator for host filesystem paths to avoid creating literal "\\" filenames on POSIX.
-	filepath.concat('/');
+	AsciiString filepath = getCachePath(mapDir);
 
 	TheFileSystem->createDirectory(mapDir);
 
-	filepath.concat(m_mapCacheName);
 	FILE *fp = fopen(filepath.str(), "w");
 	DEBUG_ASSERTCRASH(fp != nullptr, ("Failed to create %s", filepath.str()));
 	if (fp == nullptr) {
@@ -480,6 +525,14 @@ void MapCache::updateCache()
 		m_doLoadStandardMapCacheINI = TRUE;
 	}
 
+	s_failedMapLookups.clear();
+	// GeneralsX @feature fbraz3 03/09/2026 Check extra platform user map directories (e.g. Documents on macOS/Linux)
+	for (const auto& extraDir : Platform::GetExtraUserMapDirectories(false))
+	{
+		AsciiString docMaps(extraDir.c_str());
+		loadMapsFromDisk(docMaps, FALSE);
+	}
+
 	// Load standard maps from map cache last.
 	// This overwrites matching user maps to prevent munkees getting rowdy :)
 	if (m_doLoadStandardMapCacheINI)
@@ -531,9 +584,7 @@ Bool MapCache::clearUnseenMaps( const AsciiString &mapDir )
 void MapCache::loadMapsFromMapCacheINI( const AsciiString &mapDir )
 {
 	INI ini;
-	AsciiString fname;
-	// GeneralsX @bugfix fbraz 06/05/2026 Keep MapCache INI path consistent with writeCacheINI() on POSIX hosts.
-	fname.format("%s/%s", mapDir.str(), m_mapCacheName);
+	AsciiString fname = getCachePath(mapDir);
 
 	if (TheFileSystem->doesFileExist(fname.str()))
 	{
@@ -548,7 +599,7 @@ Bool MapCache::loadMapsFromDisk( const AsciiString &mapDir, Bool isOfficial, Boo
 	FilenameList filepathList;
 	FilenameListIter filepathIt;
 	AsciiString toplevelPattern;
-	toplevelPattern.format("%s\\", mapDir.str());
+	toplevelPattern.format("%s%c", mapDir.str(), getNativePathSeparator());
 	Bool mapListChanged = FALSE;
 	AsciiString filenamepattern;
 	filenamepattern.format("*.%s", getMapExtension().str());
@@ -563,10 +614,10 @@ Bool MapCache::loadMapsFromDisk( const AsciiString &mapDir, Bool isOfficial, Boo
 		AsciiString filepathLower = *filepathIt;
 		filepathLower.toLower();
 
-		const char *szFilenameLower = findLastPathSeparator(filepathLower);
+		const char *szFilenameLower = getLastPathSeparator(filepathLower.str());
 		if (!szFilenameLower)
 		{
-			DEBUG_CRASH(("Couldn't find path separator in map name!"));
+			DEBUG_CRASH(("Couldn't find / or \\ in map name!"));
 			continue;
 		}
 
@@ -579,7 +630,11 @@ Bool MapCache::loadMapsFromDisk( const AsciiString &mapDir, Bool isOfficial, Boo
 			continue;
 		}
 
-		if (!hasValidMapLeafLayout(filepathLower, filenameLower))
+		// The map must sit in a folder of the same name
+		const AsciiString fullMapFolderLower(filepathLower.str(), szFilenameLower - filepathLower.str());
+		const char* lastMapFolderLower = getFileName(fullMapFolderLower.str());
+
+		if (strcmp(lastMapFolderLower, filenameLower.str()) != 0)
 		{
 			DEBUG_CRASH(("Found map '%s' in wrong spot (%s)", filenameLower.str(), filepathLower.str()));
 			continue;
@@ -591,7 +646,7 @@ Bool MapCache::loadMapsFromDisk( const AsciiString &mapDir, Bool isOfficial, Boo
 			continue;
 		}
 
-		mapListChanged |= addMap(mapDir, *filepathIt, filepathLower, fileInfo, isOfficial);
+		mapListChanged |= addMap(mapDir, *filepathIt, FileSystem::normalizePathSeparators(filepathLower), fileInfo, isOfficial);
 	}
 
 	if (clearUnseenMaps(mapDir))
@@ -600,6 +655,19 @@ Bool MapCache::loadMapsFromDisk( const AsciiString &mapDir, Bool isOfficial, Boo
 	}
 
 	return mapListChanged;
+}
+
+static AsciiString buildMapStringFilePath(const AsciiString &fname)
+{
+	const char *stringFileSeparator = getLastPathSeparator(fname.str());
+	if (stringFileSeparator != nullptr)
+	{
+		AsciiString stringFileName;
+		stringFileName.set(fname.str(), static_cast<Int>(stringFileSeparator - fname.str()));
+		stringFileName.concat(*stringFileSeparator == '/' ? "/map.str" : "\\map.str");
+		return stringFileName;
+	}
+	return AsciiString("map.str");
 }
 
 Bool MapCache::addMap(
@@ -622,8 +690,7 @@ Bool MapCache::addMap(
 			{
 				// unofficial maps or maps without names
 				AsciiString tempdisplayname;
-				const char *displayNameStart = findLastPathSeparator(fname);
-				tempdisplayname = displayNameStart ? displayNameStart + 1 : fname;
+				tempdisplayname = getFileName(fname.str());
 				(*this)[lowerFname].m_displayName.translate(tempdisplayname);
 				if (md.m_numPlayers >= 2)
 				{
@@ -635,6 +702,8 @@ Bool MapCache::addMap(
 			else
 			{
 				// official maps with name tags
+				// GeneralsX @bugfix fbraz3 23/11/2026 Load map-local map.str before fetching cached name tag, then reset
+				TheGameText->initMapStringFile(buildMapStringFilePath(fname));
 				(*this)[lowerFname].m_displayName = TheGameText->fetch(md.m_nameLookupTag);
 				if (md.m_numPlayers >= 2)
 				{
@@ -642,6 +711,7 @@ Bool MapCache::addMap(
 					extension.format(L" (%d)", md.m_numPlayers);
 					(*this)[lowerFname].m_displayName.concat(extension);
 				}
+				TheGameText->reset();
 			}
 
 			it->second.m_doesExist = TRUE;
@@ -653,14 +723,36 @@ Bool MapCache::addMap(
 		DEBUG_LOG(("size: %d / %d", fileInfo.sizeLow, md.m_filesize));
 		DEBUG_LOG(("time1: %d / %d", fileInfo.timestampHigh, md.m_timestamp.m_highTimeStamp));
 		DEBUG_LOG(("time2: %d / %d", fileInfo.timestampLow, md.m_timestamp.m_lowTimeStamp));
-//		DEBUG_LOG(("size: %d / %d", filesize, md.m_filesize));
-//		DEBUG_LOG(("time1: %d / %d", timestamp.m_highTimeStamp, md.m_timestamp.m_highTimeStamp));
-//		DEBUG_LOG(("time2: %d / %d", timestamp.m_lowTimeStamp, md.m_timestamp.m_lowTimeStamp));
 	}
 
 	DEBUG_LOG(("MapCache::addMap(): caching '%s' because '%s' was not found", fname.str(), lowerFname.str()));
 
-	loadMap(fname); // Just load for querying the data, since we aren't playing this map.
+	// GeneralsX @bugfix khiziresmars 20/12/2026 Skip a map file that cannot be parsed instead of letting the
+	// exception escape: one corrupt download in the user Maps folder aborted the cache scan (and its
+	// MapCache.ini write) at startup and crashed the game from GameEngine::update on the main menu.
+	Bool mapLoaded = FALSE;
+	try
+	{
+		mapLoaded = loadMap(fname); // Just load for querying the data, since we aren't playing this map.
+	}
+	catch (ErrorCode errorCode)
+	{
+		// Only a corrupt file is skipped; other engine errors (e.g. ERROR_OUT_OF_MEMORY) keep propagating.
+		if (errorCode != ERROR_CORRUPT_FILE_FORMAT)
+		{
+			resetMap();
+			throw;
+		}
+		mapLoaded = FALSE;
+	}
+	if (!mapLoaded)
+	{
+		DEBUG_LOG(("MapCache::addMap(): skipping unreadable map '%s'", fname.str()));
+		fprintf(stderr, "[MapCache] Skipping unreadable map '%s'\n", fname.str());
+		fflush(stderr);
+		resetMap();
+		return FALSE;
+	}
 
 	// The map is now loaded.  Pick out what we need.
 	MapMetaData md;
@@ -685,8 +777,7 @@ Bool MapCache::addMap(
 	{
 		DEBUG_LOG(("Missing TheKey_mapName!"));
 		AsciiString tempdisplayname;
-		const char *displayNameStart = findLastPathSeparator(fname);
-		tempdisplayname = displayNameStart ? displayNameStart + 1 : fname;
+		tempdisplayname = getFileName(fname.str());
 		md.m_displayName.translate(tempdisplayname);
 		if (md.m_numPlayers >= 2)
 		{
@@ -698,18 +789,8 @@ Bool MapCache::addMap(
 	}
 	else
 	{
-		AsciiString stringFileName = fname;
-		stringFileName.truncateBy(4);
-		const char *stringFileSeparator = findLastPathSeparator(stringFileName);
-		if (stringFileSeparator && *stringFileSeparator == '/')
-		{
-			stringFileName.concat("/map.str");
-		}
-		else
-		{
-			stringFileName.concat("\\map.str");
-		}
-		TheGameText->initMapStringFile(stringFileName);
+		// GeneralsX @bugfix fbraz3 23/11/2026 Build map.str from the map's parent directory while preserving separator style
+		TheGameText->initMapStringFile(buildMapStringFilePath(fname));
 		md.m_displayName = TheGameText->fetch(nameLookupTag);
 		if (md.m_numPlayers >= 2)
 		{
@@ -761,7 +842,7 @@ Bool WouldMapTransfer( const AsciiString& mapName )
 }
 
 //-------------------------------------------------------------------------------------------------
-typedef std::set<UnicodeString, rts::less_than_nocase<UnicodeString> > MapNameList;
+typedef std::set<UnicodeString, rts::less_than_nocase<UnicodeString>/**/> MapNameList;
 typedef std::map<UnicodeString, AsciiString> MapDisplayToFileNameList;
 
 static void buildMapListForNumPlayers(MapNameList &outMapNames, MapDisplayToFileNameList &outFileNames, Int numPlayers)
@@ -814,6 +895,7 @@ struct MapListBoxData
 	AsciiString mapToSelect;
 	Int selectionIndex;
 	Bool isMultiplayer;
+	std::vector<AsciiString> extraMapDirs;
 };
 
 //-------------------------------------------------------------------------------------------------
@@ -823,7 +905,20 @@ static Bool addMapToMapListbox(
 	const AsciiString& mapName,
 	const MapMetaData& mapMetaData)
 {
-	const Bool mapOk = mapName.startsWithNoCase(mapDir.str()) && lbData.isMultiplayer == mapMetaData.m_isMultiplayer && !mapMetaData.m_displayName.isEmpty();
+	// GeneralsX @bugfix fbraz3 23/11/2026 Include extra platform user map directories (e.g. Documents/Maps) in custom-map filtering
+	Bool matchesDir = mapName.startsWithNoCase(mapDir.str());
+	if (!matchesDir)
+	{
+		for (const auto& extraDir : lbData.extraMapDirs)
+		{
+			if (mapName.startsWithNoCase(extraDir.str()))
+			{
+				matchesDir = TRUE;
+				break;
+			}
+		}
+	}
+	const Bool mapOk = matchesDir && lbData.isMultiplayer == mapMetaData.m_isMultiplayer && !mapMetaData.m_displayName.isEmpty();
 
 	if (mapOk)
 	{
@@ -886,10 +981,20 @@ static Bool addMapToMapListbox(
 			GadgetListBoxSetItemData( lbData.listbox, reinterpret_cast<void*>(std::uintptr_t(imageItemData)), index, 1 );
 		}
 
-		// TheSuperHackers @performance Now stops processing when the list is full.
-		if (index == lbData.numLength - 1)
+		// GeneralsX @bugfix UnicodeApocalypse 10/09/2026 Grow the listbox instead of truncating the custom map list when it fills up.
+		// >= instead of == guards against future refactors that add entries in batches or non-sequential order.
+		if (index >= lbData.numLength - 1)
 		{
-			return false;
+			const Int newLength = lbData.numLength * 2;
+			GadgetListBoxSetListLength( lbData.listbox, newLength );
+
+			// GeneralsX @bugfix UnicodeApocalypse 10/09/2026 Bail out if the resize failed (e.g. allocation failure) instead of assuming growth succeeded.
+			if (GadgetListBoxGetListLength( lbData.listbox ) != newLength)
+			{
+				return false;
+			}
+
+			lbData.numLength = newLength;
 		}
 	}
 
@@ -914,8 +1019,8 @@ static Bool addMapCollectionToMapListbox(
 
 #if RTS_ZEROHOUR
 		//Patch 1.03 -- Purposely filter out these broken maps that exist in Generals.
-		if( !asciiMapName.compare( "maps\\armored fury\\armored fury.map" ) ||
-			!asciiMapName.compare( "maps\\scorched earth\\scorched earth.map" ) )
+		if( !asciiMapName.compare( FileSystem::normalizePathSeparators("maps\\armored fury\\armored fury.map") ) ||
+			!asciiMapName.compare( FileSystem::normalizePathSeparators("maps\\scorched earth\\scorched earth.map") ) )
 		{
 			continue;
 		}
@@ -968,7 +1073,7 @@ Int populateMapListboxNoReset( GameWindow *listbox, Bool useSystemMaps, Bool isM
 		lbData.battleHonors = new SkirmishBattleHonors;
 
 		lbData.w = lbData.brutalImage ? lbData.brutalImage->getImageWidth() : 10;
-		lbData.w = min(GadgetListBoxGetColumnWidth(listbox, 0), lbData.w);
+		lbData.w = std::min(lbData.w, GadgetListBoxGetColumnWidth(listbox, 0));
 		lbData.h = lbData.w;
 	}
 
@@ -981,6 +1086,13 @@ Int populateMapListboxNoReset( GameWindow *listbox, Bool useSystemMaps, Bool isM
 	{
 		mapDir = TheGlobalData->getPath_UserData();
 		mapDir.concat(TheMapCache->getMapDir());
+		for (const auto& dir : Platform::GetExtraUserMapDirectories(false))
+		{
+			AsciiString extraDir(dir.c_str());
+			FileSystem::ensureTrailingPathSeparatorInPath(extraDir);
+			extraDir.toLower();
+			lbData.extraMapDirs.push_back(extraDir);
+		}
 	}
 	mapDir.toLower();
 
@@ -1014,7 +1126,7 @@ Int populateMapListboxNoReset( GameWindow *listbox, Bool useSystemMaps, Bool isM
 
 		if (lbData.selectionIndex >= bottomIndex)
 		{
-			Int newTop = max( 0, lbData.selectionIndex - max( 1, rowsOnScreen / 2 ) );
+			Int newTop = std::max( lbData.selectionIndex - std::max( rowsOnScreen / 2, 1 ), 0 );
 			//The trouble is that rowsOnScreen/2 can be zero if bottom is 1 and top is zero
 			GadgetListBoxSetTopVisibleEntry( listbox, newTop );
 		}
@@ -1051,17 +1163,8 @@ Bool isValidMap( AsciiString mapName, Bool isMultiplayer )
 		return FALSE;
 	TheMapCache->updateCache();
 
-	mapName.toLower();
-	MapCache::iterator it = TheMapCache->find(mapName);
-	if (it != TheMapCache->end())
-	{
-		if (isMultiplayer == it->second.m_isMultiplayer)
-		{
-			return TRUE;
-		}
-	}
-
-	return FALSE;
+	const MapMetaData *mapData = TheMapCache->findMap(mapName);
+	return mapData != nullptr && isMultiplayer == mapData->m_isMultiplayer;
 }
 
 //-------------------------------------------------------------------------------------------------
@@ -1109,73 +1212,178 @@ Bool isOfficialMap( AsciiString mapName )
 	if(!TheMapCache || mapName.isEmpty())
 		return FALSE;
 	TheMapCache->updateCache();
-	mapName.toLower();
-	MapCache::iterator it = TheMapCache->find(mapName);
-	if (it != TheMapCache->end())
-		return it->second.m_isOfficial;
-	return FALSE;
+	const MapMetaData *mapData = TheMapCache->findMap(mapName);
+	return mapData != nullptr && mapData->m_isOfficial;
 }
 
 
 const MapMetaData *MapCache::findMap(AsciiString mapName)
 {
-	mapName.toLower();
-	MapCache::iterator it = find(mapName);
-	if (it == end())
+	// GeneralsX @bugfix fbraz3 22/11/2026 Normalize map cache keys and fallback to POSIX custom map folders (restored after 1.0.8 upstream merge)
+	if (mapName.isEmpty())
 		return nullptr;
-	return &(it->second);
+
+	auto normalizePath = [](const std::string& input) -> std::string {
+		std::string s = input;
+		std::transform(s.begin(), s.end(), s.begin(), ::tolower);
+		for (char &c : s) {
+			if (c == '\\') c = '/';
+		}
+		while (s.length() > 1 && s.back() == '/') s.pop_back();
+		return s;
+	};
+
+	auto extractBaseLeaf = [](const std::string& normalized) -> std::string {
+		size_t lastSlash = normalized.find_last_of('/');
+		std::string base = (lastSlash != std::string::npos) ? normalized.substr(lastSlash + 1) : normalized;
+		if (base.length() > 4 && base.substr(base.length() - 4) == ".map") {
+			base = base.substr(0, base.length() - 4);
+		}
+		return base;
+	};
+
+	std::string normQuery = normalizePath(mapName.str());
+	std::string baseQuery = extractBaseLeaf(normQuery);
+
+	// Direct lookup with exact key or normalized keys
+	MapCache::iterator it = find(mapName);
+	if (it != end()) return &(it->second);
+
+	it = find(AsciiString(normQuery.c_str()));
+	if (it != end()) return &(it->second);
+
+	std::string normBackslash = normQuery;
+	for (char &c : normBackslash) { if (c == '/') c = '\\'; }
+	it = find(AsciiString(normBackslash.c_str()));
+	if (it != end()) return &(it->second);
+
+	// Comprehensive iterate fallback matching
+	const bool isUnqualifiedQuery = (normQuery.find('/') == std::string::npos);
+	const MapRootType queryRoot = getMapRootType(normQuery);
+	auto hasCompatibleRoot = [&](const std::string& candidateNorm) -> bool {
+		const MapRootType candidateRoot = getMapRootType(candidateNorm);
+		return !((queryRoot == MapRootType::STOCK && candidateRoot == MapRootType::USER) ||
+		         (queryRoot == MapRootType::USER && candidateRoot == MapRootType::STOCK));
+	};
+	auto endsWithPathComponent = [](const std::string& full, const std::string& suffix) -> bool {
+		if (suffix.empty() || full.length() < suffix.length())
+			return false;
+		const size_t offset = full.length() - suffix.length();
+		if (full.compare(offset, suffix.length(), suffix) != 0)
+			return false;
+		return offset == 0 || full[offset - 1] == '/';
+	};
+
+	for (it = begin(); it != end(); ++it)
+	{
+		AsciiString asciiDisplay;
+		asciiDisplay.translate(it->second.m_displayName);
+		std::string normDisplay = normalizePath(asciiDisplay.str());
+		if (normDisplay == normQuery || (isUnqualifiedQuery && !baseQuery.empty() && normDisplay == baseQuery))
+			return &(it->second);
+
+		std::string normKey = normalizePath(it->first.str());
+		std::string baseKey = extractBaseLeaf(normKey);
+		if (hasCompatibleRoot(normKey) && (
+			normKey == normQuery ||
+			endsWithPathComponent(normKey, normQuery) ||
+			endsWithPathComponent(normQuery, normKey)))
+		{
+			return &(it->second);
+		}
+
+		std::string normFn = normalizePath(it->second.m_fileName.str());
+		std::string baseFn = extractBaseLeaf(normFn);
+		if (!normFn.empty() && hasCompatibleRoot(normFn) && (
+			normFn == normQuery ||
+			endsWithPathComponent(normFn, normQuery) ||
+			endsWithPathComponent(normQuery, normFn)))
+		{
+			return &(it->second);
+		}
+
+		if (isUnqualifiedQuery && !baseQuery.empty() && (baseKey == baseQuery || baseFn == baseQuery))
+		{
+			return &(it->second);
+		}
+	}
+
+	// Fallback 2: Check platform extra custom map folders if not in cache
+	if (!baseQuery.empty() && s_failedMapLookups.find(normQuery) == s_failedMapLookups.end())
+	{
+		std::string matchedDir;
+		const std::string foundPath = Platform::FindCustomMapByStem(
+			baseQuery,
+			matchedDir,
+			[&](const std::string& candidatePath) -> bool {
+				const std::string normCandidate = normalizePath(candidatePath);
+				if (!hasCompatibleRoot(normCandidate))
+					return false;
+				if (isUnqualifiedQuery)
+					return true;
+				return normCandidate == normQuery ||
+					endsWithPathComponent(normCandidate, normQuery) ||
+					endsWithPathComponent(normQuery, normCandidate);
+			});
+		if (!foundPath.empty())
+		{
+			FileInfo fileInfo;
+			AsciiString fullPath(foundPath.c_str());
+			AsciiString fullPathLower = FileSystem::normalizePathSeparators(fullPath);
+			fullPathLower.toLower();
+			if (TheFileSystem->getFileInfo(fullPath, &fileInfo))
+			{
+				AsciiString mapDir(matchedDir.c_str());
+				addMap(mapDir, fullPath, fullPathLower, fileInfo, FALSE);
+				MapCache::iterator foundIt = find(fullPathLower);
+				if (foundIt != end()) return &(foundIt->second);
+				for (MapCache::iterator fit = begin(); fit != end(); ++fit) {
+					if (fit->second.m_fileName == fullPath) return &(fit->second);
+				}
+			}
+		}
+
+		s_failedMapLookups.insert(normQuery);
+	}
+
+	return nullptr;
 }
 
 // ------------------------------------------------------------------------------------------------
 /** Embed the pristine map into the xfer stream */
 // ------------------------------------------------------------------------------------------------
-static void copyFromBigToDir( const AsciiString& infile, const AsciiString& outfile )
+static Bool copyFromBigToDir( const AsciiString& infile, const AsciiString& outfile )
 {
-	// open the map file
-
 	File *file = TheFileSystem->openFile( infile.str(), File::READ | File::BINARY );
 	if( file == nullptr )
 	{
 		DEBUG_CRASH(( "copyFromBigToDir - Error opening source file '%s'", infile.str() ));
-		throw SC_INVALID_DATA;
+		return FALSE;
 	}
 
-	// how big is the map file
-	Int fileSize = file->seek( 0, File::END );
-
-
-	// rewind to beginning of file
+	const Int fileSize = file->seek( 0, File::END );
 	file->seek( 0, File::START );
 
-	// allocate buffer big enough to hold the entire map file
 	char *buffer = NEW char[ fileSize ];
-	if( buffer == nullptr )
-	{
-		DEBUG_CRASH(( "copyFromBigToDir - Unable to allocate buffer for file '%s'", infile.str() ));
-		throw SC_INVALID_DATA;
-	}
-
-	// copy the file to the buffer
-	if( file->read( buffer, fileSize ) < fileSize )
-	{
-		DEBUG_CRASH(( "copyFromBigToDir - Error reading from file '%s'", infile.str() ));
-		throw SC_INVALID_DATA;
-	}
-	// close the BIG file
+	const Bool readOk = file->read( buffer, fileSize ) == fileSize;
 	file->close();
+	DEBUG_ASSERTCRASH( readOk, ( "copyFromBigToDir - Error reading from file '%s'", infile.str() ) );
 
-	File *filenew = TheFileSystem->openFile( outfile.str(), File::WRITE | File::CREATE | File::BINARY );
-
-	if( !filenew || filenew->write(buffer, fileSize) < fileSize)
+	Bool writeOk = FALSE;
+	if( readOk )
 	{
-		DEBUG_CRASH(( "copyFromBigToDir - Error writing to file '%s'", outfile.str() ));
-		throw SC_INVALID_DATA;
+		File *filenew = TheFileSystem->openFile( outfile.str(), File::WRITE | File::CREATE | File::BINARY );
+		if( filenew != nullptr )
+		{
+			writeOk = filenew->write( buffer, fileSize ) == fileSize;
+			filenew->close();
+		}
+		DEBUG_ASSERTCRASH( writeOk, ( "copyFromBigToDir - Error writing to file '%s'", outfile.str() ) );
 	}
 
-	filenew->close();
-
-	// delete the buffer
 	delete [] buffer;
+
+	return writeOk;
 }
 
 Image *getMapPreviewImage( AsciiString mapName )
@@ -1190,12 +1398,14 @@ Image *getMapPreviewImage( AsciiString mapName )
 	name = tgaName;
 	tgaName.concat(".tga");
 
-	AsciiString portableName = TheGameState->realMapPathToPortableMapPath(name);
+	// GeneralsX @bugfix fbraz3 24/11/2026 Key preview images by normalized physical path so maps with identical names in different roots do not collide
+	AsciiString physicalKey = name;
+	physicalKey.toLower();
 	tempName.set(AsciiString::TheEmptyString);
-	for(Int i = 0; i < portableName.getLength(); ++i)
+	for(Int i = 0; i < physicalKey.getLength(); ++i)
 	{
-		char c = portableName.getCharAt(i);
-		if (c == '\\' || c == ':')
+		char c = physicalKey.getCharAt(i);
+		if (isPathSeparator(c) || c == ':')
 			tempName.concat('_');
 		else
 			tempName.concat(c);
@@ -1220,16 +1430,7 @@ Image *getMapPreviewImage( AsciiString mapName )
 
 		mapPreviewDir.concat(name);
 
-		Bool success = false;
-		try
-		{
-			copyFromBigToDir(tgaName, mapPreviewDir);
-			success = true;
-		}
-		catch (...)
-		{
-			success = false;	// no rethrow
-		}
+		const Bool success = copyFromBigToDir(tgaName, mapPreviewDir);
 
 		if (success)
 		{
@@ -1291,7 +1492,8 @@ Image *getMapPreviewImage( AsciiString mapName )
 		ChunkInputStream *pStrm = &theInputStream;
 		pStrm->absoluteSeek(0);
 		DataChunkInput file( pStrm );
-		if (file.isValidFileType()) {	// Backwards compatible files aren't valid data chunk files.
+		if (file.isValidFileType()) {
+			// Backwards compatible files aren't valid data chunk files.
 			// Read the waypoints.
 			file.registerParser( "MapPreview", AsciiString::TheEmptyString, parseMapPreviewChunk );
 			if (!file.parse(nullptr)) {

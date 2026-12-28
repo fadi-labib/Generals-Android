@@ -100,9 +100,9 @@ LaserUpdate::LaserUpdate( Thing *thing, const ModuleData* moduleData ) : ClientU
 LaserUpdate::~LaserUpdate()
 {
 
-	if( m_particleSystemID )
+	if( m_particleSystemID != INVALID_PARTICLE_SYSTEM_ID )
 		TheParticleSystemManager->destroyParticleSystemByID( m_particleSystemID );
-	if( m_targetParticleSystemID )
+	if( m_targetParticleSystemID != INVALID_PARTICLE_SYSTEM_ID )
 		TheParticleSystemManager->destroyParticleSystemByID( m_targetParticleSystemID );
 
 }
@@ -131,7 +131,7 @@ void LaserUpdate::updateStartPos()
 			//      create a nasty assert.
 			//TheGameClient->destroyDrawable( getDrawable() );
 
-			m_startPos.set( parentDrawable->getPosition() );
+			m_startPos.set( *parentDrawable->getPosition() );
 			DEBUG_CRASH( ("LaserUpdate::updateStartPos() -- Drawable %s is expecting to find a bone %s but can't. Defaulting to position of drawable.",
 				parentDrawable->getTemplate()->getName().str(), m_parentBoneName.str() ) );
 
@@ -344,8 +344,7 @@ void LaserUpdate::initLaser( const Object *parent, const Object *target, const C
 	}
 
 	// Create special particle systems
-	//PLEASE NOTE You cannot check an ID for nullptr.  This should be a check against INVALID_PARTICLE_SYSTEM_ID.  Can't change it on the last day without a bug though.
-	if( !m_particleSystemID )
+	if( m_particleSystemID == INVALID_PARTICLE_SYSTEM_ID )
 	{
 		const Player *localPlayer = rts::getObservedOrLocalPlayer();
 
@@ -357,13 +356,12 @@ void LaserUpdate::initLaser( const Object *parent, const Object *target, const C
 			if( data->m_particleSystemName.isNotEmpty() )
 			{
 				const ParticleSystemTemplate *tmp = TheParticleSystemManager->findTemplate( data->m_particleSystemName );
-				if( tmp )
+				// GeneralsX @bugfix fbraz3 26/11/2026 Restore null-check on createParticleSystem for headless mode
+				// Upstream reference: stm (stephanmeesters), PR #2724 (https://github.com/TheSuperHackers/GeneralsGameCode/pull/2724)
+				system = TheParticleSystemManager->createParticleSystem( tmp );
+				if( system )
 				{
-					system = TheParticleSystemManager->createParticleSystem( tmp );
-					if( system )
-					{
-						m_particleSystemID = system->getSystemID();
-					}
+					m_particleSystemID = system->getSystemID();
 				}
 			}
 
@@ -371,21 +369,19 @@ void LaserUpdate::initLaser( const Object *parent, const Object *target, const C
 			if( data->m_targetParticleSystemName.isNotEmpty() )
 			{
 				const ParticleSystemTemplate *tmp = TheParticleSystemManager->findTemplate( data->m_targetParticleSystemName );
-				if( tmp )
+				// GeneralsX @bugfix fbraz3 26/11/2026 Restore null-check on createParticleSystem for headless mode
+				// Upstream reference: stm (stephanmeesters), PR #2724 (https://github.com/TheSuperHackers/GeneralsGameCode/pull/2724)
+				system = TheParticleSystemManager->createParticleSystem( tmp );
+				if( system )
 				{
-					system = TheParticleSystemManager->createParticleSystem( tmp );
-					if( system )
-					{
-						m_targetParticleSystemID = system->getSystemID();
-					}
+					m_targetParticleSystemID = system->getSystemID();
 				}
 			}
 		}
 	}
 
 	//Adjust the position of any existing particle system.
-	//PLEASE NOTE You cannot check an ID for nullptr.  This should be a check against INVALID_PARTICLE_SYSTEM_ID.  Can't change it on the last day without a bug though.
-	if( m_particleSystemID )
+	if( m_particleSystemID != INVALID_PARTICLE_SYSTEM_ID )
 	{
 		system = TheParticleSystemManager->findParticleSystem( m_particleSystemID );
 		if( system )
@@ -394,8 +390,7 @@ void LaserUpdate::initLaser( const Object *parent, const Object *target, const C
 		}
 	}
 
-	//PLEASE NOTE You cannot check an ID for nullptr.  This should be a check against INVALID_PARTICLE_SYSTEM_ID.  Can't change it on the last day without a bug though.
-	if( m_targetParticleSystemID )
+	if( m_targetParticleSystemID != INVALID_PARTICLE_SYSTEM_ID )
 	{
 		system = TheParticleSystemManager->findParticleSystem( m_targetParticleSystemID );
 		if( system )
@@ -410,8 +405,8 @@ void LaserUpdate::initLaser( const Object *parent, const Object *target, const C
 	Coord3D posToUse;
 	if( parent == nullptr )
 	{
-		posToUse.set( startPos );
-		posToUse.add( endPos );
+		posToUse.set( *startPos );
+		posToUse.add( *endPos );
 		posToUse.scale( 0.5 );
 	}
 	else

@@ -30,22 +30,22 @@
  *                                                                                             *
  *                    $Revision:: 7                                                           $*
  *                                                                                             *
- *---------------------------------------------------------------------------------------------*
- * Functions:                                                                                  *
  * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - */
 
 #pragma once
 
-#include "always.h"
+#include "WWLib/always.h"
 #include "rendobj.h"
-#include "w3d_file.h"
-#include "shader.h"
+#include "WW3D2/w3d_file.h"
+#include "WW3D2/shader.h"
 #include "proto.h"
-#include "obbox.h"
-#include	"Vector3i.h"
-#include	"quat.h"
+#include "WWMath/obbox.h"
+#include	"WWMath/Vector3i.h"
+#include	"WWMath/quat.h"
 #include "prim_anim.h"
-#include "meshgeometry.h"
+#include "WW3D2/meshgeometry.h"
+
+#include <Utility/algorithm_adapter.h>
 
 class TextureClass;
 
@@ -259,7 +259,7 @@ public:
 	virtual void					Set_LOD_Level(int lod) override;
 	virtual int						Get_LOD_Level() const override;
 	virtual int						Get_LOD_Count() const override;
-	virtual void					Set_LOD_Bias(float bias) override	{ LODBias = MAX(bias, 0.0f); }
+	virtual void					Set_LOD_Bias(float bias) override	{ LODBias = std::max(0.0f, bias); }
 	virtual int						Calculate_Cost_Value_Arrays(float screen_area, float *values, float *costs) const override;
 
 	virtual void					Scale(float scale) override;

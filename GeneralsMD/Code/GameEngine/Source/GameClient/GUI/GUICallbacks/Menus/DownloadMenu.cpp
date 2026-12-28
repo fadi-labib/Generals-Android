@@ -60,6 +60,8 @@
 #include "GameNetwork/DownloadManager.h"
 #include "GameNetwork/GameSpy/MainMenuUtils.h"
 
+#include <Utility/algorithm_adapter.h>
+
 // PRIVATE DATA ///////////////////////////////////////////////////////////////////////////////////
 static NameKeyType buttonCancelID = NAMEKEY_INVALID;
 static NameKeyType staticTextSizeID = NAMEKEY_INVALID;
@@ -127,10 +129,33 @@ public:
 	virtual HRESULT OnProgressUpdate( Int bytesread, Int totalsize, Int timetaken, Int timeleft ) override;
 	virtual HRESULT OnStatusUpdate( Int status ) override;
 	virtual HRESULT downloadFile( AsciiString server, AsciiString username, AsciiString password, AsciiString file, AsciiString localfile, AsciiString regkey, Bool tryResume ) override;
+	virtual HRESULT SetFileName(AsciiString file);
 
 private:
 	Bool m_shouldQuitOnSuccess;
 };
+
+HRESULT DownloadManagerMunkee::SetFileName(AsciiString file)
+{
+	if (staticTextFile)
+	{
+		AsciiString bob = file;
+
+		// just get the filename, not the pathname
+		const char* tmp = bob.reverseFind('/');
+		if (tmp)
+			bob = tmp + 1;
+		tmp = bob.reverseFind('\\');
+		if (tmp)
+			bob = tmp + 1;
+
+		UnicodeString fileString;
+		fileString.translate(bob);
+		GadgetStaticTextSetText(staticTextFile, fileString);
+	}
+
+	return S_OK;
+}
 
 HRESULT DownloadManagerMunkee::downloadFile( AsciiString server, AsciiString username, AsciiString password, AsciiString file, AsciiString localfile, AsciiString regkey, Bool tryResume )
 {
@@ -142,15 +167,8 @@ HRESULT DownloadManagerMunkee::downloadFile( AsciiString server, AsciiString use
 
 	if (staticTextFile)
 	{
-		AsciiString bob = file;
-
 		// just get the filename, not the pathname
-		const char *tmp = bob.reverseFind('/');
-		if (tmp)
-			bob = tmp+1;
-		tmp = bob.reverseFind('\\');
-		if (tmp)
-			bob = tmp+1;
+		const char* bob = getFileName(file.str());
 
 		UnicodeString fileString;
 		fileString.translate(bob);
@@ -208,7 +226,7 @@ HRESULT DownloadManagerMunkee::OnProgressUpdate( Int bytesread, Int totalsize, I
 		if (timeleft)
 		{
 			DEBUG_ASSERTCRASH(timeleft > 0, ("Time left is negative!"));
-			timeleft = max(1, timeleft);
+			timeleft = std::max(timeleft, 1);
 			Int takenHour, takenMin, takenSec;
 			takenHour = timeleft / 60 / 60;
 			takenMin = timeleft / 60;
@@ -304,7 +322,7 @@ void DownloadMenuUpdate( WindowLayout *layout, void *userData )
 		if (timeLeft)
 		{
 			DEBUG_ASSERTCRASH(timeLeft > 0, ("Time left is negative!"));
-			timeLeft = max(1, timeLeft);
+			timeLeft = std::max(timeLeft, 1);
 			Int takenHour, takenMin, takenSec;
 			takenHour = timeLeft / 60 / 60;
 			takenMin = timeLeft / 60;

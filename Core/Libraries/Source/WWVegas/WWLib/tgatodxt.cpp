@@ -30,8 +30,6 @@
  *                                                                                             *
  *                    $Revision:: 4                                                           $*
  *                                                                                             *
- *---------------------------------------------------------------------------------------------*
- * Functions:                                                                                  *
  * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - */
 
 #pragma message ("(gth) disabling TGAtoDXTClass temporarily so I can test the WW libs merge...")
@@ -41,9 +39,11 @@
 #include "nvdxtlib.h"
 #include "TARGA.h"
 #include "tgatodxt.h"
-#include "wwdebug.h"
+#include "WWDebug/wwdebug.h"
 #include <io.h>
 #include	<stdlib.h>
+
+#include <Utility/algorithm_adapter.h>
 
 // Singletons.
 TGAToDXTClass _TGAToDXTConverter;
@@ -102,10 +102,10 @@ TGAToDXTClass::ErrorCode TGAToDXTClass::Convert (const char *inputpathname, cons
 		// 2. Dimensions >= 4 (DDS block size is 4x4).
 		// 3. Aspect ratio <= 1:8 (some H/W will not render textures above this ratio).
 		// 4. Dimensions must be power of 2 (see below).
-		validbitdepth = ((targa.Header.PixelDepth == 24) || (targa.Header.PixelDepth == 32)
-							|| ( (targa.Header.PixelDepth == 8) && (targa.Header.ColorMapType != 1) ) );
+		validbitdepth = ((targa.Header.PixelDepth == 24) || (targa.Header.PixelDepth == 32) ||
+							( (targa.Header.PixelDepth == 8) && (targa.Header.ColorMapType != 1) ) );
 		validsize	  = (targa.Header.Width >= 4) && (targa.Header.Height >= 4);
-		validaspect	  = ((float) MAX (targa.Header.Width, targa.Header.Height)) / ((float) MIN (targa.Header.Width, targa.Header.Height)) <= 8.0f;
+		validaspect	  = ((float) std::max(targa.Header.Height, targa.Header.Width)) / ((float) std::min(targa.Header.Height, targa.Header.Width)) <= 8.0f;
 
 		if (validbitdepth && validsize && validaspect) {
 
@@ -251,7 +251,7 @@ void WriteDTXnFile (DWORD datacount, void *data)
 		unsigned			newbuffersize;
 		unsigned char *newbuffer;
 
-		newbuffersize = MAX (_TGAToDXTConverter.BufferSize * 2, _TGAToDXTConverter.BufferCount + datacount);
+		newbuffersize = std::max(_TGAToDXTConverter.BufferCount + datacount, _TGAToDXTConverter.BufferSize * 2);
 		newbuffer	  = new unsigned char [newbuffersize];
 		WWASSERT (newbuffer != nullptr);
 		memcpy (newbuffer, _TGAToDXTConverter.Buffer, _TGAToDXTConverter.BufferCount);
