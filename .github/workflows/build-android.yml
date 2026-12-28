@@ -28,10 +28,10 @@ jobs:
       - name: Free disk space
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/node_modules /opt/hostedtoolcache/CodeQL
 
-      - name: Install host tools (meson, glslang for DXVK)
+      - name: Install host tools (meson, glslang for DXVK, autoconf-archive for icu)
         run: |
           sudo apt-get update
-          sudo apt-get install -y meson ninja-build glslang-tools nasm
+          sudo apt-get install -y meson ninja-build glslang-tools nasm autoconf-archive autoconf automake libtool
 
       - name: Install NDK r27 LTS
         run: yes | "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" >/dev/null

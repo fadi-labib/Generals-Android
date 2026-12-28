@@ -36,10 +36,10 @@ jobs:
       - name: Free disk space
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/node_modules /opt/hostedtoolcache/CodeQL
 
-      - name: Install host tools (meson, glslang for DXVK shader compile)
+      - name: Install host tools (meson, glslang for DXVK shader compile, autoconf-archive for icu)
         run: |
           sudo apt-get update
-          sudo apt-get install -y meson ninja-build glslang-tools nasm
+          sudo apt-get install -y meson ninja-build glslang-tools nasm autoconf-archive autoconf automake libtool
 
       - uses: actions/setup-java@v4
         with:
