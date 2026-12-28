@@ -457,7 +457,6 @@
                 "SAGE_GFX_WEBGL2": "ON"
             },
             "description": "Build Zero Hour for browsers with WebAssembly and WebGL2 (OpenGL ES 3.0)."
->>>>>>> generalsx/main
         }
     ],
     "buildPresets": [
