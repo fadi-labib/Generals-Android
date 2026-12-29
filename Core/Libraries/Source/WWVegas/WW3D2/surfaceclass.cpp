@@ -32,19 +32,6 @@
  *                                                                                             *
  *                    $Revision:: 25                                                          $*
  *                                                                                             *
- *---------------------------------------------------------------------------------------------*
- * Functions:                                                                                  *
- *   SurfaceClass::Clear -- Clears a surface to 0                                              *
- *   SurfaceClass::Copy -- Copies a region from one surface to another of the same format      *
- *   SurfaceClass::FindBBAlpha -- Finds the bounding box of non zero pixels in the region (x0, *
- *   SurfaceClass::Is_Transparent_Column -- Tests to see if the column is transparent or not   *
- *   SurfaceClass::Copy -- Copies from a byte array to the surface                             *
- *   SurfaceClass::CreateCopy -- Creates a byte array copy of the surface                      *
- *   SurfaceClass::DrawHLine -- draws a horizontal line                                        *
- *   SurfaceClass::DrawPixel -- draws a pixel                                                  *
- *   SurfaceClass::Copy -- Copies a block of system ram to the surface                         *
- *   SurfaceClass::Hue_Shift -- changes the hue of the surface                                 *
- *   SurfaceClass::Is_Monochrome -- Checks if surface is monochrome or not                     *
  * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - */
 
 // GeneralsX @build fbraz 11/02/2026 BenderAI - Linux portability: uintptr_t for 64-bit safe pointer arithmetic
@@ -53,10 +40,12 @@
 #include "surfaceclass.h"
 #include "formconv.h"
 #include "dx8wrapper.h"
-#include "vector2i.h"
+#include "WWMath/vector2i.h"
 #include "colorspace.h"
-#include "bound.h"
 #include <d3dx8.h>
+#include <Utility/algorithm_adapter.h>
+
+#include <Utility/algorithm_adapter.h>
 
 void Convert_Pixel(Vector3 &rgb, const SurfaceClass::SurfaceDescription &sd, const unsigned char * pixel)
 {
@@ -200,6 +189,11 @@ SurfaceClass::~SurfaceClass()
 
 void SurfaceClass::Get_Description(SurfaceDescription &surface_desc)
 {
+	::ZeroMemory(&surface_desc, sizeof(SurfaceDescription));
+	if (D3DSurface == nullptr)
+	{
+		return;
+	}
 	D3DSURFACE_DESC d3d_desc;
 	::ZeroMemory(&d3d_desc, sizeof(D3DSURFACE_DESC));
 	DX8_ErrorCode(D3DSurface->GetDesc(&d3d_desc));
@@ -245,21 +239,6 @@ void SurfaceClass::Unlock()
 	DX8_ErrorCode(D3DSurface->UnlockRect());
 }
 
-/***********************************************************************************************
- * SurfaceClass::Clear -- Clears a surface to 0                                                *
- *                                                                                             *
- *                                                                                             *
- *                                                                                             *
- *                                                                                             *
- * INPUT:                                                                                      *
- *                                                                                             *
- * OUTPUT:                                                                                     *
- *                                                                                             *
- * WARNINGS:                                                                                   *
- *                                                                                             *
- * HISTORY:                                                                                    *
- *   2/13/2001  hy : Created.                                                                  *
- *=============================================================================================*/
 void SurfaceClass::Clear()
 {
 	SurfaceDescription sd;
@@ -284,21 +263,6 @@ void SurfaceClass::Clear()
 }
 
 
-/***********************************************************************************************
- * SurfaceClass::Copy -- Copies from a byte array to the surface                               *
- *                                                                                             *
- *                                                                                             *
- *                                                                                             *
- *                                                                                             *
- * INPUT:                                                                                      *
- *                                                                                             *
- * OUTPUT:                                                                                     *
- *                                                                                             *
- * WARNINGS:                                                                                   *
- *                                                                                             *
- * HISTORY:                                                                                    *
- *   3/15/2001  hy : Created.                                                                  *
- *=============================================================================================*/
 void SurfaceClass::Copy(const unsigned char *other)
 {
 	SurfaceDescription sd;
@@ -323,21 +287,6 @@ void SurfaceClass::Copy(const unsigned char *other)
 }
 
 
-/***********************************************************************************************
- * SurfaceClass::Copy -- Copies a block of system ram to the surface                           *
- *                                                                                             *
- *                                                                                             *
- *                                                                                             *
- *                                                                                             *
- * INPUT:                                                                                      *
- *                                                                                             *
- * OUTPUT:                                                                                     *
- *                                                                                             *
- * WARNINGS:                                                                                   *
- *                                                                                             *
- * HISTORY:                                                                                    *
- *   5/2/2001   hy : Created.                                                                  *
- *=============================================================================================*/
 void SurfaceClass::Copy(const Vector2i &min, const Vector2i &max, const unsigned char *other)
 {
 	SurfaceDescription sd;
@@ -368,21 +317,6 @@ void SurfaceClass::Copy(const Vector2i &min, const Vector2i &max, const unsigned
 }
 
 
-/***********************************************************************************************
- * SurfaceClass::CreateCopy -- Creates a byte array copy of the surface                        *
- *                                                                                             *
- *                                                                                             *
- *                                                                                             *
- *                                                                                             *
- * INPUT:                                                                                      *
- *                                                                                             *
- * OUTPUT:                                                                                     *
- *                                                                                             *
- * WARNINGS:                                                                                   *
- *                                                                                             *
- * HISTORY:                                                                                    *
- *   3/16/2001  hy : Created.                                                                  *
- *=============================================================================================*/
 unsigned char *SurfaceClass::CreateCopy(int *width,int *height,int*size,bool flip)
 {
 	SurfaceDescription sd;
@@ -421,21 +355,6 @@ unsigned char *SurfaceClass::CreateCopy(int *width,int *height,int*size,bool fli
 }
 
 
-/***********************************************************************************************
- * SurfaceClass::Copy -- Copies a region from one surface to another                           *
- *                                                                                             *
- *                                                                                             *
- *                                                                                             *
- *                                                                                             *
- * INPUT:                                                                                      *
- *                                                                                             *
- * OUTPUT:                                                                                     *
- *                                                                                             *
- * WARNINGS:                                                                                   *
- *                                                                                             *
- * HISTORY:                                                                                    *
- *   2/13/2001  hy : Created.                                                                  *
- *=============================================================================================*/
 void SurfaceClass::Copy(
 	unsigned int dstx, unsigned int dsty,
 	unsigned int srcx, unsigned int srcy,
@@ -481,21 +400,6 @@ void SurfaceClass::Copy(
 	}
 }
 
-/***********************************************************************************************
- * SurfaceClass::Copy -- Copies a region from one surface to another                           *
- *                                                                                             *
- *                                                                                             *
- *                                                                                             *
- *                                                                                             *
- * INPUT:                                                                                      *
- *                                                                                             *
- * OUTPUT:                                                                                     *
- *                                                                                             *
- * WARNINGS:                                                                                   *
- *                                                                                             *
- * HISTORY:                                                                                    *
- *   2/13/2001  hy : Created.                                                                  *
- *=============================================================================================*/
 void SurfaceClass::Stretch_Copy(
 	unsigned int dstx, unsigned int dsty, unsigned int dstwidth, unsigned int dstheight,
 	unsigned int srcx, unsigned int srcy, unsigned int srcwidth, unsigned int srcheight,
@@ -522,21 +426,7 @@ void SurfaceClass::Stretch_Copy(
 	DX8_ErrorCode(D3DXLoadSurfaceFromSurface(D3DSurface,nullptr,&dest,other->D3DSurface,nullptr,&src,D3DX_FILTER_TRIANGLE ,0));
 }
 
-/***********************************************************************************************
- * SurfaceClass::FindBB -- Finds the bounding box of non zero pixels in the region             *
- *                                                                                             *
- *                                                                                             *
- *                                                                                             *
- *                                                                                             *
- * INPUT:                                                                                      *
- *                                                                                             *
- * OUTPUT:                                                                                     *
- *                                                                                             *
- * WARNINGS:                                                                                   *
- *                                                                                             *
- * HISTORY:                                                                                    *
- *   2/13/2001  hy : Created.                                                                  *
- *=============================================================================================*/
+// Finds the bounding box of non zero pixels in the region.
 void SurfaceClass::FindBB(Vector2i *min,Vector2i*max)
 {
 	SurfaceDescription sd;
@@ -578,15 +468,14 @@ void SurfaceClass::FindBB(Vector2i *min,Vector2i*max)
 		for (x = min->I; x < max->I; x++) {
 
 			// HY - this is not endian safe
-			// GeneralsX @build fbraz 11/02/2026 BenderAI - 64-bit safe pointer arithmetic
 			unsigned char *alpha=(unsigned char*) ((uintptr_t)lock_rect.pBits+(y-min->J)*lock_rect.Pitch+(x-min->I)*size);
 			unsigned char myalpha=alpha[size-1];
 			myalpha=(myalpha>>(8-alphabits)) & mask;
 			if (myalpha) {
-				realmin.I = MIN(realmin.I, x);
-				realmax.I = MAX(realmax.I, x);
-				realmin.J = MIN(realmin.J, y);
-				realmax.J = MAX(realmax.J, y);
+				realmin.I = std::min(x, realmin.I);
+				realmax.I = std::max(x, realmax.I);
+				realmin.J = std::min(y, realmin.J);
+				realmax.J = std::max(y, realmax.J);
 			}
 		}
 	}
@@ -598,21 +487,6 @@ void SurfaceClass::FindBB(Vector2i *min,Vector2i*max)
 }
 
 
-/***********************************************************************************************
- * SurfaceClass::Is_Transparent_Column -- Tests to see if the column is transparent or not     *
- *                                                                                             *
- *                                                                                             *
- *                                                                                             *
- *                                                                                             *
- * INPUT:                                                                                      *
- *                                                                                             *
- * OUTPUT:                                                                                     *
- *                                                                                             *
- * WARNINGS:                                                                                   *
- *                                                                                             *
- * HISTORY:                                                                                    *
- *   2/13/2001  hy : Created.                                                                  *
- *=============================================================================================*/
 bool SurfaceClass::Is_Transparent_Column(unsigned int column)
 {
 	SurfaceDescription sd;
@@ -653,7 +527,6 @@ bool SurfaceClass::Is_Transparent_Column(unsigned int column)
 	for (y = 0; y < (int) sd.Height; y++)
 	{
 		// HY - this is not endian safe
-		// GeneralsX @build fbraz 11/02/2026 BenderAI - 64-bit safe pointer arithmetic
 		unsigned char *alpha=(unsigned char*) ((uintptr_t)lock_rect.pBits+y*lock_rect.Pitch);
 		unsigned char myalpha=alpha[size-1];
 		myalpha=(myalpha>>(8-alphabits)) & mask;
@@ -667,22 +540,7 @@ bool SurfaceClass::Is_Transparent_Column(unsigned int column)
 	return true;
 }
 
-/***********************************************************************************************
- * SurfaceClass::Get_Pixel -- Returns the pixel's RGB valus to the caller                      *
- *                                                                                             *
- *                                                                                             *
- *                                                                                             *
- *                                                                                             *
- * INPUT:                                                                                      *
- *                                                                                             *
- * OUTPUT:                                                                                     *
- *                                                                                             *
- * WARNINGS:                                                                                   *
- *                                                                                             *
- * HISTORY:                                                                                    *
- *   2/13/2001  hy : Created.                                                                  *
- *   1/10/2025  TheSuperHackers : Added bits and pitch to argument list for better performance *
- *=============================================================================================*/
+// TheSuperHackers @performance Added bits and pitch to the argument list.
 void SurfaceClass::Get_Pixel(Vector3 &rgb, int x, int y, LockedSurfacePtr pBits, int pitch)
 {
 	SurfaceDescription sd;
@@ -693,21 +551,6 @@ void SurfaceClass::Get_Pixel(Vector3 &rgb, int x, int y, LockedSurfacePtr pBits,
 	Convert_Pixel(rgb,sd,dst);
 }
 
-/***********************************************************************************************
- * SurfaceClass::Attach -- Attaches a surface pointer to the object, releasing the current ptr.*
- *                                                                                             *
- *                                                                                             *
- *                                                                                             *
- *                                                                                             *
- * INPUT:                                                                                      *
- *                                                                                             *
- * OUTPUT:                                                                                     *
- *                                                                                             *
- * WARNINGS:                                                                                   *
- *                                                                                             *
- * HISTORY:                                                                                    *
- *   3/27/2001  pds : Created.                                                                 *
- *=============================================================================================*/
 void SurfaceClass::Attach (IDirect3DSurface8 *surface)
 {
 	Detach ();
@@ -722,21 +565,7 @@ void SurfaceClass::Attach (IDirect3DSurface8 *surface)
 }
 
 
-/***********************************************************************************************
- * SurfaceClass::Detach -- Releases the reference on the internal surface ptr, and NULLs it.	 .*
- *                                                                                             *
- *                                                                                             *
- *                                                                                             *
- *                                                                                             *
- * INPUT:                                                                                      *
- *                                                                                             *
- * OUTPUT:                                                                                     *
- *                                                                                             *
- * WARNINGS:                                                                                   *
- *                                                                                             *
- * HISTORY:                                                                                    *
- *   3/27/2001  pds : Created.                                                                 *
- *=============================================================================================*/
+// Releases the reference on the internal surface ptr, and NULLs it.
 void SurfaceClass::Detach ()
 {
 	//
@@ -750,21 +579,7 @@ void SurfaceClass::Detach ()
 }
 
 
-/***********************************************************************************************
- * SurfaceClass::DrawPixel -- draws a pixel                                                    *
- *                                                                                             *
- *                                                                                             *
- *                                                                                             *
- *                                                                                             *
- * INPUT:                                                                                      *
- *                                                                                             *
- * OUTPUT:                                                                                     *
- *                                                                                             *
- * WARNINGS:                                                                                   *
- *                                                                                             *
- * HISTORY:                                                                                    *
- *   1/10/2025  TheSuperHackers : Added bits and pitch to argument list for better performance *
- *=============================================================================================*/
+// TheSuperHackers @performance Added bits and pitch to the argument list.
 void SurfaceClass::Draw_Pixel(const unsigned int x, const unsigned int y, unsigned int color,
 	unsigned int bytesPerPixel, LockedSurfacePtr pBits, int pitch)
 {
@@ -774,22 +589,7 @@ void SurfaceClass::Draw_Pixel(const unsigned int x, const unsigned int y, unsign
 
 
 
-/***********************************************************************************************
- * SurfaceClass::DrawHLine -- draws a horizontal line                                          *
- *                                                                                             *
- *                                                                                             *
- *                                                                                             *
- *                                                                                             *
- * INPUT:                                                                                      *
- *                                                                                             *
- * OUTPUT:                                                                                     *
- *                                                                                             *
- * WARNINGS:                                                                                   *
- *                                                                                             *
- * HISTORY:                                                                                    *
- *   4/9/2001   hy : Created.                                                                  *
- *   1/10/2025  TheSuperHackers : Added bits and pitch to argument list for better performance *
- *=============================================================================================*/
+// TheSuperHackers @performance Added bits and pitch to the argument list.
 void SurfaceClass::Draw_H_Line(const unsigned int y, const unsigned int x1, const unsigned int x2,
 	unsigned int color, unsigned int bytesPerPixel, LockedSurfacePtr pBits, int pitch)
 {
@@ -803,21 +603,6 @@ void SurfaceClass::Draw_H_Line(const unsigned int y, const unsigned int x1, cons
 }
 
 
-/***********************************************************************************************
- * SurfaceClass::Is_Monochrome -- Checks if surface is monochrome or not                       *
- *                                                                                             *
- *                                                                                             *
- *                                                                                             *
- *                                                                                             *
- * INPUT:                                                                                      *
- *                                                                                             *
- * OUTPUT:                                                                                     *
- *                                                                                             *
- * WARNINGS:                                                                                   *
- *                                                                                             *
- * HISTORY:                                                                                    *
- *   7/5/2001   hy : Created.                                                                  *
- *=============================================================================================*/
 bool SurfaceClass::Is_Monochrome()
 {
 	unsigned int x,y;
@@ -893,21 +678,6 @@ bool SurfaceClass::Is_Monochrome()
 	return true;
 }
 
-/***********************************************************************************************
- * SurfaceClass::Hue_Shift -- changes the hue of the surface                                   *
- *                                                                                             *
- *                                                                                             *
- *                                                                                             *
- *                                                                                             *
- * INPUT:                                                                                      *
- *                                                                                             *
- * OUTPUT:                                                                                     *
- *                                                                                             *
- * WARNINGS:                                                                                   *
- *                                                                                             *
- * HISTORY:                                                                                    *
- *   7/3/2001   hy : Created.                                                                  *
- *=============================================================================================*/
 void SurfaceClass::Hue_Shift(const Vector3 &hsv_shift)
 {
 	unsigned int x,y;
@@ -926,9 +696,9 @@ void SurfaceClass::Hue_Shift(const Vector3 &hsv_shift)
 		{
 			Convert_Pixel(rgb,sd,&bits[x*size]);
 			Recolor(rgb,hsv_shift);
-			rgb.X=Bound(rgb.X,0.0f,1.0f);
-			rgb.Y=Bound(rgb.Y,0.0f,1.0f);
-			rgb.Z=Bound(rgb.Z,0.0f,1.0f);
+			rgb.X=std::clamp(rgb.X,0.0f,1.0f);
+			rgb.Y=std::clamp(rgb.Y,0.0f,1.0f);
+			rgb.Z=std::clamp(rgb.Z,0.0f,1.0f);
 			Convert_Pixel(&bits[x*size],sd,rgb);
 		}
 		bits+=pitch;

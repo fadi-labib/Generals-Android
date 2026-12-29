@@ -1,24 +1,46 @@
 set(GS_OPENSSL FALSE)
 set(GAMESPY_SERVER_NAME "server.cnc-online.net")
 
+if(WIN32 AND NOT DEFINED gamespy_SHARED_LIBS)
+    # GeneralsX @feature fbraz 26/11/2026 Windows DLLs do not auto-export data globals (gcd_gamename, gcd_secret_key);
+    # keep GameSpy static on WIN32 even when SDL3_image sets BUILD_SHARED_LIBS=ON in cache.
+    set(gamespy_SHARED_LIBS OFF CACHE BOOL "Build GameSpy as a static library on Windows" FORCE)
+endif()
+
 FetchContent_Declare(
     gamespy
-    GIT_REPOSITORY https://github.com/TheAssemblyArmada/GamespySDK.git
-    GIT_TAG        07e3d15c500415abc281efb74322ab6d9c857eb8
+    GIT_REPOSITORY https://github.com/TheSuperHackers/GamespySDK.git
+    GIT_TAG        b1b77d8f1f30d289b4b4910d305a377f706a0bf7
 )
 
-FetchContent_MakeAvailable(gamespy)
+if(SAGE_USE_GAMESPY)
+    FetchContent_MakeAvailable(gamespy)
 
-# GeneralsX @build FadiLabib 06/07/2026 Android's bionic libc has no pthread_cancel.
-# gamespy compiles the Linux thread backend (common/linux/gsthreadlinux.c) on Android, and
-# its only user of pthread_cancel is gsiCancelThread() — a best-effort forced cancel at
-# shutdown that merely logs a warning if the call fails. Rather than patch the fetched
-# upstream sources (not ours to edit), neutralize the call on Android by expanding it to a
-# nonzero (error) result: the existing "Failed to cancel thread" path is taken and the
-# worker thread is left to exit on its own. Scoped to the gscommon target on Android only,
-# so no other platform's gamespy build changes.
-if(ANDROID AND TARGET gscommon)
-    # Passed as a raw compile option (not target_compile_definitions) because CMake silently
-    # drops function-like macros — with parameters — from COMPILE_DEFINITIONS.
-    target_compile_options(gscommon PRIVATE "-Dpthread_cancel(thread)=(1)")
+    # The SDK passes GSI_WINSOCK2 to consumers, so the GameSpy headers include winsock2.h.
+    # The game code does not define WIN32_LEAN_AND_MEAN, so windows.h already includes winsock.h,
+    # and winsock2.h then redefines every socket type. GS_WINSOCK2 OFF would build the SDK itself with winsock1.
+    # TheSuperHackers @todo Define WIN32_LEAN_AND_MEAN for the whole project, then remove this block.
+    get_target_property(GAMESPY_INTERFACE_DEFINITIONS gamespy INTERFACE_COMPILE_DEFINITIONS)
+    if(GAMESPY_INTERFACE_DEFINITIONS)
+        list(REMOVE_ITEM GAMESPY_INTERFACE_DEFINITIONS GSI_WINSOCK2)
+        set_target_properties(gamespy PROPERTIES INTERFACE_COMPILE_DEFINITIONS "${GAMESPY_INTERFACE_DEFINITIONS}")
+    endif()
+
+    # GeneralsX @build FadiLabib 06/07/2026 Android's bionic libc has no pthread_cancel.
+    # Scope the macro workaround to gscommon on Android only.
+    if(ANDROID AND TARGET gscommon)
+        target_compile_options(gscommon PRIVATE "-Dpthread_cancel(thread)=(1)")
+    endif()
+else()
+    # GeneralsX @build Codex 04/08/2026 Preserve shared data declarations without linking unsupported browser sockets.
+    FetchContent_GetProperties(gamespy)
+    if(NOT gamespy_POPULATED)
+        FetchContent_Populate(gamespy)
+    endif()
+    add_library(gamespy_disabled INTERFACE)
+    target_include_directories(gamespy_disabled INTERFACE
+        ${gamespy_SOURCE_DIR}/include
+        ${gamespy_SOURCE_DIR}/include/gamespy
+    )
+    add_library(gamespy::gamespy ALIAS gamespy_disabled)
 endif()

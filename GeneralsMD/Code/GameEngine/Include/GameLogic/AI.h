@@ -28,13 +28,14 @@
 
 #pragma once
 
+#include "Common/SimulationValue.h"
+
 #include "Common/Snapshot.h"
 #include "Common/SubsystemInterface.h"
 #include "Common/GameMemory.h"
 #include "Common/GameType.h"
 #include "GameLogic/Damage.h"
 #include "Common/STLTypedefs.h"
-#include "ref_ptr.h"
 
 class AIGroup;
 class AttackPriorityInfo;
@@ -155,7 +156,7 @@ public:
 	Real m_teamSeconds;					// Try to build a team every N seconds.
 	Int m_resourcesWealthy;		// How many resources to be wealthy.
 	Int m_resourcesPoor;			// How few resources to be poor.
-	UnsignedInt m_forceIdleFramesCount;	// How many frames does a unit need to be Idle before it can begin looking for enemies?
+	SimulationFrameValue<UnsignedInt> m_forceIdleFramesCount;	// How many frames does a unit need to be Idle before it can begin looking for enemies?
 	Real m_structuresWealthyMod; // Factor to multiply m_structurFrames by if we are wealthy.
 	Real m_teamWealthyMod;		// Factor to multiply m_teamFrames by if we are wealthy.
 	Real m_structuresPoorMod; // Factor to multiply m_structureFrames by if we are poor.
@@ -165,9 +166,9 @@ public:
 	Real m_guardOuterModifierAI;	// Multiply the AI unit's vision by this much == guard outer circle.
 	Real m_guardInnerModifierHuman;	// Multiply the human unit's vision by this much == guard inner circle
 	Real m_guardOuterModifierHuman;	// Multiply the human unit's vision by this much == guard outer circle
-	UnsignedInt m_guardChaseUnitFrames;		// Number of frames for which a unit should
-	UnsignedInt m_guardEnemyScanRate;		// rate to scan for enemies while guarding
-	UnsignedInt m_guardEnemyReturnScanRate;		// rate to scan for enemies while guarding but returning
+	SimulationFrameValue<UnsignedInt> m_guardChaseUnitFrames;		// Number of frames for which a unit should
+	SimulationFrameValue<UnsignedInt> m_guardEnemyScanRate;		// rate to scan for enemies while guarding
+	SimulationFrameValue<UnsignedInt> m_guardEnemyReturnScanRate;		// rate to scan for enemies while guarding but returning
 
 	Real m_wallHeight;				// Height of special wall units can walk on top of.
 
@@ -553,7 +554,7 @@ public:
 	void aiFollowExitProductionPath( std::vector<Coord3D>* path, Object *ignoreObject, CommandSourceType cmdSource )
 	{
 		AICommandParms parms(AICMD_FOLLOW_EXITPRODUCTION_PATH, cmdSource);
-		stl::move_or_swap(parms.m_coords, *path);
+		MOVE_TO(parms.m_coords) = std::move(*path);
 		parms.m_obj = ignoreObject;
 		aiDoCommand(&parms);
 	}
@@ -561,7 +562,7 @@ public:
 	void aiFollowPath( std::vector<Coord3D>* path, Object *ignoreObject, CommandSourceType cmdSource )
 	{
 		AICommandParms parms(AICMD_FOLLOW_PATH, cmdSource);
-		stl::move_or_swap(parms.m_coords, *path);
+		MOVE_TO(parms.m_coords) = std::move(*path);
 		parms.m_obj = ignoreObject;
 		aiDoCommand(&parms);
 	}

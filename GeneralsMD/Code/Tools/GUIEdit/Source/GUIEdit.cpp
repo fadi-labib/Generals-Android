@@ -47,6 +47,7 @@
 #include <stdlib.h>
 #include <windows.h>
 #include <commctrl.h>
+#include <commdlg.h>
 
 // USER INCLUDES //////////////////////////////////////////////////////////////
 #include "Common/Debug.h"
@@ -83,7 +84,7 @@
 #include "Win32Device/GameClient/Win32Mouse.h"
 #include "Win32Device/GameClient/Win32DIKeyboard.h"
 #include "Win32Device/Common/Win32LocalFileSystem.h"
-#include "Win32Device/Common/Win32BIGFileSystem.h"
+#include "Common/BIGFileSystem.h"
 
 #include "resource.h"
 #include "WinMain.h"
@@ -94,6 +95,7 @@
 #include "GUIEditDisplay.h"
 #include "DialogProc.h"
 #include "LayoutScheme.h"
+#include <algorithm>
 
 ///////////////////////////////////////////////////////////////////////////////
 // DEFINES ////////////////////////////////////////////////////////////////////
@@ -254,10 +256,10 @@ void GUIEdit::setSaveFile( const char *fullPathAndFilename )
 	strlcpy(m_savePathAndFilename, fullPathAndFilename, ARRAY_SIZE(m_savePathAndFilename));
 
 	//
-	// copy everything after the last '\' from the full path, this will
-	// be just the filename with extension
+	// copy everything after the last path separator from the full path,
+	// this will be just the filename with extension
 	//
-	ptr = strrchr( fullPathAndFilename, '\\' ) + 1;
+	ptr = getFileName( fullPathAndFilename );
 	strlcpy(m_saveFilename, ptr, ARRAY_SIZE(m_saveFilename));
 
 }
@@ -322,37 +324,11 @@ WindowSelectionEntry *GUIEdit::findSelectionEntry( GameWindow *window )
 //=============================================================================
 void GUIEdit::normalizeRegion( IRegion2D *region )
 {
-	ICoord2D temp;
-
 	if( region->hi.x < region->lo.x )
-	{
+		std::swap( region->hi.x, region->lo.x );
 
-		if( region->hi.y < region->lo.y )
-		{
-
-			temp = region->hi;
-			region->hi = region->lo;
-			region->lo = temp;
-
-		}
-		else
-		{
-
-			temp = region->hi;
-			region->hi.x = region->lo.x;
-			region->lo.x = temp.x;
-
-		}
-
-	}
-	else if( region->hi.y < region->lo.y )
-	{
-
-		temp = region->hi;
-		region->hi.y = region->lo.y;
-		region->lo.y = temp.y;
-
-	}
+	if( region->hi.y < region->lo.y )
+		std::swap( region->hi.y, region->lo.y );
 
 }
 
@@ -483,7 +459,7 @@ void GUIEdit::init()
 	// create file system
 	TheFileSystem = new FileSystem;
 	TheLocalFileSystem = new Win32LocalFileSystem;
-	TheArchiveFileSystem = new Win32BIGFileSystem;
+	TheArchiveFileSystem = new BIGFileSystem;
 	TheFileSystem->init();
 
 	//---------------------------------------------------------------------------
@@ -508,8 +484,8 @@ void GUIEdit::init()
 	// Game engine specific initializations -------------------------------------
 	//---------------------------------------------------------------------------
 
-	// create the global data
-	TheWritableGlobalData = new GlobalData;
+	// GlobalData is created by CommandLine::parseCommandLineForStartup().
+	DEBUG_ASSERTCRASH(TheWritableGlobalData, ("TheWritableGlobalData expected to be created"));
 	TheWritableGlobalData->init();
 
 	// TheSuperHackers @info global language relies on global data being initialized

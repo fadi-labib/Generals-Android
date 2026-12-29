@@ -38,6 +38,9 @@
 #include "Common/PlayerList.h"
 #include "Common/RandomValue.h"
 #include "Common/Recorder.h"
+#include "Common/PlayerTemplate.h"
+#include "GameClient/CampaignManager.h"
+#include "GameClient/ChallengeGenerals.h"
 #include "GameClient/GUICallbacks.h"
 #include "GameClient/WindowLayout.h"
 #include "GameClient/GameWindowManager.h"
@@ -78,6 +81,8 @@ static NameKeyType buttonRestart = NAMEKEY_INVALID;
 static NameKeyType buttonReturn = NAMEKEY_INVALID;
 static NameKeyType buttonOptions = NAMEKEY_INVALID;
 static NameKeyType buttonSaveLoad = NAMEKEY_INVALID;
+
+extern SkirmishGameInfo *TheChallengeGameInfo;
 
 static void initGadgetsFullQuit()
 {
@@ -172,13 +177,25 @@ static void restartMissionMenu()
 	// destroy the quit menu
 	destroyQuitMenu();
 
-	Int gameMode = TheGameLogic->getGameMode();
+	GameMode gameMode = TheGameLogic->getGameMode();
+	// GeneralsX @feature Captain97r 12/12/2026 Restart a loaded mission or skirmish at its original simulation rate.
+	const Int simulationRate = getSimulationRate();
 	AsciiString mapName = TheGlobalData->m_mapName;
 
 	// TheSuperHackers @bugfix Caball009 07/02/2026 Reuse the previous seed value for the new skirmish match to prevent mismatches.
 	// Campaign, challenge, and skirmish single-player scenarios all use GAME_SINGLE_PLAYER and are expected to use 0 as seed value.
-	DEBUG_ASSERTCRASH((TheSkirmishGameInfo != nullptr) == (gameMode == GAME_SKIRMISH), ("Unexpected game mode on map / mission restart"));
-	const Int seed = TheSkirmishGameInfo ? TheSkirmishGameInfo->getSeed() : 0;
+	SkirmishGameInfo* restartInfo = nullptr;
+	Int seed = 0;
+	if (gameMode == GAME_SKIRMISH)
+	{
+		restartInfo = TheSkirmishGameInfo;
+		DEBUG_ASSERTCRASH(restartInfo != nullptr, ("Missing game info on skirmish restart"));
+		seed = restartInfo ? restartInfo->getSeed() : 0;
+	}
+	else if (gameMode == GAME_SINGLE_PLAYER && TheGameInfo == TheChallengeGameInfo)
+	{
+		restartInfo = TheChallengeGameInfo;
+	}
 
 	//
 	// if the map name was from a save game it will have "Save/" at the front of it,
@@ -201,20 +218,51 @@ static void restartMissionMenu()
 	TheGameLogic->clearGameData(FALSE);
 	TheGameEngine->setQuitting(FALSE);
 
+	// GeneralsX @bugfix fbraz3 02/11/2026 Re-initialize TheChallengeGameInfo on mission restart in General's Challenge (#328, #390)
+	if (TheCampaignManager && TheCampaignManager->getCurrentCampaign() && TheCampaignManager->getCurrentCampaign()->isChallengeCampaign())
+	{
+		if (!TheChallengeGameInfo)
+		{
+			TheChallengeGameInfo = NEW SkirmishGameInfo;
+		}
+		TheChallengeGameInfo->init();
+		TheChallengeGameInfo->clearSlotList();
+		TheChallengeGameInfo->reset();
+		TheChallengeGameInfo->enterGame();
+		TheChallengeGameInfo->setMap(mapName);
+
+		Int templateNum = TheChallengeGenerals ? TheChallengeGenerals->getCurrentPlayerTemplateNum() : 0;
+		const PlayerTemplate *playerTemplate = ThePlayerTemplateStore->getNthPlayerTemplate(templateNum);
+		GameSlot slot;
+		slot.setState(SLOT_PLAYER, playerTemplate ? playerTemplate->getDisplayName() : UnicodeString::TheEmptyString);
+		slot.setPlayerTemplate(templateNum);
+		TheChallengeGameInfo->setSlot(0, slot);
+	}
+
 	if (replayFile.isNotEmpty())
 	{
 		TheRecorder->playbackFile(replayFile);
 	}
 	else
 	{
+		// clearGameData resets the one-shot override, so queue it only after that reset.
+		if (gameMode == GAME_SINGLE_PLAYER || gameMode == GAME_SKIRMISH)
+			TheGameState->queueOfflineSimulationRate(simulationRate);
+
+		// Restore the original setup before the recorder writes the replay header in response to MSG_NEW_GAME.
+		if (restartInfo)
+		{
+			restartInfo->restoreOriginalSetup();
+		}
+
 		// send a message to the logic for a new game
 		TheWritableGlobalData->m_pendingFile = mapName;
 		GameMessage *msg = TheMessageStream->appendMessage( GameMessage::MSG_NEW_GAME );
-		msg->appendIntegerArgument(gameMode);
+		msg->appendIntegerArgument((Int)gameMode);
 		msg->appendIntegerArgument(diff);
 		msg->appendIntegerArgument(rankPointsStartedWith);
 		msg->appendIntegerArgument(fps);
-		DEBUG_LOG(("Restarting game mode %d, Diff=%d, RankPoints=%d", gameMode,
+		DEBUG_LOG(("Restarting game mode %d, Diff=%d, RankPoints=%d", (Int)gameMode,
 																																		TheScriptEngine->getGlobalDifficulty(),
 																																		rankPointsStartedWith)
 							);
@@ -253,13 +301,13 @@ void HideQuitMenu()
 
 Bool canOpenQuitMenu()
 {
-	return (TheGameEngine != nullptr && TheGameEngine->isActive() 
-		&& TheGameLogic != nullptr
-		&& (!TheInGameUI || !TheInGameUI->isQuitMenuVisible()) 
-		&& !TheGameLogic->isLoadingMap() 
-		&& !TheGameLogic->isLoadingSave() 
-		&& !TheGameLogic->isIntroMoviePlaying() 
-		&& (TheScriptEngine == nullptr || !TheScriptEngine->isGameEnding()));
+	return (TheGameEngine != nullptr && TheGameEngine->isActive() &&
+		TheGameLogic != nullptr &&
+		(!TheInGameUI || !TheInGameUI->isQuitMenuVisible()) &&
+		!TheGameLogic->isLoadingMap() &&
+		!TheGameLogic->isLoadingSave() &&
+		!TheGameLogic->isIntroMoviePlaying() &&
+		(TheScriptEngine == nullptr || !TheScriptEngine->isGameEnding()));
 }
 
 //-------------------------------------------------------------------------------------------------
@@ -280,7 +328,7 @@ void ToggleQuitMenu()
 	// BGC- this is kind of hackish, but its the safest way to do it I think.
 	// Basically we're seeing if either the save/load window or the options window is up
 	// and if one of them is, we quit out of them rather than toggle the quit menu.
-	if (TheShell->getOptionsLayout(FALSE) != FALSE) {
+	if (TheShell->getOptionsLayout(FALSE) != nullptr) {
 		WindowLayout *optLayout = TheShell->getOptionsLayout(FALSE);
 		GameWindow *optionsParent = optLayout->getFirstWindow();
 		DEBUG_ASSERTCRASH(optionsParent != nullptr, ("Not able to get the options layout parent window"));

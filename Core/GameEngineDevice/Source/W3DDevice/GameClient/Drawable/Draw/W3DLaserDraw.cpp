@@ -51,6 +51,8 @@
 #include "WWMath/vector3.h"
 #include "WW3D2/assetmgr.h"
 
+#include <Utility/algorithm_adapter.h>
+
 
 
 // PUBLIC FUNCTIONS ///////////////////////////////////////////////////////////////////////////////
@@ -143,9 +145,9 @@ W3DLaserDraw::W3DLaserDraw( Thing *thing, const ModuleData* moduleData ) :
 // isn't an acceptable solution. if you need to constrain the values, do so at parsing time, when
 // it's still legal to modify these values. (In point of fact, there's not even really any reason to limit
 // the numBeams or segments anymore.)
-	data->m_numBeams =		 __min( __max( 1, data->m_numBeams ), MAX_LASER_LINES );
-	data->m_segments =		 __min( __max( 1, data->m_segments ), MAX_SEGMENTS );
-	data->m_tilingScalar = __max( 0.01f, data->m_tilingScalar );
+	data->m_numBeams =		 std::min( MAX_LASER_LINES, std::max( data->m_numBeams, 1 ) );
+	data->m_segments =		 std::min( MAX_SEGMENTS, std::max( data->m_segments, 1 ) );
+	data->m_tilingScalar = std::max( data->m_tilingScalar, 0.01f );
 #endif
 
 	//Allocate an array of lines equal to the number of beams * segments
@@ -283,21 +285,21 @@ void W3DLaserDraw::doDrawModule(const Matrix3D* transformMtx)
 
 				//Get the desired direct line
 				Coord3D lineStart, lineEnd, lineVector;
-				lineStart.set( update->getStartPos() );
-				lineEnd.set( update->getEndPos() );
+				lineStart.set( *update->getStartPos() );
+				lineEnd.set( *update->getEndPos() );
 				//This is critical -- in the case we have sloped lines (at the end, we'll fix it)
 //				lineEnd.z = lineStart.z;
 
 				//Get the length of the line
-				lineVector.set( &lineEnd );
-				lineVector.sub( &lineStart );
+				lineVector.set( lineEnd );
+				lineVector.sub( lineStart );
 				Real lineLength = lineVector.length();
 
 				//Get the middle point (we'll use this to determine how far we are from
 				//that to calculate our height -- middle point is the highest).
 				Coord3D lineMiddle;
-				lineMiddle.set( &lineStart );
-				lineMiddle.add( &lineEnd );
+				lineMiddle.set( lineStart );
+				lineMiddle.add( lineEnd );
 				lineMiddle.scale( 0.5 );
 
 				//The half length is used to scale with the distance from middle to
@@ -321,16 +323,16 @@ void W3DLaserDraw::doDrawModule(const Matrix3D* transformMtx)
 
 				//Calculate our start segment position on the *ground*.
 				Coord3D segmentStart, segmentEnd, vector;
-				vector.set( &lineVector );
+				vector.set( lineVector );
 				vector.scale( startSegmentRatio );
-				segmentStart.set( &lineStart );
-				segmentStart.add( &vector );
+				segmentStart.set( lineStart );
+				segmentStart.add( vector );
 
 				//Calculate our end segment position on the *ground*.
-				vector.set( &lineVector );
+				vector.set( lineVector );
 				vector.scale( endSegmentRatio );
-				segmentEnd.set( &lineStart );
-				segmentEnd.add( &vector );
+				segmentEnd.set( lineStart );
+				segmentEnd.add( vector );
 
 				//--------------------------------------------------------------------------------
 				//Now at this point, we have our segment line in the level positions that we want.
@@ -338,8 +340,8 @@ void W3DLaserDraw::doDrawModule(const Matrix3D* transformMtx)
 				//--------------------------------------------------------------------------------
 
 				//Calculate the distance from midpoint for the start positions.
-				vector.set( &lineMiddle );
-				vector.sub( &segmentStart );
+				vector.set( lineMiddle );
+				vector.sub( segmentStart );
 				Real dist = vector.length();
 				Real scaledRadians = dist / halfLength * PI * 0.5f;
 				Real height = cos( scaledRadians );
@@ -347,8 +349,8 @@ void W3DLaserDraw::doDrawModule(const Matrix3D* transformMtx)
 				segmentStart.z += height;
 
 				//Now do the same thing for the end position.
-				vector.set( &lineMiddle );
-				vector.sub( &segmentEnd );
+				vector.set( lineMiddle );
+				vector.sub( segmentEnd );
 				dist = vector.length();
 				scaledRadians = dist / halfLength * PI * 0.5f;
 				height = cos( scaledRadians );
@@ -357,9 +359,9 @@ void W3DLaserDraw::doDrawModule(const Matrix3D* transformMtx)
 
 				//This makes the laser skim the ground rather than penetrate it!
 				laserPoints[ 0 ].Set( segmentStart.x, segmentStart.y,
-					MAX( segmentStart.z, 2.0f + TheTerrainLogic->getGroundHeight(segmentStart.x, segmentStart.y) ) );
+					std::max(2.0f + TheTerrainLogic->getGroundHeight(segmentStart.x, segmentStart.y), segmentStart.z) );
 				laserPoints[ 1 ].Set( segmentEnd.x, segmentEnd.y,
-					MAX( segmentEnd.z, 2.0f + TheTerrainLogic->getGroundHeight(segmentEnd.x, segmentEnd.y) ) );
+					std::max(2.0f + TheTerrainLogic->getGroundHeight(segmentEnd.x, segmentEnd.y), segmentEnd.z) );
 
 			}
 			else

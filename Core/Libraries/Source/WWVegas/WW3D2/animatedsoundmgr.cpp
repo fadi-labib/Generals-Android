@@ -30,28 +30,25 @@
  *                                                                                             *
  *                    $Revision:: 2                                                           $*
  *                                                                                             *
- *---------------------------------------------------------------------------------------------*
- * Functions:                                                                                  *
  * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - */
 //
 // MBL Update for CNC3 INCURSION - 10.23.2002 - Expanded param handling, Added STOP command
 //
 
 #include "animatedsoundmgr.h"
-#include "INI.h"
-#include "inisup.h"
-#include "ffactory.h"
-#include "WWFILE.h"
-#include "definition.h"
-#include "definitionmgr.h"
-#include "definitionclassids.h"
-#include "WWAudio.h"
-#include "AudibleSound.h"
+#include "WWLib/INI.h"
+#include "WWLib/inisup.h"
+#include "WWLib/ffactory.h"
+#include "WWLib/WWFILE.h"
+#if !defined(__EMSCRIPTEN__)
+#include "WWAudio/WWAudio.h"
+#include "WWAudio/AudibleSound.h"
+#endif
 #include "htree.h"
 #include "hanim.h"
 #include "soundlibrarybridge.h"
 
-#include "wwdebug.h"
+#include "WWDebug/wwdebug.h"
 
 //////////////////////////////////////////////////////////////////////
 //	Static member initialization
@@ -494,7 +491,6 @@ AnimatedSoundMgrClass::Trigger_Sound
 
 	float retval = old_frame;
 
-#ifndef W3D_MAX4
 	//
 	//	Lookup the sound list for this animation
 	//
@@ -512,7 +508,7 @@ AnimatedSoundMgrClass::Trigger_Sound
 				//
 				//	Don't trigger the sound if its skipped too far past...
 				//
-				//if (WWMath::Fabs (new_frame - old_frame) < 3.0F) {
+				//if (WWMath::Fabsf (new_frame - old_frame) < 3.0F) {
 
 					//
 					// Stop the audio?
@@ -550,7 +546,6 @@ AnimatedSoundMgrClass::Trigger_Sound
 
 		//retval = true;
 	}
-#endif
 
 	return retval;
 }

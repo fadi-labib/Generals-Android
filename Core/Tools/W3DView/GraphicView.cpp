@@ -22,31 +22,33 @@
 #include "StdAfx.h"
 #include "W3DView.h"
 #include "GraphicView.h"
-#include "ww3d.h"
+#include "WW3D2/ww3d.h"
 #include "Globals.h"
 #include "W3DViewDoc.h"
 #include <process.h>
-#include "quat.h"
+#include "WWMath/quat.h"
 #include "MainFrm.h"
 #include "Utils.h"
 #include "mmsystem.h"
-#include "light.h"
+#include "WW3D2/light.h"
 #include "ViewerAssetMgr.h"
-#include "rcfile.h"
-#include "part_emt.h"
-#include "part_buf.h"
-#include "hlod.h"
+#include "WWLib/rcfile.h"
+#include "WW3D2/part_emt.h"
+#include "WW3D2/part_buf.h"
+#include "WW3D2/hlod.h"
 #include "ViewerScene.h"
 #include "ScreenCursor.h"
-#include "mesh.h"
-#include "coltest.h"
-#include "MPU.h"
-#include "dazzle.h"
-#include "SoundScene.h"
-#include "WWAudio.h"
-#include "metalmap.h"
-#include "dx8wrapper.h"
-#include "matrix3.h"
+#include "WW3D2/mesh.h"
+#include "WW3D2/coltest.h"
+#include "WWLib/MPU.h"
+#include "WW3D2/dazzle.h"
+#include "WWAudio/SoundScene.h"
+#include "WWAudio/WWAudio.h"
+#include "WW3D2/metalmap.h"
+#include "WW3D2/dx8wrapper.h"
+#include "WWMath/matrix3.h"
+
+#include <Utility/algorithm_adapter.h>
 
 #ifdef RTS_DEBUG
 #define new DEBUG_NEW
@@ -71,7 +73,6 @@ IMPLEMENT_DYNCREATE(CGraphicView, CView)
 ////////////////////////////////////////////////////////////////////////////
 CGraphicView::CGraphicView ()
     : m_bInitialized (FALSE),
-      m_pCamera (nullptr),
       m_TimerID (0),
       m_bMouseDown (FALSE),
       m_bRMouseDown (FALSE),
@@ -83,7 +84,6 @@ CGraphicView::CGraphicView ()
       m_objectRotation (NoRotation),
 		m_LightRotation (NoRotation),
 		m_bLightMeshInScene (false),
-		m_pLightMesh (nullptr),
 		m_ParticleCountUpdate (0),
 		m_CameraBonePosX (false),
 		m_UpdateCounter (0),
@@ -130,9 +130,6 @@ END_MESSAGE_MAP()
 void
 CGraphicView::OnDraw (CDC* pDC)
 {
-	// Get the document to display
-    CW3DViewDoc* doc = (CW3DViewDoc *)GetDocument();
-
     // Are we in a valid state?
     if (!pDC->IsPrinting ())
     {
@@ -212,7 +209,7 @@ CGraphicView::InitializeGraphicView ()
     if (bReturn && (m_pCamera == nullptr))
     {
         // Instantiate a new camera class
-	    m_pCamera = new CameraClass ();
+	    m_pCamera.Assign_No_Add_Ref (new CameraClass ());
         bReturn = (m_pCamera != nullptr);
 
         // Were we successful in creating a camera?
@@ -230,7 +227,7 @@ CGraphicView::InitializeGraphicView ()
 		  //
 		  //	Attach the 'listener' to the camera
 		  //
-		  WWAudioClass::Get_Instance ()->Get_Sound_Scene ()->Attach_Listener_To_Obj (m_pCamera);
+		  WWAudioClass::Get_Instance ()->Get_Sound_Scene ()->Attach_Listener_To_Obj (m_pCamera.Peek());
     }
 
 	Reset_FOV ();
@@ -240,7 +237,7 @@ CGraphicView::InitializeGraphicView ()
 		ResourceFileClass light_mesh_file (nullptr, "Light.w3d");
 		WW3DAssetManager::Get_Instance()->Load_3D_Assets (light_mesh_file);
 
-		m_pLightMesh = WW3DAssetManager::Get_Instance()->Create_Render_Obj ("LIGHT");
+		m_pLightMesh.Assign_No_Add_Ref (WW3DAssetManager::Get_Instance()->Create_Render_Obj ("LIGHT"));
 		ASSERT (m_pLightMesh != nullptr);
 		m_bLightMeshInScene = false;
 	 }
@@ -255,7 +252,7 @@ CGraphicView::InitializeGraphicView ()
 		// the display (kinda like a game loop iterator)
 		TIMECAPS caps = { 0 };
 		::timeGetDevCaps (&caps, sizeof (TIMECAPS));
-		UINT freq = max (caps.wPeriodMin, 16U);
+		UINT freq = std::max (16U, caps.wPeriodMin);
 		m_TimerID = (UINT)::timeSetEvent (freq,
 													 freq,
 													 fnTimerCallback,
@@ -323,8 +320,8 @@ CGraphicView::OnDestroy ()
 	//
 	// Free the camera object
 	//
-	REF_PTR_RELEASE (m_pCamera);
-	REF_PTR_RELEASE (m_pLightMesh);
+	m_pCamera.Clear();
+	m_pLightMesh.Clear();
 
 	// Is there an update thread running?
 	if (m_TimerID == 0) {
@@ -502,39 +499,42 @@ CGraphicView::RepaintView
 		//
 		//	Render the background BMP
 		//
-		WW3D::Begin_Render (TRUE, TRUE, doc->GetBackgroundColor ());
-		WW3D::Render (doc->Get2DScene (), doc->Get2DCamera (), FALSE, FALSE);
+		DWORD milliseconds = 0;
+		if (WW3D::Begin_Render (TRUE, TRUE, doc->GetBackgroundColor ()) == WW3D_ERROR_OK)
+		{
+			WW3D::Render (doc->Get2DScene (), doc->Get2DCamera (), FALSE, FALSE);
 
-		//
-		// Render the background scene
-		//
-		if (doc->GetBackgroundObjectName ().GetLength () > 0) {
-			WW3D::Render (doc->GetBackObjectScene (), doc->GetBackObjectCamera (), FALSE, FALSE);
+			//
+			// Render the background scene
+			//
+			if (doc->GetBackgroundObjectName ().GetLength () > 0) {
+				WW3D::Render (doc->GetBackObjectScene (), doc->GetBackObjectCamera (), FALSE, FALSE);
+			}
+
+			//
+			// Render the main scene
+			//
+			DWORD pt_high = 0L;
+
+			// Wait for all previous rendering to complete before starting benchmark.
+			DWORD profile_time = ::Get_CPU_Clock (pt_high);
+
+			WW3D::Render (doc->GetScene (), m_pCamera.Peek(), FALSE, FALSE);
+
+			// Wait for all rendering to complete before stopping benchmark.
+			milliseconds = (::Get_CPU_Clock (pt_high) - profile_time) / 1000;
+
+			//
+			// Render the cursor
+			//
+			WW3D::Render (doc->GetCursorScene (), doc->Get2DCamera (), FALSE, FALSE);
+
+			// Render the dazzles
+			doc->Render_Dazzles(m_pCamera.Peek());
+
+			// Finish out the rendering process
+			WW3D::End_Render ();
 		}
-
-		//
-		// Render the main scene
-		//
-		DWORD pt_high = 0L;
-
-		// Wait for all previous rendering to complete before starting benchmark.
-		DWORD profile_time = ::Get_CPU_Clock (pt_high);
-
-		WW3D::Render (doc->GetScene (), m_pCamera, FALSE, FALSE);
-
-		// Wait for all rendering to complete before stopping benchmark.
-		DWORD milliseconds = (::Get_CPU_Clock (pt_high) - profile_time) / 1000;
-
-		//
-		// Render the cursor
-		//
-		WW3D::Render (doc->GetCursorScene (), doc->Get2DCamera (), FALSE, FALSE);
-
-		// Render the dazzles
-		doc->Render_Dazzles(m_pCamera);
-
-		// Finish out the rendering process
-		WW3D::End_Render ();
 
 		//
 		//	Let the audio class think
@@ -570,11 +570,12 @@ CGraphicView::RepaintView
 void
 CGraphicView::UpdateDisplay ()
 {
+	/*
 	// Get the document to display
     CW3DViewDoc* doc = (CW3DViewDoc *)GetDocument();
 
     // Are we in a valid state?
-    /*if (m_bInitialized && doc->GetScene ())
+    if (m_bInitialized && doc->GetScene ())
     {
         RenderObjClass *pCRenderObj = doc->GetDisplayedObject ();
         if (pCRenderObj)
@@ -589,7 +590,7 @@ CGraphicView::UpdateDisplay ()
 
 		// Render the current view inside the frame
         WW3D::Begin_Render (TRUE, TRUE, Vector3 (0.2,0.4,0.6));
-		WW3D::Render (doc->GetScene (), m_pCamera, FALSE, FALSE);
+		WW3D::Render (doc->GetScene (), m_pCamera.Peek(), FALSE, FALSE);
 		WW3D::End_Render ();
     } */
 }
@@ -651,7 +652,6 @@ CGraphicView::WindowProc
 	} else if (message == WM_KEYUP) {
 
 		if ((wParam == VK_CONTROL) && (m_bLightMeshInScene == true)) {
-			CW3DViewDoc* doc = (CW3DViewDoc *)GetDocument();
 			m_pLightMesh->Remove ();
 			m_bLightMeshInScene = false;
 		}
@@ -752,7 +752,7 @@ CGraphicView::OnLButtonUp
     }
     else
     {
-        ::SetCursor (::LoadCursor (nullptr, MAKEINTRESOURCE (IDC_ARROW)));
+        ::SetCursor (::LoadCursor (nullptr, IDC_ARROW));
 		  ((CW3DViewDoc *)GetDocument())->Set_Cursor ("cursor.tga");
     }
 
@@ -777,7 +777,6 @@ CGraphicView::OnMouseMove
     CPoint point
 )
 {
-	int iDeltaX = m_lastPoint.x-point.x;
 	int iDeltaY = m_lastPoint.y-point.y;
 
 	// Get the document to display
@@ -1137,16 +1136,16 @@ CGraphicView::Reset_Camera_To_Display_Emitter (ParticleEmitterClass &emitter)
 	distance.Z = fabs (distance.Z);
 
 	// Determine what the maximum distance convered in a single direction is
-	float max_dist = max (distance.X, distance.Y);
-	max_dist = max (max_dist, distance.Z);
-	max_dist = max (max_dist, distance_maxima.X);
-	max_dist = max (max_dist, distance_maxima.Y);
-	max_dist = max (max_dist, distance_maxima.Z);
+	float max_dist = std::max (distance.Y, distance.X);
+	max_dist = std::max (distance.Z, max_dist);
+	max_dist = std::max (distance_maxima.X, max_dist);
+	max_dist = std::max (distance_maxima.Y, max_dist);
+	max_dist = std::max (distance_maxima.Z, max_dist);
 
 	Vector3 center = distance / 2.00F;
-	center.X = max (center.X, distance_maxima.X / 2.00F);
-	center.Y = max (center.Y, distance_maxima.Y / 2.00F);
-	center.Z = max (center.Z, distance_maxima.Z / 2.00F);
+	center.X = std::max (distance_maxima.X / 2.00F, center.X);
+	center.Y = std::max (distance_maxima.Y / 2.00F, center.Y);
+	center.Z = std::max (distance_maxima.Z / 2.00F, center.Z);
 
 	if (use_vel_rand) {
 		center.Set (0, 0, 0);
@@ -1156,7 +1155,7 @@ CGraphicView::Reset_Camera_To_Display_Emitter (ParticleEmitterClass &emitter)
 	// that should provide a good viewing distance for the emitter.
 	SphereClass sphere;
 	sphere.Center = center;
-	sphere.Radius = max (emitter.Get_Particle_Size () * 5, (max_dist * 3.0F) / 5.0F);
+	sphere.Radius = std::max ((max_dist * 3.0F) / 5.0F, emitter.Get_Particle_Size () * 5);
 
 	// View this sphere
 	Reset_Camera_To_Display_Sphere (sphere);
@@ -1209,7 +1208,7 @@ CGraphicView::Reset_Camera_To_Display_Sphere (SphereClass &sphere)
 	}
 
 	float max_dist = m_CameraDistance * 60.0F;
-	float min_dist = max (0.2F, minZoomAdjust / 2);
+	float min_dist = std::max (minZoomAdjust / 2, 0.2F);
 
 	// Set the clipping planes so objects are clipped correctly
 	if (doc->Are_Clip_Planes_Manual () == false) {
@@ -1297,7 +1296,7 @@ CGraphicView::Load_Default_Dat ()
 	::GetModuleFileName (nullptr, filename, sizeof (filename));
 
 	// Strip the filename from the path
-	LPTSTR ppath = ::strrchr (filename, '\\');
+	LPTSTR ppath = getLastPathSeparator (filename);
 	if (ppath != nullptr) {
 		ppath[0] = 0;
 	}
@@ -1335,7 +1334,7 @@ CGraphicView::OnRButtonUp
 	if (m_bMouseDown) {
 		((CW3DViewDoc *)GetDocument())->Set_Cursor ("orbit.tga");
 	} else {
-		::SetCursor (::LoadCursor (nullptr, MAKEINTRESOURCE (IDC_ARROW)));
+		::SetCursor (::LoadCursor (nullptr, IDC_ARROW));
 		((CW3DViewDoc *)GetDocument())->Set_Cursor ("cursor.tga");
 		ReleaseCapture ();
 	}

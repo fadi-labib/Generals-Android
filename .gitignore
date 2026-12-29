@@ -4,8 +4,10 @@
 !.gitignore
 !.gitattributes
 !.github
+!.agents
 !.devin
 !.gitmodules
+!.coderabbit.yaml
 
 *.user
 *.ncb
@@ -76,12 +78,12 @@ Generals/logs/
 # vcpkg artifacts (generated dependencies)
 /vcpkg_installed/
 
-# External reference repositories (large, don't commit)
-# references/
-
 # Release bundles
 GeneralsX-macos-*.zip
 GeneralsXZH-macos-*.zip
+macos-arm64-*.zip
+windows-x64-*.zip
+linux-x86_64-*.tar.gz
 GeneralsX-linux-*.tar.gz
 GeneralsXZH-linux-*.tar.gz
 
@@ -99,3 +101,11 @@ ios/GeneralsXZH.xcodeproj/
 .superpowers/
 GeneralsReplays/
 site/
+/cmake/ngmp_env.cmake
+references/GameClient/
+references/GameServer/
+
+# WebAssembly / Vite shell build outputs
+web/node_modules/
+web/dist/
+web/public/GeneralsXZH.*

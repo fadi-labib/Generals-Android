@@ -33,33 +33,38 @@
  *                    $Revision:: 111                                                         $*
  *                                                                                             *
  * 06/27/02 KM Changes to max texture stage caps																*
- *---------------------------------------------------------------------------------------------*
- * Functions:                                                                                  *
  * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - */
 
 //#define ENABLE_CATEGORY_LOG
 //#define ENABLE_STRIPING
 
 #include "dx8renderer.h"
+#include "GeneralsX/Diagnostics/PerfStats.h"
 #include "dx8wrapper.h"
+#include "Renderer.h"
 #include "dx8polygonrenderer.h"
 #include "dx8vertexbuffer.h"
 #include "dx8indexbuffer.h"
 #include "dx8fvf.h"
 #include "dx8caps.h"
 #include "dx8rendererdebugger.h"
-#include "wwdebug.h"
-#include "wwprofile.h"
-#include "wwmemlog.h"
+#include "WWDebug/wwdebug.h"
+#include "WWDebug/wwprofile.h"
+#include "WWDebug/wwmemlog.h"
 #include "rinfo.h"
 #include "statistics.h"
 #include "meshmdl.h"
-#include "vp.h"
+#include "WWMath/vp.h"
 #include "decalmsh.h"
 #include "matpass.h"
 #include "camera.h"
 #include "stripoptimizer.h"
 #include "meshgeometry.h"
+
+#include <Utility/algorithm_adapter.h>
+#include <algorithm>
+#include <cstring>
+#include <vector>
 
 /*
 ** Global Instance of the DX8MeshRender
@@ -242,6 +247,7 @@ void DX8TextureCategoryClass::Add_Polygon_Renderer(DX8PolygonRendererClass* p_re
 
 	if (add_after_this != nullptr) {
 		bool res = PolygonRendererList.Add_After(p_renderer,add_after_this,false);
+		(void)res;
 		WWASSERT(res);
 	} else {
 		PolygonRendererList.Add(p_renderer);
@@ -303,7 +309,8 @@ void DX8FVFCategoryContainer::Render_Procedural_Material_Passes()
    		MeshClass * mesh = mpr->Peek_Mesh();
 
    		if (mesh->Get_Base_Vertex_Offset() == VERTEX_BUFFER_OVERFLOW)	//check if this mesh is valid
-   		{	//skip this mesh so it gets rendered later after vertices are filled in.
+   		{
+	        //skip this mesh so it gets rendered later after vertices are filled in.
 	        last_mpr = mpr;
    			mpr = mpr->Get_Next_Visible();
    			renderTasksRemaining = true;
@@ -348,8 +355,8 @@ void DX8RigidFVFCategoryContainer::Render_Delayed_Procedural_Material_Passes()
 	if (!Any_Delayed_Passes_To_Render()) return;
 	AnyDelayedPassesToRender=false;
 
-	DX8Wrapper::Set_Vertex_Buffer(vertex_buffer);
-	DX8Wrapper::Set_Index_Buffer(index_buffer,0);
+	Renderer::Set_Vertex_Buffer(vertex_buffer);
+	Renderer::Set_Index_Buffer(index_buffer,0);
 
 	SNAPSHOT_SAY(("DX8RigidFVFCategoryContainer::Render_Delayed_Procedural_Material_Passes()"));
 
@@ -381,17 +388,16 @@ void DX8TextureCategoryClass::Log(bool only_visible)
 	}
 	work2.Format("\n	material: %x (%s)\n	shader: %x", material, material ? material->Get_Name() : "-", shader);
 	work+=work2;
-	WWDEBUG_SAY((work));
+	WWDEBUG_SAY(("%s", work.str()));
 
-	work.Format("	%8s %8s %6s %6s %6s %5s %s",
+	WWDEBUG_SAY(("\t%8s %8s %6s %6s %6s %5s %s",
 		"idx_cnt",
 		"poly_cnt",
 		"i_offs",
 		"min_vi",
 		"vi_rng",
 		"ident",
-		"name");
-	WWDEBUG_SAY((work));
+		"name"));
 
 	DX8PolygonRendererListIterator it(&PolygonRendererList);
 	while (!it.Is_Done()) {
@@ -730,7 +736,8 @@ unsigned DX8FVFCategoryContainer::Define_FVF(MeshModelClass* mmc,bool enable_lig
 	case 8: fvf|=D3DFVF_TEX8; break;
 	}
 
-	if (!mmc->Needs_Vertex_Normals()) {  //enable_lighting || mmc->Get_Flag(MeshModelClass::PRELIT_MASK)) {
+	if (!mmc->Needs_Vertex_Normals()) {
+		//enable_lighting || mmc->Get_Flag(MeshModelClass::PRELIT_MASK)) {
 		return fvf;
 	}
 
@@ -762,21 +769,17 @@ DX8RigidFVFCategoryContainer::~DX8RigidFVFCategoryContainer()
 void DX8RigidFVFCategoryContainer::Log(bool only_visible)
 {
 #ifdef ENABLE_CATEGORY_LOG
-	StringClass work(255,true);
-	work.Format("DX8RigidFVFCategoryContainer --------------");
-	WWDEBUG_SAY((work));
+	WWDEBUG_SAY(("DX8RigidFVFCategoryContainer --------------"));
 	if (vertex_buffer) {
 		StringClass fvfname(255,true);
 		vertex_buffer->FVF_Info().Get_FVF_Name(fvfname);
-		work.Format("VB size (used/total): %d/%d FVF: %s",used_vertices,vertex_buffer->Get_Vertex_Count(),fvfname);
-		WWDEBUG_SAY((work));
+		WWDEBUG_SAY(("VB size (used/total): %d/%d FVF: %s",used_vertices,vertex_buffer->Get_Vertex_Count(),fvfname.str()));
 	}
 	else {
 		WWDEBUG_SAY(("EMPTY VB"));
 	}
 	if (index_buffer) {
-		work.Format("IB size (used/total): %d/%d",used_indices,index_buffer->Get_Index_Count());
-		WWDEBUG_SAY((work));
+		WWDEBUG_SAY(("IB size (used/total): %d/%d",used_indices,index_buffer->Get_Index_Count()));
 	}
 	else {
 		WWDEBUG_SAY(("EMPTY IB"));
@@ -803,10 +806,12 @@ void DX8RigidFVFCategoryContainer::Log(bool only_visible)
 void DX8RigidFVFCategoryContainer::Render()
 {
 	if (!Anything_To_Render()) return;
+	// GeneralsX @performance Mr. Meeseeks 26/12/2026 Wave 6 rigid mesh render timer
+	GeneralsX::Diagnostics::PerfStats::ScopedNsTimer perfTimer(&GeneralsX::Diagnostics::PerfStats::addRigidRenderNs);
 	AnythingToRender=false;
 
-	DX8Wrapper::Set_Vertex_Buffer(vertex_buffer);
-	DX8Wrapper::Set_Index_Buffer(index_buffer,0);
+	Renderer::Set_Vertex_Buffer(vertex_buffer);
+	Renderer::Set_Index_Buffer(index_buffer,0);
 
 	SNAPSHOT_SAY(("DX8RigidFVFCategoryContainer::Render()"));
 	for (unsigned p=0;p<passes;++p) {
@@ -858,7 +863,7 @@ public:
 		npatch_enable(false),
 		allocated_polygon_array(false)
 	{
-		if (DX8Wrapper::Get_Current_Caps()->Support_NPatches() && mmc->Needs_Vertex_Normals()) {
+		if (Renderer::Supports_NPatches() && mmc->Needs_Vertex_Normals()) {
 			if (mmc->Get_Flag(MeshGeometryClass::ALLOW_NPATCHES)) {
 				npatch_enable=true;
 			}
@@ -1012,7 +1017,7 @@ void DX8RigidFVFCategoryContainer::Add_Mesh(MeshModelClass* mmc_)
 			vertex_buffer=NEW_REF(DX8VertexBufferClass,(
 				FVF,
 				vb_size,
-				(DX8Wrapper::Get_Current_Caps()->Support_NPatches() && WW3D::Get_NPatches_Level()>1) ? DX8VertexBufferClass::USAGE_NPATCHES : DX8VertexBufferClass::USAGE_DEFAULT));
+				(Renderer::Supports_NPatches() && WW3D::Get_NPatches_Level()>1) ? DX8VertexBufferClass::USAGE_NPATCHES : DX8VertexBufferClass::USAGE_DEFAULT));
 		}
 	}
 
@@ -1210,14 +1215,16 @@ void DX8FVFCategoryContainer::Generate_Texture_Categories(Vertex_Split_Table& sp
 		else {
 			index_buffer=NEW_REF(DX8IndexBufferClass,(
 				ib_size,
-				(DX8Wrapper::Get_Current_Caps()->Support_NPatches() && WW3D::Get_NPatches_Level()>1) ? DX8IndexBufferClass::USAGE_NPATCHES : DX8IndexBufferClass::USAGE_DEFAULT));
+				(Renderer::Supports_NPatches() && WW3D::Get_NPatches_Level()>1) ? DX8IndexBufferClass::USAGE_NPATCHES : DX8IndexBufferClass::USAGE_DEFAULT));
 		}
 	}
 
 	for (unsigned pass=0;pass<split_table.Get_Pass_Count();++pass) {
 		Textures_Material_And_Shader_Booking_Struct textures_material_and_shader_booking;
 
+#ifdef DEBUG_CRASHING
 		unsigned old_used_indices=used_indices;
+#endif
 
 		for (int i=0;i<polygon_count;++i) {
 			TextureClass* textures[MeshMatDescClass::MAX_TEX_STAGES];
@@ -1234,8 +1241,10 @@ void DX8FVFCategoryContainer::Generate_Texture_Categories(Vertex_Split_Table& sp
 			Insert_To_Texture_Category(split_table,textures,mat,shader,pass,vertex_offset);
 		}
 
+#ifdef DEBUG_CRASHING
 		int new_inds=used_indices-old_used_indices;
 		WWASSERT(new_inds<=polygon_count*3);
+#endif
 	}
 }
 
@@ -1261,13 +1270,10 @@ DX8SkinFVFCategoryContainer::~DX8SkinFVFCategoryContainer()
 void DX8SkinFVFCategoryContainer::Log(bool only_visible)
 {
 #ifdef ENABLE_CATEGORY_LOG
-	StringClass work(255,true);
-	work.Format("DX8SkinFVFCategoryContainer --------------");
-	WWDEBUG_SAY((work));
+	WWDEBUG_SAY(("DX8SkinFVFCategoryContainer --------------"));
 
 	if (index_buffer) {
-		work.Format("IB size (used/total): %d/%d",used_indices,index_buffer->Get_Index_Count());
-		WWDEBUG_SAY((work));
+		WWDEBUG_SAY(("IB size (used/total): %d/%d",used_indices,index_buffer->Get_Index_Count()));
 	}
 	else {
 		WWDEBUG_SAY(("EMPTY IB"));
@@ -1292,15 +1298,18 @@ void DX8SkinFVFCategoryContainer::Render()
 		SNAPSHOT_SAY(("Nothing to render"));
 		return;
 	}
+	// GeneralsX @performance Mr. Meeseeks 26/12/2026 Wave 6 skinned mesh render timer
+	GeneralsX::Diagnostics::PerfStats::ScopedNsTimer perfTimer(&GeneralsX::Diagnostics::PerfStats::addSkinRenderNs);
 	AnythingToRender=false;
 
-	DX8Wrapper::Set_Vertex_Buffer(nullptr);	// Free up the reference to the current vertex buffer
+	Renderer::Set_Vertex_Buffer(nullptr);	// Free up the reference to the current vertex buffer
 														// (in case it is the dynamic, which may have to be resized)
 
 	//'Generals' customization to allow more than 65535 vertices
 	unsigned int maxVertexCount=VisibleVertexCount;
 	if (maxVertexCount > 65535)
-	{	//clamp vertex count to maximum size that can be indexed by 16-bit index
+	{
+		//clamp vertex count to maximum size that can be indexed by 16-bit index
 		maxVertexCount = 65535;
 	}
 
@@ -1327,7 +1336,8 @@ void DX8SkinFVFCategoryContainer::Render()
 				int mesh_vertex_count=mmc->Get_Vertex_Count();
 				//'Generals' mod to deal with cases where not all meshes fit in VB.
 				if (vertex_offset+mesh_vertex_count > maxVertexCount || remainingMesh)
-				{	//flag mesh so we know it didn't fit in the vertex buffer
+				{
+					//flag mesh so we know it didn't fit in the vertex buffer
 					mesh->Set_Base_Vertex_Offset(VERTEX_BUFFER_OVERFLOW);
 					if (remainingMesh == nullptr)
 						remainingMesh = mesh;	//start of meshes that didn't fit in buffer
@@ -1361,12 +1371,14 @@ void DX8SkinFVFCategoryContainer::Render()
 					verts[v].nx=(*norm)[0];
 					verts[v].ny=(*norm)[1];
 					verts[v].nz=(*norm)[2];
+					// GeneralsX @bugfix Copilot 24/08/2026 Preserve authored skin colors and use white only when no color array exists.
 					if (diffuse) {
 						verts[v].diffuse=*diffuse++;
 					}
 					else {
-						verts[v].diffuse=0;
+						verts[v].diffuse=0xFFFFFFFF;
 					}
+
 					if (uv0) {
 						verts[v].u1=(*uv0)[0];
 						verts[v].v1=(*uv0)[1];
@@ -1400,8 +1412,8 @@ void DX8SkinFVFCategoryContainer::Render()
 
 		SNAPSHOT_SAY(("Set vb: %x ib: %x",&vb.FVF_Info(),index_buffer));
 
-		DX8Wrapper::Set_Vertex_Buffer(vb);
-		DX8Wrapper::Set_Index_Buffer(index_buffer,0);
+		Renderer::Set_Vertex_Buffer(vb);
+		Renderer::Set_Index_Buffer(index_buffer,0);
 
 		//Flush the meshes which fit in the vertex buffer, applying all texture variations
 		for (unsigned pass=0;pass<passes;++pass) {
@@ -1595,8 +1607,8 @@ unsigned DX8TextureCategoryClass::Add_Mesh(
 						unsigned short idx;
 
 						idx=(unsigned short)(strip[i+1]);
-						vmin=MIN(vmin,idx);
-						vmax=MAX(vmax,idx);
+						vmin=std::min(idx, vmin);
+						vmax=std::max(idx, vmax);
 						*dst_indices++=idx;
 					}
 
@@ -1642,20 +1654,20 @@ unsigned DX8TextureCategoryClass::Add_Mesh(
 					unsigned short idx;
 
 					idx=(unsigned short)(src_indices[i][0]+vertex_offset);
-					vmin=MIN(vmin,idx);
-					vmax=MAX(vmax,idx);
+					vmin=std::min(idx, vmin);
+					vmax=std::max(idx, vmax);
 					*dst_indices++=idx;
 //					WWDEBUG_SAY(("%d, ",idx));
 
 					idx=(unsigned short)(src_indices[i][1]+vertex_offset);
-					vmin=MIN(vmin,idx);
-					vmax=MAX(vmax,idx);
+					vmin=std::min(idx, vmin);
+					vmax=std::max(idx, vmax);
 					*dst_indices++=idx;
 //					WWDEBUG_SAY(("%d, ",idx));
 
 					idx=(unsigned short)(src_indices[i][2]+vertex_offset);
-					vmin=MIN(vmin,idx);
-					vmax=MAX(vmax,idx);
+					vmin=std::min(idx, vmin);
+					vmax=std::max(idx, vmax);
 					*dst_indices++=idx;
 //					WWDEBUG_SAY(("%d",idx));
 				}
@@ -1685,7 +1697,7 @@ void DX8TextureCategoryClass::Render()
 		for (unsigned i=0;i<MeshMatDescClass::MAX_TEX_STAGES;++i)
 		{
 			SNAPSHOT_SAY(("Set_Texture(%d,%s)",i,Peek_Texture(i) ? Peek_Texture(i)->Get_Texture_Name().str() : "null"));
-			DX8Wrapper::Set_Texture(i,Peek_Texture(i));
+			Renderer::Set_Texture(i,Peek_Texture(i));
 		}
 
 	#ifdef WWDEBUG
@@ -1694,7 +1706,7 @@ void DX8TextureCategoryClass::Render()
 
 	SNAPSHOT_SAY(("Set_Material(%s)",Peek_Material() ? Peek_Material()->Get_Name() : "null"));
 	VertexMaterialClass *vmaterial=(VertexMaterialClass *)Peek_Material();	//ugly cast from const but we'll restore it after changes so okay. -MW
-	DX8Wrapper::Set_Material(vmaterial);
+	Renderer::Set_Material(vmaterial);
 
 	SNAPSHOT_SAY(("Set_Shader(%x)",Get_Shader().Get_Bits()));
 	ShaderClass theShader = Get_Shader();
@@ -1707,17 +1719,18 @@ void DX8TextureCategoryClass::Render()
 	//this will cause sorting errors on this mesh.
 	//theAlphaShader.Set_Depth_Mask(ShaderClass::DEPTH_WRITE_DISABLE);
 
-	DX8Wrapper::Set_Shader(theShader);
+	Renderer::Set_Shader(theShader);
 
 	if (m_gForceMultiply && theShader.Get_Dst_Blend_Func() == ShaderClass::DSTBLEND_ZERO) {
 		theShader.Set_Dst_Blend_Func(ShaderClass::DSTBLEND_SRC_COLOR);
 		theShader.Set_Src_Blend_Func(ShaderClass::SRCBLEND_ZERO);
-		DX8Wrapper::Set_Shader(theShader);
+		Renderer::Set_Shader(theShader);
 		//VertexMaterialClass *material = VertexMaterialClass::Get_Preset(VertexMaterialClass::PRELIT_DIFFUSE);
 		//DX8Wrapper::Set_Material(material);
 		//REF_PTR_RELEASE(material);
-		DX8Wrapper::Apply_Render_State_Changes();
-		DX8Wrapper::Set_DX8_Render_State(D3DRS_SRCBLEND,D3DBLEND_DESTCOLOR);
+		Renderer::Apply_Render_State_Changes();
+		// TheSuperHackers @info bobtista 11/12/2026 Destination factor SrcColor matches the DSTBLEND_SRC_COLOR set on theShader above.
+		Renderer::Set_Blend_Factors(RenderBlend_DestColor, RenderBlend_SrcColor);
 	}
 
 
@@ -1725,6 +1738,287 @@ void DX8TextureCategoryClass::Render()
 
 	PolyRenderTaskClass * prt = render_task_head;
 	PolyRenderTaskClass * last_prt = nullptr;
+
+	// GeneralsX @performance Mr. Meeseeks 26/12/2026 Wave 6.1 opaque rigid mesh instancing fast path
+	const bool canTryInstancing =
+		Renderer::Supports_Gpu_Instancing() &&
+		!m_gForceMultiply &&
+		theShader.Get_Depth_Mask() == ShaderClass::DEPTH_WRITE_ENABLE &&
+		theShader.Get_Dst_Blend_Func() == ShaderClass::DSTBLEND_ZERO &&
+		!DX8RendererDebugger::Is_Enabled() &&
+#ifdef WWDEBUG
+		!WW3D::Expose_Prelit() &&
+#endif
+		prt != nullptr &&
+		prt->Get_Next_Visible() != nullptr;
+
+	if (canTryInstancing)
+	{
+		auto hashFloat = [](uint64_t &h, float v) {
+			if (v == 0.0f) v = 0.0f;
+			uint32_t bits = 0u;
+			std::memcpy(&bits, &v, sizeof(bits));
+			h ^= bits;
+			h *= 1099511628211ull;
+		};
+		auto hashVec3 = [&hashFloat](uint64_t &h, const Vector3 &v) {
+			hashFloat(h, v.X);
+			hashFloat(h, v.Y);
+			hashFloat(h, v.Z);
+		};
+		auto hashEffectiveLightEnv = [&hashFloat, &hashVec3](const LightEnvironmentClass *lenv) -> uint64_t {
+			if (!lenv) return 0ull;
+			uint64_t h = 14695981039346656037ull;
+			const int count = lenv->Get_Light_Count();
+			h ^= static_cast<uint64_t>(count);
+			h *= 1099511628211ull;
+			hashVec3(h, lenv->Get_Equivalent_Ambient());
+			for (int l = 0; l < count; ++l)
+			{
+				const bool isPt = lenv->isPointLight(l);
+				h ^= isPt ? 1ull : 0ull;
+				h *= 1099511628211ull;
+				if (isPt)
+				{
+					hashVec3(h, lenv->getPointDiffuse(l));
+					hashVec3(h, lenv->getPointAmbient(l));
+					hashVec3(h, lenv->getPointCenter(l));
+					hashFloat(h, lenv->getPointIrad(l));
+					hashFloat(h, lenv->getPointOrad(l));
+				}
+				else
+				{
+					hashVec3(h, lenv->Get_Light_Diffuse(l));
+					hashVec3(h, lenv->Get_Light_Direction(l));
+				}
+			}
+			return h;
+		};
+		auto equalVec3Exact = [](const Vector3 &a, const Vector3 &b) -> bool {
+			return a.X == b.X && a.Y == b.Y && a.Z == b.Z;
+		};
+		auto equalEffectiveLightEnv = [&equalVec3Exact](const LightEnvironmentClass *a, const LightEnvironmentClass *b) -> bool {
+			if (a == b) return true;
+			if (!a || !b) return false;
+			const int count = a->Get_Light_Count();
+			if (count != b->Get_Light_Count()) return false;
+			if (!equalVec3Exact(a->Get_Equivalent_Ambient(), b->Get_Equivalent_Ambient())) return false;
+			for (int l = 0; l < count; ++l)
+			{
+				const bool isPt = a->isPointLight(l);
+				if (isPt != b->isPointLight(l)) return false;
+				if (isPt)
+				{
+					if (!equalVec3Exact(a->getPointDiffuse(l), b->getPointDiffuse(l)) ||
+						!equalVec3Exact(a->getPointAmbient(l), b->getPointAmbient(l)) ||
+						!equalVec3Exact(a->getPointCenter(l), b->getPointCenter(l)) ||
+						a->getPointIrad(l) != b->getPointIrad(l) ||
+						a->getPointOrad(l) != b->getPointOrad(l))
+					{
+						return false;
+					}
+				}
+				else
+				{
+					if (!equalVec3Exact(a->Get_Light_Diffuse(l), b->Get_Light_Diffuse(l)) ||
+						!equalVec3Exact(a->Get_Light_Direction(l), b->Get_Light_Direction(l)))
+					{
+						return false;
+					}
+				}
+			}
+			return true;
+		};
+
+		struct InstancedCandidate
+		{
+			PolyRenderTaskClass *task;
+			DX8PolygonRendererClass *renderer;
+			LightEnvironmentClass *lenv;
+			uint64_t lightHash;
+			bool isPreLit;
+			bool normalizeNormals;
+			bool identity;
+			Matrix3D world;
+		};
+		static std::vector<InstancedCandidate> s_instCandidates;
+		static std::vector<Matrix3D> s_instMatrices;
+		s_instCandidates.clear();
+
+		// GeneralsX @bugfix Mr. Meeseeks 26/12/2026 Skip instancing partition if any ineligible task inherits null lenv.
+		bool hasIneligibleNullLenv = false;
+		for (PolyRenderTaskClass *scan = prt; scan != nullptr; scan = scan->Get_Next_Visible())
+		{
+			MeshClass *scanMesh = scan->Peek_Mesh();
+			const bool scanEligible =
+				scanMesh->Get_Base_Vertex_Offset() == 0 &&
+				!scanMesh->Peek_Model()->Get_Flag(MeshModelClass::SKIN) &&
+				!((!!scanMesh->Peek_Model()->Get_Flag(MeshGeometryClass::SORT)) && WW3D::Is_Sorting_Enabled()) &&
+				scanMesh->Get_Alpha_Override() == 1.0f &&
+				!(scanMesh->Get_User_Data() && *(int *)scanMesh->Get_User_Data() == RenderObjClass::USER_DATA_MATERIAL_OVERRIDE);
+			if (!scanEligible && scanMesh->Get_Lighting_Environment() == nullptr)
+			{
+				hasIneligibleNullLenv = true;
+				break;
+			}
+		}
+
+		// Partition eligible opaque rigid tasks out of render_task_head (keeping task alive until batch finishes).
+		LightEnvironmentClass *inheritedLenv = nullptr;
+		while (prt && !hasIneligibleNullLenv)
+		{
+			PolyRenderTaskClass *next_prt = prt->Get_Next_Visible();
+			MeshClass *mesh = prt->Peek_Mesh();
+			const bool eligible =
+				mesh->Get_Base_Vertex_Offset() == 0 &&
+				!mesh->Peek_Model()->Get_Flag(MeshModelClass::SKIN) &&
+				!((!!mesh->Peek_Model()->Get_Flag(MeshGeometryClass::SORT)) && WW3D::Is_Sorting_Enabled()) &&
+				mesh->Get_Alpha_Override() == 1.0f &&
+				!(mesh->Get_User_Data() && *(int *)mesh->Get_User_Data() == RenderObjClass::USER_DATA_MATERIAL_OVERRIDE);
+
+			if (!eligible)
+			{
+				last_prt = prt;
+				prt = next_prt;
+				continue;
+			}
+
+			if (last_prt == nullptr)
+			{
+				render_task_head = next_prt;
+			}
+			else
+			{
+				last_prt->Set_Next_Visible(next_prt);
+			}
+
+			LightEnvironmentClass *taskLenv = mesh->Get_Lighting_Environment();
+			if (taskLenv != nullptr)
+			{
+				inheritedLenv = taskLenv;
+			}
+
+			InstancedCandidate cand;
+			cand.task = prt;
+			cand.renderer = prt->Peek_Polygon_Renderer();
+			cand.lenv = (taskLenv != nullptr) ? taskLenv : inheritedLenv;
+			cand.isPreLit = (cand.lenv == nullptr);
+			cand.lightHash = hashEffectiveLightEnv(cand.lenv);
+			cand.normalizeNormals = (mesh->Get_ObjectScale() != 1.0f);
+			cand.identity = mesh->Is_Transform_Identity();
+
+			if (mesh->Peek_Model()->Get_Flag(MeshModelClass::ALIGNED))
+			{
+				Vector3 mesh_position;
+				Vector3 camera_z_vector;
+				TheDX8MeshRenderer.Peek_Camera()->Get_Transform().Get_Z_Vector(&camera_z_vector);
+				mesh->Get_Transform().Get_Translation(&mesh_position);
+				cand.world.Obj_Look_At(mesh_position, mesh_position + camera_z_vector, 0.0f);
+				cand.identity = false;
+			}
+			else if (mesh->Peek_Model()->Get_Flag(MeshModelClass::ORIENTED))
+			{
+				Vector3 mesh_position;
+				Vector3 camera_position;
+				TheDX8MeshRenderer.Peek_Camera()->Get_Transform().Get_Translation(&camera_position);
+				mesh->Get_Transform().Get_Translation(&mesh_position);
+				cand.world.Obj_Look_At(mesh_position, camera_position, 0.0f);
+				cand.identity = false;
+			}
+			else
+			{
+				cand.world = mesh->Get_Transform();
+			}
+
+			s_instCandidates.push_back(cand);
+			prt = next_prt;
+		}
+
+		if (s_instCandidates.size() > 1u)
+		{
+			std::sort(s_instCandidates.begin(), s_instCandidates.end(),
+				[](const InstancedCandidate &a, const InstancedCandidate &b) {
+					if (a.isPreLit != b.isPreLit) return a.isPreLit > b.isPreLit;
+					if (a.renderer != b.renderer) return a.renderer < b.renderer;
+					if (a.normalizeNormals != b.normalizeNormals) return a.normalizeNormals < b.normalizeNormals;
+					return a.lightHash < b.lightHash;
+				});
+		}
+
+		size_t idx = 0u;
+		while (idx < s_instCandidates.size())
+		{
+			size_t runEnd = idx + 1u;
+			const InstancedCandidate &head = s_instCandidates[idx];
+			while (runEnd < s_instCandidates.size())
+			{
+				const InstancedCandidate &c = s_instCandidates[runEnd];
+				if (c.renderer != head.renderer ||
+					c.normalizeNormals != head.normalizeNormals ||
+					c.lightHash != head.lightHash ||
+					!equalEffectiveLightEnv(c.lenv, head.lenv))
+				{
+					break;
+				}
+				++runEnd;
+			}
+
+			const size_t runCount = runEnd - idx;
+			if (head.lenv != nullptr)
+			{
+				Renderer::Set_Light_Environment(head.lenv);
+			}
+			if (head.normalizeNormals)
+			{
+				DX8Wrapper::Set_DX8_Render_State(D3DRS_NORMALIZENORMALS, TRUE);
+			}
+
+			bool drewInstanced = false;
+			if (runCount >= 2u)
+			{
+				s_instMatrices.resize(runCount);
+				for (size_t k = 0u; k < runCount; ++k)
+				{
+					s_instMatrices[k] = s_instCandidates[idx + k].world;
+				}
+				Renderer::Set_World_Identity();
+				drewInstanced = head.renderer->Render_Instanced(0, s_instMatrices.data(), static_cast<unsigned>(runCount));
+			}
+
+			if (!drewInstanced)
+			{
+				for (size_t k = idx; k < runEnd; ++k)
+				{
+					const InstancedCandidate &c = s_instCandidates[k];
+					if (c.identity)
+					{
+						Renderer::Set_World_Identity();
+					}
+					else
+					{
+						Renderer::Set_Transform(RenderTransform_World, c.world);
+					}
+					c.renderer->Render(0);
+				}
+			}
+
+			if (head.normalizeNormals)
+			{
+				DX8Wrapper::Set_DX8_Render_State(D3DRS_NORMALIZENORMALS, FALSE);
+			}
+
+			idx = runEnd;
+		}
+
+		for (const InstancedCandidate &c : s_instCandidates)
+		{
+			delete c.task;
+		}
+		s_instCandidates.clear();
+
+		prt = render_task_head;
+		last_prt = nullptr;
+	}
 
 	while (prt) {
 
@@ -1735,7 +2029,8 @@ void DX8TextureCategoryClass::Render()
 		MeshClass * mesh = prt->Peek_Mesh();
 
 		if (mesh->Get_Base_Vertex_Offset() == VERTEX_BUFFER_OVERFLOW)	//check if this mesh is valid
-		{	//skip this mesh so it gets rendered later after vertices are filled in.
+		{
+			//skip this mesh so it gets rendered later after vertices are filled in.
 			last_prt = prt;
 			prt = prt->Get_Next_Visible();
 			renderTasksRemaining = true;
@@ -1756,7 +2051,7 @@ void DX8TextureCategoryClass::Render()
 					// Disable texturing on all stages and passes.
 					for (i = 0; i < MeshMatDescClass::MAX_TEX_STAGES; i++)
 					{
-						DX8Wrapper::Set_Texture (i, nullptr);
+						Renderer::Set_Texture (i, nullptr);
 					}
 					break;
 
@@ -1766,11 +2061,11 @@ void DX8TextureCategoryClass::Render()
 					if (pass == mesh->Peek_Model()->Get_Pass_Count() - 1) {
 						for (i = 0; i < MeshMatDescClass::MAX_TEX_STAGES; i++)
 						{
-							DX8Wrapper::Set_Texture (i, Peek_Texture (i));
+							Renderer::Set_Texture (i, Peek_Texture (i));
 						}
 					} else {
 						for (i = 0; i < MAX_TEXTURE_STAGES; i++) {
-							DX8Wrapper::Set_Texture (i, nullptr);
+							Renderer::Set_Texture (i, nullptr);
 						}
 					}
 					break;
@@ -1778,17 +2073,17 @@ void DX8TextureCategoryClass::Render()
 				case MeshGeometryClass::PRELIT_LIGHTMAP_MULTI_TEXTURE:
 
 					// Disable texturing on all but the zeroth stage of each pass.
-					DX8Wrapper::Set_Texture (0, Peek_Texture (0));
+					Renderer::Set_Texture (0, Peek_Texture (0));
 					for (i = 1; i < MeshMatDescClass::MAX_TEX_STAGES; i++)
 					{
-						DX8Wrapper::Set_Texture (i, nullptr);
+						Renderer::Set_Texture (i, nullptr);
 					}
 					break;
 
 				default:
 					for (i = 0; i < MeshMatDescClass::MAX_TEX_STAGES; i++)
 					{
-						DX8Wrapper::Set_Texture (i, Peek_Texture (i));
+						Renderer::Set_Texture (i, Peek_Texture (i));
 					}
 					break;
 			}
@@ -1802,7 +2097,7 @@ void DX8TextureCategoryClass::Render()
 		LightEnvironmentClass * lenv = mesh->Get_Lighting_Environment();
 		if (lenv != nullptr) {
 			SNAPSHOT_SAY(("LightEnvironment, lights: %d",lenv->Get_Light_Count()));
-			DX8Wrapper::Set_Light_Environment(lenv);
+			Renderer::Set_Light_Environment(lenv);
 		}
 		else {
 			SNAPSHOT_SAY(("No light environment"));
@@ -1850,11 +2145,11 @@ void DX8TextureCategoryClass::Render()
 
 		if (identity) {
 			SNAPSHOT_SAY(("Set_World_Identity"));
-			DX8Wrapper::Set_World_Identity();
+			Renderer::Set_World_Identity();
 		}
 		else {
 			SNAPSHOT_SAY(("Set_World_Transform"));
-			DX8Wrapper::Set_Transform(D3DTS_WORLD,*world_transform);
+			Renderer::Set_Transform(RenderTransform_World,*world_transform);
 		}
 
 
@@ -1874,7 +2169,8 @@ void DX8TextureCategoryClass::Render()
 			//non-transparent mesh that will be rendered immediately.  Okay to adjust the shader/material
 			//if necessary
 			if (mesh->Get_Alpha_Override() != 1.0 || (mesh->Get_User_Data() && *(int *)mesh->Get_User_Data() == RenderObjClass::USER_DATA_MATERIAL_OVERRIDE))
-			{	//mesh has material override of some kind
+			{
+				//mesh has material override of some kind
 				//adjust the opacity of this model
 				float oldOpacity=vmaterial->Get_Opacity();
 				Vector3 oldDiffuse;
@@ -1895,22 +2191,23 @@ void DX8TextureCategoryClass::Render()
 				if (mesh->Get_Alpha_Override() != 1.0)
 				{
 					if (mesh->Is_Additive())
-					{	//additvie blended mesh can't switch to alpha or we will get a black outline.
+					{
+						//additvie blended mesh can't switch to alpha or we will get a black outline.
 						//so adjust diffuse color instead.
 						vmaterial->Set_Diffuse(mesh->Get_Alpha_Override(),mesh->Get_Alpha_Override(),mesh->Get_Alpha_Override());
 						theAlphaShader = theShader;	//keep using additive blending.
 					}
 					vmaterial->Set_Opacity(mesh->Get_Alpha_Override());
-					DX8Wrapper::Set_Shader(theAlphaShader);
-					DX8Wrapper::Apply_Render_State_Changes();
-					DX8Wrapper::Set_DX8_Render_State(D3DRS_ALPHAREF,(int)((float)0x60*mesh->Get_Alpha_Override()));
+					Renderer::Set_Shader(theAlphaShader);
+					Renderer::Apply_Render_State_Changes();
+					Renderer::Set_Alpha_Test_Reference((int)((float)0x60*mesh->Get_Alpha_Override()));
 
 					renderer->Render(mesh->Get_Base_Vertex_Offset());
 
-					DX8Wrapper::Set_DX8_Render_State(D3DRS_ALPHAREF,0x60);
+					Renderer::Set_Alpha_Test_Reference(0x60);
 					vmaterial->Set_Opacity(oldOpacity);	//restore previous value
 					vmaterial->Set_Diffuse(oldDiffuse.X,oldDiffuse.Y,oldDiffuse.Z);
-					DX8Wrapper::Set_Shader(theShader);	//restore previous value
+					Renderer::Set_Shader(theShader);	//restore previous value
 				}
 				else
 					renderer->Render(mesh->Get_Base_Vertex_Offset());
@@ -1919,8 +2216,8 @@ void DX8TextureCategoryClass::Render()
 				{	oldMapper->Set_LastUsedSyncTime(oldUVOffsetSyncTime);
 					oldMapper->Set_Current_UV_Offset(oldUVOffset);
 				}
-				DX8Wrapper::Set_Material(nullptr);	//force a reset of vertex material since we secretly changed opacity
-				DX8Wrapper::Set_Material(vmaterial);	//restore previous material.
+				Renderer::Set_Material(nullptr);	//force a reset of vertex material since we secretly changed opacity
+				Renderer::Set_Material(vmaterial);	//restore previous material.
 			}
 			else
 				renderer->Render(mesh->Get_Base_Vertex_Offset());
@@ -2201,8 +2498,8 @@ void DX8MeshRendererClass::Flush()
 		Render_FVF_Category_Container_List_Delayed_Passes(*texture_category_container_lists_rigid[i]);
 	}
 
-	DX8Wrapper::Set_Vertex_Buffer(nullptr);
-	DX8Wrapper::Set_Index_Buffer(nullptr,0);
+	Renderer::Set_Vertex_Buffer(nullptr);
+	Renderer::Set_Index_Buffer(nullptr,0);
 }
 
 
@@ -2278,7 +2575,6 @@ void DX8MeshRendererClass::Invalidate( bool shutdown)
 
 	texture_category_container_lists_rigid.Delete_All();
 }
-
 
 
 

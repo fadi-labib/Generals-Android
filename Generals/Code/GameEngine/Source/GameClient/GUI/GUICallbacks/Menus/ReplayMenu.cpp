@@ -31,7 +31,6 @@
 #include "PreRTS.h"	// This must go first in EVERY cpp file in the GameEngine
 
 
-#include "Lib/BaseType.h"
 #include "Common/FileSystem.h"
 #include "Common/GameEngine.h"
 #include "Common/GameState.h"
@@ -46,14 +45,19 @@
 #include "GameClient/MessageBox.h"
 #include "GameClient/MapUtil.h"
 #include "GameClient/Mouse.h"
+#include <list>
 #include "GameClient/GameText.h"
 #include "GameClient/GameWindowTransitions.h"
 
-typedef UnicodeString ReplayName;
-typedef UnicodeString TooltipString;
-typedef std::map<ReplayName, TooltipString> ReplayTooltipMap;
+// GeneralsX @feature Captain97r 05/12/2026 Keep the full replay path when both directories contain the same filename.
+struct ReplayListEntry
+{
+	UnicodeString path;
+	UnicodeString tooltip;
+};
 
-static ReplayTooltipMap replayTooltipCache;
+static std::list<ReplayListEntry> replayMenuEntries;
+static std::list<ReplayListEntry> popupReplayEntries;
 
 // window ids -------------------------------------------------------------------------------------
 static NameKeyType parentReplayMenuID = NAMEKEY_INVALID;
@@ -87,32 +91,19 @@ static Bool callDelete = FALSE;
 void deleteReplayFlag() { callDelete = TRUE;}
 void copyReplayFlag() { callCopy = TRUE;}
 
-UnicodeString GetReplayFilenameFromListbox(GameWindow *listbox, Int index)
+static UnicodeString getReplayPathFromListbox(GameWindow *listbox, Int index)
 {
-	UnicodeString fname = GadgetListBoxGetText(listbox, index);
-
-	if (fname == TheGameText->fetch("GUI:LastReplay"))
-	{
-		fname.translate(TheRecorder->getLastReplayFileName());
-	}
-
-	UnicodeString ext;
-	ext.translate(TheRecorder->getReplayExtention());
-	fname.concat(ext);
-
-	return fname;
+	const ReplayListEntry *entry = static_cast<ReplayListEntry *>(GadgetListBoxGetItemData(listbox, index));
+	return entry ? entry->path : UnicodeString::TheEmptyString;
 }
 
 //-------------------------------------------------------------------------------------------------
 
 static Bool readReplayMapInfo(const AsciiString& filename, RecorderClass::ReplayHeader &header, ReplayGameInfo &info, const MapMetaData *&mapData)
 {
-	header.forPlayback = FALSE;
-	header.filename = filename;
-
-	if (TheRecorder != nullptr && TheRecorder->readReplayHeader(header))
+	if (TheRecorder != nullptr && TheRecorder->readReplayHeader(header, filename, FALSE))
 	{
-		if (ParseAsciiStringToGameInfo(&info, header.gameOptions))
+		if (ParseAsciiStringToGameInfo(&info, header.gameOptions, header.simulationRate))
 		{
 			if (TheMapCache != nullptr)
 				mapData = TheMapCache->findMap(info.getMap());
@@ -162,8 +153,7 @@ static UnicodeString createMapName(const AsciiString& filename, const ReplayGame
 	{
 		// TheSuperHackers @bugfix helmutbuhler 08/03/2025 Just use the filename.
 		// Displaying a long map path string would break the map list gui.
-		const char* filename = info.getMap().reverseFind('\\');
-		mapName.translate(filename ? filename + 1 : info.getMap());
+		mapName.translate(getFileName(info.getMap().str()));
 	}
 	else
 	{
@@ -189,11 +179,9 @@ static void showReplayTooltip(GameWindow* window, WinInstanceData* instData, Uns
 		return;
 	}
 
-	UnicodeString replayFileName = GetReplayFilenameFromListbox(window, row);
-
-	ReplayTooltipMap::const_iterator it = replayTooltipCache.find(replayFileName);
-	if (it != replayTooltipCache.end())
-		TheMouse->setCursorTooltip(it->second, -1, nullptr, 1.5f);
+	const ReplayListEntry *entry = static_cast<ReplayListEntry *>(GadgetListBoxGetItemData(window, row));
+	if (entry)
+		TheMouse->setCursorTooltip(entry->tooltip, -1, nullptr, 1.5f);
 	else
 		TheMouse->setCursorTooltip(UnicodeString::TheEmptyString);
 }
@@ -232,14 +220,14 @@ static UnicodeString buildReplayTooltip(RecorderClass::ReplayHeader header, Repl
 //-------------------------------------------------------------------------------------------------
 /** Populate the listbox with the names of the available replay files */
 //-------------------------------------------------------------------------------------------------
-void PopulateReplayFileListbox(GameWindow *listbox)
+void PopulateReplayFileListbox(GameWindow *listbox, const AsciiString &directory)
 {
-	replayTooltipCache.clear();
-
 	if (!TheMapCache)
 		return;
 
 	GadgetListBoxReset(listbox);
+	std::list<ReplayListEntry> &entries = directory.isEmpty() ? replayMenuEntries : popupReplayEntries;
+	entries.clear();
 	const Int listboxLength = GadgetListBoxGetListLength(listbox);
 	const Int columns = GadgetListBoxGetNumColumns(listbox);
 
@@ -271,31 +259,34 @@ void PopulateReplayFileListbox(GameWindow *listbox)
 	FilenameList replayFilenames;
 	FilenameListIter it;
 
-	TheFileSystem->getFileListInDirectory(TheRecorder->getReplayDir(), asciisearch, replayFilenames, FALSE);
+	if (directory.isEmpty())
+	{
+		TheFileSystem->getFileListInDirectory(TheRecorder->getReplayDir(30), asciisearch, replayFilenames, FALSE);
+		TheFileSystem->getFileListInDirectory(TheRecorder->getReplayDir(60), asciisearch, replayFilenames, FALSE);
+	}
+	else
+		TheFileSystem->getFileListInDirectory(directory, asciisearch, replayFilenames, FALSE);
 
 	TheMapCache->updateCache();
 
 	for (it = replayFilenames.begin(); it != replayFilenames.end(); ++it)
 	{
 		// just want the filename
-		// GeneralsX @bugfix copilot 12/03/2026 Handle both slash styles and avoid nullptr + 1 when no separator is found.
-		const char *filenameNoPath = (*it).reverseFind('\\');
-		if (!filenameNoPath)
-		{
-			filenameNoPath = (*it).reverseFind('/');
-		}
-		asciistr.set(filenameNoPath ? filenameNoPath + 1 : (*it).str());
+		asciistr.set(getFileName((*it).str()));
 
 		RecorderClass::ReplayHeader header;
 		ReplayGameInfo info;
 		const MapMetaData *mapData;
 
-		if (readReplayMapInfo(asciistr, header, info, mapData))
+		const AsciiString &path = *it;
+		if (readReplayMapInfo(path, header, info, mapData))
 		{
 			// columns are: name, date, version, map, extra
 
 			// name
 			UnicodeString replayNameToShow = createReplayName(asciistr);
+			if (directory.isEmpty())
+				replayNameToShow.concat(header.simulationRate == 60 ? L" (60 Hz)" : L" (30 Hz)");
 
 			// TheSuperHackers @tweak Caball009 07/02/2026 Display both time and date instead of only time.
 			const UnicodeString displayTimeBuffer = getUnicodeTimeBuffer(header.timeVal);
@@ -306,12 +297,6 @@ void PopulateReplayFileListbox(GameWindow *listbox)
 			// map
 			UnicodeString mapStr = createMapName(asciistr, info, mapData);
 
-			// tooltip
-			UnicodeString tooltipStr = buildReplayTooltip(header, info);
-
-			UnicodeString key;
-			key.translate(asciistr);
-			replayTooltipCache[key] = tooltipStr;
 
 			// pick a color
 			Color color;
@@ -360,6 +345,12 @@ void PopulateReplayFileListbox(GameWindow *listbox)
 
 			const Int insertionIndex = GadgetListBoxAddEntryText(listbox, replayNameToShow, color, -1, 0);
 			DEBUG_ASSERTCRASH(insertionIndex >= 0, ("Expects valid index"));
+			if (insertionIndex < 0)
+				break;
+			entries.emplace_back();
+			entries.back().path.translate(path);
+			entries.back().tooltip = buildReplayTooltip(header, info);
+			GadgetListBoxSetItemData(listbox, &entries.back(), insertionIndex);
 
 			// TheSuperHackers @info Caball009 09/02/2026 Original replay menu has 4 columns; the code now supports a future 5-column layout.
 			// If there aren't two columns for time and date, concatenate them for a single column.
@@ -426,7 +417,7 @@ void ReplayMenuInit( WindowLayout *layout, void *userData )
 
 	//Load the listbox shiznit
 	GadgetListBoxReset(listboxReplayFiles);
-	PopulateReplayFileListbox(listboxReplayFiles);
+	PopulateReplayFileListbox(listboxReplayFiles, AsciiString::TheEmptyString);
 
 #if defined(RTS_DEBUG)
 	WinInstanceData instData;
@@ -554,6 +545,27 @@ WindowMsgHandledType ReplayMenuInput( GameWindow *window, UnsignedInt msg,
 
 }
 
+static void handleReplayLoadFailure()
+{
+	UnicodeString title = TheGameText->FETCH_OR_SUBSTITUTE("GUI:ReplayLoadFailedTitle", L"REPLAY CANNOT BE LOADED");
+	UnicodeString body = TheGameText->FETCH_OR_SUBSTITUTE("GUI:ReplayLoadFailed", L"The replay file could not be opened or is invalid.");
+
+	MessageBoxOk(title, body, nullptr);
+
+	GadgetListBoxReset(listboxReplayFiles);
+	PopulateReplayFileListbox(listboxReplayFiles, AsciiString::TheEmptyString);
+}
+
+static void showReplayMapNotFound()
+{
+	UnicodeString title = TheGameText->FETCH_OR_SUBSTITUTE("GUI:ReplayMapNotFoundTitle", L"MAP NOT FOUND");
+	UnicodeString body = TheGameText->FETCH_OR_SUBSTITUTE("GUI:ReplayMapNotFound", L"This replay cannot be loaded because the map was not found on this device.");
+
+	MessageBoxOk(title, body, nullptr);
+}
+
+//-------------------------------------------------------------------------------------------------
+
 void reallyLoadReplay()
 {
 	UnicodeString filename;
@@ -565,16 +577,40 @@ void reallyLoadReplay()
 		return;
 	}
 
-	filename = GetReplayFilenameFromListbox(listboxReplayFiles, selected);
+	filename = getReplayPathFromListbox(listboxReplayFiles, selected);
 
 	AsciiString asciiFilename;
 	asciiFilename.translate(filename);
 
-	TheRecorder->playbackFile(asciiFilename);
+	// TheSuperHackers @bugfix bobtista 25/07/2026 Re-validate the replay before starting playback.
+	// The user can delete the file while the version mismatch prompt is open, in which case the
+	// listbox entry is stale. Prompts the same message box as loadReplay and refreshes the list.
+	RecorderClass::ReplayHeader header;
+	ReplayGameInfo info;
+	const MapMetaData *mapData;
 
-	if(parentReplayMenu != nullptr)
+	if(!readReplayMapInfo(asciiFilename, header, info, mapData))
 	{
-		parentReplayMenu->winHide(TRUE);
+		handleReplayLoadFailure();
+		return;
+	}
+
+	if(mapData == nullptr)
+	{
+		showReplayMapNotFound();
+		return;
+	}
+
+	if(TheRecorder->playbackFile(asciiFilename))
+	{
+		if(parentReplayMenu != nullptr)
+		{
+			parentReplayMenu->winHide(TRUE);
+		}
+	}
+	else
+	{
+		handleReplayLoadFailure();
 	}
 }
 
@@ -591,19 +627,13 @@ static void loadReplay(UnicodeString filename)
 	{
 		// TheSuperHackers @bugfix Prompts a message box when the replay was deleted by the user while the Replay Menu was opened.
 
-		UnicodeString title = TheGameText->FETCH_OR_SUBSTITUTE("GUI:ReplayFileNotFoundTitle", L"REPLAY NOT FOUND");
-		UnicodeString body = TheGameText->FETCH_OR_SUBSTITUTE("GUI:ReplayFileNotFound", L"This replay cannot be loaded because the file no longer exists on this device.");
-
-		MessageBoxOk(title, body, nullptr);
+		handleReplayLoadFailure();
 	}
 	else if(mapData == nullptr)
 	{
 		// TheSuperHackers @bugfix Prompts a message box when the map used by the replay was not found.
 
-		UnicodeString title = TheGameText->FETCH_OR_SUBSTITUTE("GUI:ReplayMapNotFoundTitle", L"MAP NOT FOUND");
-		UnicodeString body = TheGameText->FETCH_OR_SUBSTITUTE("GUI:ReplayMapNotFound", L"This replay cannot be loaded because the map was not found on this device.");
-
-		MessageBoxOk(title, body, nullptr);
+		showReplayMapNotFound();
 	}
 	else if(!TheRecorder->replayMatchesGameVersion(header))
 	{
@@ -613,11 +643,18 @@ static void loadReplay(UnicodeString filename)
 	}
 	else
 	{
-		TheRecorder->playbackFile(asciiFilename);
-
-		if(parentReplayMenu != nullptr)
+		// TheSuperHackers @bugfix bobtista 25/07/2026 Keep the Replay Menu open when the playback
+		// could not be started, for example when the replay was deleted after it was validated above.
+		if(TheRecorder->playbackFile(asciiFilename))
 		{
-			parentReplayMenu->winHide(TRUE);
+			if(parentReplayMenu != nullptr)
+			{
+				parentReplayMenu->winHide(TRUE);
+			}
+		}
+		else
+		{
+			handleReplayLoadFailure();
 		}
 	}
 }
@@ -671,7 +708,7 @@ WindowMsgHandledType ReplayMenuSystem( GameWindow *window, UnsignedInt msg,
 
 					if (rowSelected >= 0)
 					{
-						UnicodeString filename = GetReplayFilenameFromListbox(listboxReplayFiles, rowSelected);
+						UnicodeString filename = getReplayPathFromListbox(listboxReplayFiles, rowSelected);
 						loadReplay(filename);
 					}
 				}
@@ -697,7 +734,7 @@ WindowMsgHandledType ReplayMenuSystem( GameWindow *window, UnsignedInt msg,
 						break;
 					}
 
-					filename = GetReplayFilenameFromListbox(listboxReplayFiles, selected);
+					filename = getReplayPathFromListbox(listboxReplayFiles, selected);
 
 					AsciiString asciiFilename;
 					asciiFilename.translate(filename);
@@ -724,7 +761,7 @@ WindowMsgHandledType ReplayMenuSystem( GameWindow *window, UnsignedInt msg,
 						break;
 					}
 
-					filename = GetReplayFilenameFromListbox(listboxReplayFiles, selected);
+					filename = getReplayPathFromListbox(listboxReplayFiles, selected);
 					loadReplay(filename);
 				}
 			}
@@ -744,7 +781,7 @@ WindowMsgHandledType ReplayMenuSystem( GameWindow *window, UnsignedInt msg,
 					MessageBoxOk(TheGameText->fetch("GUI:NoFileSelected"),TheGameText->fetch("GUI:PleaseSelectAFile"), nullptr);
 					break;
 				}
-				filename = GetReplayFilenameFromListbox(listboxReplayFiles, selected);
+				filename = getReplayPathFromListbox(listboxReplayFiles, selected);
 				MessageBoxYesNo(TheGameText->fetch("GUI:DeleteFile"), TheGameText->fetch("GUI:AreYouSureDelete"), deleteReplayFlag, nullptr);
 			}
 			else if( controlID == buttonCopyID )
@@ -756,7 +793,7 @@ WindowMsgHandledType ReplayMenuSystem( GameWindow *window, UnsignedInt msg,
 					MessageBoxOk(TheGameText->fetch("GUI:NoFileSelected"),TheGameText->fetch("GUI:PleaseSelectAFile"), nullptr);
 					break;
 				}
-				filename = GetReplayFilenameFromListbox(listboxReplayFiles, selected);
+				filename = getReplayPathFromListbox(listboxReplayFiles, selected);
 				MessageBoxYesNo(TheGameText->fetch("GUI:CopyReplay"), TheGameText->fetch("GUI:AreYouSureCopy"), copyReplayFlag, nullptr);
 			}
 			break;
@@ -780,9 +817,7 @@ void deleteReplay()
 		return;
 	}
 	AsciiString filename, translate;
-	filename = TheRecorder->getReplayDir();
-	translate.translate(GetReplayFilenameFromListbox(listboxReplayFiles, selected));
-	filename.concat(translate);
+	filename.translate(getReplayPathFromListbox(listboxReplayFiles, selected));
 	if(DeleteFile(filename.str()) == 0)
 	{
 		char buffer[1024];
@@ -794,7 +829,7 @@ void deleteReplay()
 	}
 	//Load the listbox shiznit
 	GadgetListBoxReset(listboxReplayFiles);
-	PopulateReplayFileListbox(listboxReplayFiles);
+	PopulateReplayFileListbox(listboxReplayFiles, AsciiString::TheEmptyString);
 }
 
 
@@ -808,27 +843,33 @@ void copyReplay()
 		MessageBoxOk(TheGameText->fetch("GUI:NoFileSelected"),TheGameText->fetch("GUI:PleaseSelectAFile"), nullptr);
 		return;
 	}
-	AsciiString filename, translate;
-	filename = TheRecorder->getReplayDir();
-	translate.translate(GetReplayFilenameFromListbox(listboxReplayFiles, selected));
-	filename.concat(translate);
+	AsciiString filename;
+	filename.translate(getReplayPathFromListbox(listboxReplayFiles, selected));
 
+	AsciiString newFilename;
+#ifdef _WIN32
 	char path[1024];
 	LPITEMIDLIST pidl;
 	SHGetSpecialFolderLocation(nullptr, CSIDL_DESKTOPDIRECTORY, &pidl);
 	SHGetPathFromIDList(pidl,path);
-	AsciiString newFilename;
 	newFilename.set(path);
+#else
+	// GeneralsX @bugfix khiziresmars 20/12/2026 The shell folder stubs fail on POSIX and leave path uninitialized;
+	// copy to $HOME/Desktop instead.
+	const char *home = getenv("HOME");
+	newFilename.set(home ? home : ".");
+	newFilename.concat("/Desktop");
+#endif
 	// GeneralsX @bugfix copilot 12/03/2026 Use POSIX separator on non-Windows to avoid creating literal backslash filenames.
 #ifdef _WIN32
 	newFilename.concat("\\");
 #else
 	newFilename.concat("/");
 #endif
-	newFilename.concat(translate);
+	newFilename.concat(getFileName(filename.str()));
 	if(CopyFile(filename.str(),newFilename.str(), FALSE) == 0)
 	{
-		wchar_t buffer[1024];
+		WideChar buffer[1024];
 		FormatMessageW( FORMAT_MESSAGE_FROM_SYSTEM, nullptr, GetLastError(), 0, buffer, ARRAY_SIZE(buffer), nullptr);
 		UnicodeString errorStr;
 		errorStr.set(buffer);
@@ -837,4 +878,3 @@ void copyReplay()
 	}
 
 }
-

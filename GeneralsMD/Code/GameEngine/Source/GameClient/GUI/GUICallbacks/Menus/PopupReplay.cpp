@@ -73,9 +73,8 @@ static time_t s_fileSavePopupStartTime = 0;
 static const time_t s_fileSavePopupDuration = 1000;
 
 // PUBLIC FUNCTIONS ///////////////////////////////////////////////////////////////////////////////
-extern void PopulateReplayFileListbox(GameWindow *listbox);
+extern void PopulateReplayFileListbox(GameWindow *listbox, const AsciiString &directory);
 extern void ScoreScreenEnableControls(Bool enable);
-extern UnicodeString GetReplayFilenameFromListbox(GameWindow *listbox, Int index);
 extern std::string LastReplayFileName;
 
 //-------------------------------------------------------------------------------------------------
@@ -138,7 +137,8 @@ void PopupReplayInit( WindowLayout *layout, void *userData )
 	DEBUG_ASSERTCRASH( listboxGames != nullptr, ("PopupReplayInit - Unable to find games listbox") );
 
 	// populate the listbox with the save games on disk
-	PopulateReplayFileListbox(listboxGames);
+	// GeneralsX @feature Captain97r 12/12/2026 Save the last replay in its original directory, even after returning to the shell.
+	PopulateReplayFileListbox(listboxGames, TheRecorder->getRecordingDir());
 
 	GameWindow *textEntryReplayName = TheWindowManager->winGetWindowFromId( parent, textEntryReplayNameKey );
 	GadgetTextEntrySetText(textEntryReplayName, UnicodeString::TheEmptyString);
@@ -251,7 +251,7 @@ static void saveReplay( UnicodeString filename )
 		translated.translate(filename);
 	}
 
-	AsciiString fullPath = TheRecorder->getReplayDir();
+	AsciiString fullPath = TheRecorder->getRecordingDir();
 	fullPath.concat(translated);
 	fullPath.concat(TheRecorder->getReplayExtention());
 
@@ -271,7 +271,7 @@ void reallySaveReplay()
 	AsciiString filename = replayPath.c_str();
 
 	AsciiString oldFilename;
-	oldFilename = TheRecorder->getReplayDir();
+	oldFilename = TheRecorder->getRecordingDir();
 	oldFilename.concat(LastReplayFileName.c_str());
 	oldFilename.concat(TheRecorder->getReplayExtention());
 
@@ -282,7 +282,7 @@ void reallySaveReplay()
 	{
 		if(DeleteFile(filename.str()) == 0)
 		{
-			wchar_t buffer[1024];
+			WideChar buffer[1024];
 			FormatMessageW ( FORMAT_MESSAGE_FROM_SYSTEM, nullptr, GetLastError(), 0, buffer, ARRAY_SIZE(buffer), nullptr);
 			UnicodeString errorStr;
 			errorStr.set(buffer);
@@ -299,7 +299,7 @@ void reallySaveReplay()
 			DEBUG_ASSERTCRASH( listboxGames != nullptr, ("reallySaveReplay - Unable to find games listbox") );
 
 			// populate the listbox with the save games on disk
-			PopulateReplayFileListbox(listboxGames);
+			PopulateReplayFileListbox(listboxGames, TheRecorder->getRecordingDir());
 			return;
 		}
 	}
@@ -307,7 +307,7 @@ void reallySaveReplay()
 	// copy the replay to the right place
 	if(CopyFile(oldFilename.str(),filename.str(), FALSE) == 0)
 	{
-		wchar_t buffer[1024];
+		WideChar buffer[1024];
 		FormatMessageW( FORMAT_MESSAGE_FROM_SYSTEM, nullptr, GetLastError(), 0, buffer, ARRAY_SIZE(buffer), nullptr);
 		UnicodeString errorStr;
 		errorStr.set(buffer);
@@ -326,7 +326,7 @@ void reallySaveReplay()
 	DEBUG_ASSERTCRASH( listboxGames != nullptr, ("reallySaveReplay - Unable to find games listbox") );
 
 	// populate the listbox with the save games on disk
-	PopulateReplayFileListbox(listboxGames);
+	PopulateReplayFileListbox(listboxGames, TheRecorder->getRecordingDir());
 
 	ShowReplaySavedPopup(TRUE);
 	s_fileSavePopupStartTime = timeGetTime();

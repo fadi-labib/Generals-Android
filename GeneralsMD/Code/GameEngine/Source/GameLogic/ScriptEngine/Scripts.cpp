@@ -43,8 +43,6 @@
 //-----------------------------------------------------------------------------
 #include "PreRTS.h"	// This must go first in EVERY cpp file in the GameEngine
 
-#include "Lib/BaseType.h"
-
 #define DEFINE_BUILDABLE_STATUS_NAMES
 #define DEFINE_OBJECT_STATUS_NAMES
 #define DEFINE_SCIENCE_AVAILABILITY_NAMES
@@ -59,6 +57,7 @@
 #include "Common/Xfer.h"
 
 #include "GameClient/ShellHooks.h"
+#include "GameClient/View.h"
 
 #include "GameLogic/AI.h"
 #include "GameLogic/Object.h"
@@ -128,8 +127,20 @@ void SignalUIInteraction(Int interaction)
 
 // Changing the order or meaning of either of these will require you to update the maps
 // in a meaningful way. If there are new entries, add them to the end, rather than the middle.
-const char *Surfaces[] = { "Ground", "Air", "Ground or Air", };
-const char *ShakeIntensities[] = { "Subtle", "Normal", "Strong", "Severe", "Cine_Extreme", "Cine_Insane" };
+const char *Surfaces[] = {
+	"Ground",
+	"Air",
+	"Ground or Air"
+};
+const char *ShakeIntensities[] = {
+	"Subtle",
+	"Normal",
+	"Strong",
+	"Severe",
+	"Cine_Extreme",
+	"Cine_Insane"
+};
+static_assert(ARRAY_SIZE(ShakeIntensities) == View::SHAKE_COUNT, "Incorrect array size");
 
 enum { K_SCRIPT_LIST_DATA_VERSION_1 = 1,
 			K_SCRIPT_GROUP_DATA_VERSION_1 = 1,
@@ -903,16 +914,13 @@ m_easy(true),
 m_normal(true),
 m_hard(true),
 m_delayEvaluationSeconds(0),
-m_conditionTime(0),
-m_conditionExecutedCount(0),
 m_frameToEvaluateAt(0),
 m_isSubroutine(false),
 m_hasWarnings(false),
 m_nextScript(nullptr),
 m_condition(nullptr),
 m_action(nullptr),
-m_actionFalse(nullptr),
-m_curTime(0.0f)
+m_actionFalse(nullptr)
 {
 }
 
@@ -949,13 +957,19 @@ void Script::crc( Xfer *xfer )
 // ------------------------------------------------------------------------------------------------
 /** Xfer method
 	* Version Info:
-	* 1: Initial version */
+	* 1: Initial version
+	* 2: TheSuperHackers @bugfix bobtista 13/08/2026 Save the next evaluation frame of delayed scripts
+	*/
 // ------------------------------------------------------------------------------------------------
 void Script::xfer( Xfer *xfer )
 {
 
 	// version
+#if RETAIL_COMPATIBLE_XFER_SAVE
 	XferVersion currentVersion = 1;
+#else
+	XferVersion currentVersion = 2;
+#endif
 	XferVersion version = currentVersion;
 	xfer->xferVersion( &version, currentVersion );
 
@@ -963,6 +977,11 @@ void Script::xfer( Xfer *xfer )
 	Bool active = isActive();
 	xfer->xferBool( &active );
 	setActive( active );
+
+	if( version >= 2 )
+	{
+		xfer->xferUnsignedInt( &m_frameToEvaluateAt );
+	}
 
 }
 
@@ -1684,6 +1703,8 @@ Bool Condition::ParseConditionDataChunk(DataChunkInput &file, DataChunkInfo *inf
 		}
 	}
 	pCondition->m_numParms =file.readInt();
+	if (pCondition->m_numParms < 0 || pCondition->m_numParms > MAX_PARMS)
+		throw ERROR_CORRUPT_FILE_FORMAT;
 	Int i;
 	for (i=0; i<pCondition->m_numParms; i++)
 	{
@@ -1693,8 +1714,12 @@ Bool Condition::ParseConditionDataChunk(DataChunkInput &file, DataChunkInfo *inf
 	if (file.getChunkVersion() < K_SCRIPT_CONDITION_VERSION_2) {
 		for (int j = 0; ParameterChangesVer2[j] != -1; ++j) {
 			if (pCondition->m_conditionType == ParameterChangesVer2[j]) {
+				// TheSuperHackers @fix stephanmeesters 23/10/2026 Expect exactly two parameters after parsing version 1 data.
+				if (pCondition->m_numParms != 2)
+					throw ERROR_CORRUPT_FILE_FORMAT;
 				pCondition->m_parms[pCondition->m_numParms] = newInstance(Parameter)(Parameter::SURFACES_ALLOWED, 3);
 				pCondition->m_numParms = 3;
+				break;
 			}
 		}
 	}
@@ -2226,6 +2251,8 @@ Parameter *Parameter::ReadParameter(DataChunkInput &file)
 		}
     else
     {
+			if (pParm->m_int < 0 || pParm->m_int >= KINDOF_COUNT)
+				throw ERROR_CORRUPT_FILE_FORMAT;
 			// Seems weird, but this is so WB will load them into the proper format.
 			pParm->m_string = kindofNames[pParm->m_int];
 		}
@@ -2453,6 +2480,8 @@ ScriptAction *ScriptAction::ParseAction(DataChunkInput &file, DataChunkInfo *inf
 	at2->m_firstMapUsed = TheGlobalData->m_mapName;
 #endif
 	pScriptAction->m_numParms =file.readInt();
+	if (pScriptAction->m_numParms < 0 || pScriptAction->m_numParms > MAX_PARMS)
+		throw ERROR_CORRUPT_FILE_FORMAT;
 	Int i;
 	for (i=0; i<pScriptAction->m_numParms; i++)
 	{

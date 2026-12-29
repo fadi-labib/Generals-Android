@@ -29,6 +29,8 @@
 
 #pragma once
 
+#include "Common/SimulationValue.h"
+
 // INCLUDES ///////////////////////////////////////////////////////////////////////////////////////
 #include "GameLogic/Module/UpdateModule.h"
 #include "Common/KindOf.h"
@@ -38,7 +40,7 @@
 class EnemyNearUpdateModuleData : public UpdateModuleData
 {
 public:
-	UnsignedInt m_enemyScanDelayTime;
+	SimulationFrameValue<UnsignedInt> m_enemyScanDelayTime;
 
 	EnemyNearUpdateModuleData()
 	{
@@ -51,7 +53,7 @@ public:
 		static const FieldParse dataFieldParse[] =
 		{
 			{ "ScanDelayTime",		INI::parseDurationUnsignedInt,		nullptr, offsetof( EnemyNearUpdateModuleData, m_enemyScanDelayTime ) },
-			{ 0, 0, 0, 0 }
+			{ nullptr, nullptr, nullptr, 0 }
 		};
     p.add(dataFieldParse);
 	}

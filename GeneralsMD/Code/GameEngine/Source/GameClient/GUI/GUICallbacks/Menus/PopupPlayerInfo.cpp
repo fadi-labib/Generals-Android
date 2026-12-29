@@ -48,6 +48,7 @@
 #include "GameClient/GadgetStaticText.h"
 #include "GameClient/Display.h"
 #include "GameClient/MessageBox.h"
+#if defined(SAGE_USE_GAMESPY) || defined(SAGE_USE_NGMP)
 #include "GameNetwork/GameSpyOverlay.h"
 #include "GameNetwork/GameSpy/PeerDefs.h"
 #include "GameNetwork/GameSpy/PeerThread.h"
@@ -57,10 +58,20 @@
 #include "GameNetwork/GameSpy/BuddyThread.h"
 #include "GameNetwork/GameSpy/GSConfig.h"
 #include "GameNetwork/GameSpy/LobbyUtils.h"
+#endif
+
+#if defined(SAGE_USE_NGMP)
+#include "GameNetwork/GeneralsOnline/OnlineServices_Manager.h"
+#include "GameNetwork/GeneralsOnline/OnlineServices_Auth.h"
+#include "GameNetwork/GeneralsOnline/NGMP_interfaces.h"
+#endif
 
 #include "WWDownload/Registry.h"
 
+#include <Utility/algorithm_adapter.h>
 
+
+#if defined(SAGE_USE_GAMESPY) || defined(SAGE_USE_NGMP)
 // PRIVATE DATA ///////////////////////////////////////////////////////////////////////////////////
 // window ids ------------------------------------------------------------------------------
 static NameKeyType parentID = NAMEKEY_INVALID;
@@ -143,7 +154,7 @@ static Int getTotalDisconnectsFromFile(Int playerID)
 
 	UserPreferences pref;
 	AsciiString userPrefFilename;
-	userPrefFilename.format("GeneralsOnline\\MiscPref%d.ini", playerID);
+	userPrefFilename.format("GeneralsOnline/MiscPref%d.ini", playerID);
 	DEBUG_LOG(("getTotalDisconnectsFromFile - reading stats from file %s", userPrefFilename.str()));
 	pref.load(userPrefFilename);
 
@@ -211,7 +222,7 @@ void GetAdditionalDisconnectsFromUserFile(PSPlayerStats *stats)
 
 	UserPreferences pref;
 	AsciiString userPrefFilename;
-	userPrefFilename.format("GeneralsOnline\\MiscPref%d.ini", stats->id);
+	userPrefFilename.format("GeneralsOnline/MiscPref%d.ini", stats->id);
 	DEBUG_LOG(("GetAdditionalDisconnectsFromUserFile - reading stats from file %s", userPrefFilename.str()));
 	pref.load(userPrefFilename);
 
@@ -264,6 +275,7 @@ void SetLookAtPlayer( Int id, AsciiString nick)
 	lookAtPlayerID = id;
 	lookAtPlayerName = nick.str();
 }
+#endif
 
 //	BATTLE_HONOR_LADDER_CHAMP		= 0x0000001,
 //	BATTLE_HONOR_STREAK					= 0x0000002,
@@ -308,9 +320,8 @@ void BattleHonorTooltip(GameWindow *window,
 		return;
 	}
 
-	// GeneralsX @build BenderAI 12/02/2026 64-bit safe pointer casts
-	Int battleHonor = static_cast<Int>(reinterpret_cast<intptr_t>(GadgetListBoxGetItemData( window, row, col )));
-	Int extraValue = static_cast<Int>(reinterpret_cast<intptr_t>(GadgetListBoxGetItemData( window, row - 1, col )));
+	Int battleHonor = (Int)(intptr_t)GadgetListBoxGetItemData( window, row, col );
+	Int extraValue = (Int)(intptr_t)GadgetListBoxGetItemData( window, row - 1, col );
 	if (battleHonor == 0)
 	{
 		//DEBUG_CRASH(("No Battle Honor in listbox row %d, col %d!", row, col));
@@ -389,8 +400,6 @@ void BattleHonorTooltip(GameWindow *window,
 			TheMouse->setCursorTooltip( TheGameText->fetch("TOOLTIP:BattleHonorFairPlay"), -1, nullptr, tooltipWidth );
 		else if(BitIsSet(battleHonor, BATTLE_HONOR_APOCALYPSE))
 			TheMouse->setCursorTooltip( TheGameText->fetch("TOOLTIP:BattleHonorApocalypse"), -1, nullptr, tooltipWidth );
-		else if(BitIsSet(battleHonor, BATTLE_HONOR_OFFICERSCLUB))
-			TheMouse->setCursorTooltip( TheGameText->fetch("TOOLTIP:BattleHonorOfficersClub"), -1, nullptr, tooltipWidth );
 		else if(BitIsSet(battleHonor, BATTLE_HONOR_CHALLENGE_MODE))
 			TheMouse->setCursorTooltip( TheGameText->fetch("TOOLTIP:BattleHonorCampaignChallenge"), -1, nullptr, tooltipWidth );
 		else if(BitIsSet(battleHonor, BATTLE_HONOR_ULTIMATE))
@@ -470,7 +479,7 @@ void ResetBattleHonorInsertion()
 }
 void InsertBattleHonor(GameWindow *list, const Image *image, Bool enabled, Int itemData, Int& row, Int& column, UnicodeString text = UnicodeString::TheEmptyString, Int extra = 0)
 {
-	Int width = MAX_BATTLE_HONOR_IMAGE_WIDTH * (TheDisplay->getWidth() / static_cast<float>(DEFAULT_DISPLAY_WIDTH));
+	Int width = MAX_BATTLE_HONOR_IMAGE_WIDTH * (TheDisplay->getUILayoutWidth() / static_cast<float>(DEFAULT_DISPLAY_WIDTH));
 	Int height = MAX_BATTLE_HONOR_IMAGE_HEIGHT * (TheDisplay->getHeight() / static_cast<float>(DEFAULT_DISPLAY_HEIGHT));
 
 	static Int enabledColor = 0xFFFFFFFF;
@@ -503,10 +512,11 @@ void InsertBattleHonor(GameWindow *list, const Image *image, Bool enabled, Int i
 	{
 		column = 0;
 		row = row + 1 + rowsToSkip;
-		rowsToSkip = max(rowsToSkip-1, 0);
+		rowsToSkip = std::max(0, rowsToSkip-1);
 	}
 }
 
+#if defined(SAGE_USE_GAMESPY) || defined(SAGE_USE_NGMP)
 static void populateBattleHonors(const PSPlayerStats& stats, Int battleHonors, Int gamesInRow, Int lastGen, Int challenge, GameWindow *list)
 {
 	if( !list )
@@ -718,12 +728,6 @@ static void populateBattleHonors(const PSPlayerStats& stats, Int battleHonors, I
 			BATTLE_HONOR_CHALLENGE, row, column);
 	}
 	*/
-
-	if (TheGameSpyInfo->didPlayerPreorder(stats.id))
-	{
-		InsertBattleHonor(list, TheMappedImageCollection->findImageByName("OfficersClub"), TRUE,
-			BATTLE_HONOR_OFFICERSCLUB, row, column);
-	}
 }
 
 Int GetFavoriteSide( const PSPlayerStats& stats )
@@ -791,7 +795,7 @@ Int CalculateRank( const PSPlayerStats& stats )
 		rankPoints += 1 * TheRankPointValues->m_completedSoloCampaigns;
 	}
 
-	rankPoints = max(0, rankPoints); // clip off negative values, since discons can push us below 0.
+	rankPoints = std::max(rankPoints, 0); // clip off negative values, since discons can push us below 0.
 
 	return rankPoints;
 
@@ -807,6 +811,11 @@ static GameWindow* findWindow(GameWindow *parent, AsciiString baseWindow, AsciiS
 	return res;
 }
 
+#if defined(SAGE_USE_NGMP)
+static bool g_waitingForPlayerStats = false;
+static int64_t g_waitingPlayerStatsID = 0;
+#endif
+
 void PopulatePlayerInfoWindows( AsciiString parentWindowName )
 {
 	Int lookupID = TheGameSpyInfo->getLocalProfileID();
@@ -817,6 +826,34 @@ void PopulatePlayerInfoWindows( AsciiString parentWindowName )
 			return;
 	}
 
+#if defined(SAGE_USE_NGMP)
+	PSPlayerStats stats;
+	int64_t ngmpUserID = NGMP_OnlineServicesManager::getInstance().getUserId();
+	// GeneralsX @feature fbraz3 08/09/2026 Identify local player by username or GameSpy profile ID in NGMP mode
+	bool isLocalPlayer = (lookAtPlayerName == NGMP_OnlineServicesManager::getInstance().getUsername()) ||
+	                     (lookAtPlayerID == TheGameSpyInfo->getLocalProfileID()) ||
+	                     (lookAtPlayerID == (Int)ngmpUserID);
+	if (parentWindowName == "PopupPlayerInfo.wnd" && !isLocalPlayer && lookAtPlayerID > 0)
+	{
+		ngmpUserID = lookAtPlayerID;
+	}
+	if (ngmpUserID <= 0)
+	{
+		ngmpUserID = 1; // Fallback if not logged in or invalid ID
+	}
+
+	Bool weHaveStats = NGMP_OnlineServicesManager::getInstance().getCachedPlayerStats(ngmpUserID, stats);
+	if (!weHaveStats && !g_waitingForPlayerStats)
+	{
+		g_waitingForPlayerStats = true;
+		g_waitingPlayerStatsID = ngmpUserID;
+		NGMP_OnlineServicesManager::getInstance().requestPlayerStatsAsync(ngmpUserID);
+	}
+	else if (weHaveStats)
+	{
+		g_waitingForPlayerStats = false;
+	}
+#else
 	PSPlayerStats stats = TheGameSpyPSMessageQueue->findPlayerStatsByID(lookupID);
 
 	Bool weHaveStats = (stats.id != 0);
@@ -828,13 +865,17 @@ void PopulatePlayerInfoWindows( AsciiString parentWindowName )
 
 		weHaveStats = TRUE;
 	}
+#endif
 
 	Int currentRank = 0;
 	Int rankPoints = CalculateRank(stats);
 	Int i = 0;
-	while( rankPoints >= TheRankPointValues->m_ranks[i + 1])
-		++i;
-	currentRank = i;
+	if (TheRankPointValues)
+	{
+		while (i + 1 < MAX_RANKS && rankPoints >= TheRankPointValues->m_ranks[i + 1])
+			++i;
+		currentRank = i;
+	}
 
 	PerGeneralMap::iterator it;
 	Int numWins = 0;
@@ -920,7 +961,7 @@ void PopulatePlayerInfoWindows( AsciiString parentWindowName )
 	win = findWindow(nullptr, parentWindowName, "StaticTextStreakValue");
 	if(win)
 	{
-		Int streak = max(stats.lossesInARow, stats.winsInARow);
+		Int streak = std::max(stats.winsInARow, stats.lossesInARow);
 		uStr.format(L"%d", streak);
 		GadgetStaticTextSetText(win, uStr);
 	}
@@ -1013,14 +1054,23 @@ void PopulatePlayerInfoWindows( AsciiString parentWindowName )
 		}
 		else
 		{
-			GadgetProgressBarSetProgress(win, 100 * INT_TO_REAL(rankPoints - TheRankPointValues->m_ranks[currentRank])/( TheRankPointValues->m_ranks[currentRank + 1] - TheRankPointValues->m_ranks[currentRank]));
+			Int diff = TheRankPointValues->m_ranks[currentRank + 1] - TheRankPointValues->m_ranks[currentRank];
+			if (diff > 0)
+			{
+				GadgetProgressBarSetProgress(win, 100 * INT_TO_REAL(rankPoints - TheRankPointValues->m_ranks[currentRank]) / INT_TO_REAL(diff));
+			}
+			else
+			{
+				GadgetProgressBarSetProgress(win, 100);
+			}
 		}
 	}
 
 	//calculate favorite side and rank overlay image
 	UnicodeString rankStr; //, sideStr, sideRankStr;
 	const PlayerTemplate* pPlayerTemplate = nullptr;  //nullptr == newbie
-	{	//search all stats for side favorite side (highest numGames)
+	{
+		//search all stats for side favorite side (highest numGames)
 		Int mostGames = 0;
 		Int favorite = 0;
 		for(it =stats.games.begin(); it != stats.games.end(); ++it)
@@ -1120,21 +1170,6 @@ void HandlePersistentStorageResponses()
 					GameSpyCloseOverlay(GSOVERLAY_PLAYERINFO);
 				}
 				break;
-			case PSResponse::PSRESPONSE_PREORDER:
-				{
-					if (resp.preorder)
-					{
-						SetUnsignedIntInRegistry("", "Preorder", 1);
-						TheGameSpyInfo->markPlayerAsPreorder( TheGameSpyInfo->getLocalProfileID() );
-
-						// force an update of our shtuff
-						PSResponse newResp;
-						newResp.responseType = PSResponse::PSRESPONSE_PLAYERSTATS;
-						newResp.player = TheGameSpyPSMessageQueue->findPlayerStatsByID(TheGameSpyInfo->getLocalProfileID());
-						TheGameSpyPSMessageQueue->addResponse(newResp);
-					}
-				}
-				break;
 			case PSResponse::PSRESPONSE_PLAYERSTATS:
 				{
 					DEBUG_LOG(("LocalProfileID %d, resp.player.id %d, resp.player.locale %d", TheGameSpyInfo->getLocalProfileID(), resp.player.id, resp.player.locale));
@@ -1183,11 +1218,8 @@ void HandlePersistentStorageResponses()
 						else
 							req.statsToPush.side = favorite;
 
-						Bool isPreorder = TheGameSpyInfo->didPlayerPreorder( TheGameSpyInfo->getLocalProfileID() );
-						req.statsToPush.preorder = isPreorder;
-
-						DEBUG_LOG(("PEERREQUEST_PUSHSTATS: stats will be %d,%d,%d,%d,%d,%d",
-							req.statsToPush.locale, req.statsToPush.wins, req.statsToPush.losses, req.statsToPush.rankPoints, req.statsToPush.side, req.statsToPush.preorder));
+						DEBUG_LOG(("PEERREQUEST_PUSHSTATS: stats will be %d,%d,%d,%d,%d",
+							req.statsToPush.locale, req.statsToPush.wins, req.statsToPush.losses, req.statsToPush.rankPoints, req.statsToPush.side));
 						TheGameSpyPeerMessageQueue->addRequest(req);
 					}
 					TheGameSpyPSMessageQueue->trackPlayerStats(resp.player);
@@ -1247,7 +1279,6 @@ void HandlePersistentStorageResponses()
 							r.locale = info->m_locale.str();
 							r.player.rankPoints = info->m_rankPoints;
 							r.player.side = info->m_side;
-							r.player.preorder = info->m_preorder;
 							TheGameSpyPeerMessageQueue->addResponse(r);
 							break;
 						}
@@ -1301,6 +1332,25 @@ void GameSpyPlayerInfoOverlayInit( WindowLayout *layout, void *userData )
 	PopulatePlayerInfoWindows("PopupPlayerInfo.wnd");
 
 	// we're on the myinfo screen
+#if defined(SAGE_USE_NGMP)
+	NGMP_OnlineServices_AuthInterface* pAuthInterface = NGMP_OnlineServicesManager::GetInterface<NGMP_OnlineServices_AuthInterface>();
+	int64_t myUserID = (pAuthInterface != nullptr) ? pAuthInterface->GetUserID() : 0;
+	if(lookAtPlayerID == myUserID || lookAtPlayerID == 1)
+	{
+		buttonSetLocale->winHide(TRUE);
+		buttonDeleteAccount->winHide(FALSE);
+		buttonDeleteAccount->winSetText(UnicodeString(L"LOGOUT"));
+		checkBoxAsianFont->winHide(TRUE);
+		checkBoxNonAsianFont->winHide(TRUE);
+	}
+	else
+	{
+		buttonSetLocale->winHide(TRUE);
+		buttonDeleteAccount->winHide(TRUE);
+		checkBoxAsianFont->winHide(TRUE);
+		checkBoxNonAsianFont->winHide(TRUE);
+	}
+#else
 	if(lookAtPlayerID == TheGameSpyInfo->getLocalProfileID())
 	{
 		//buttonbuttonOptions->winHide(FALSE);
@@ -1317,6 +1367,7 @@ void GameSpyPlayerInfoOverlayInit( WindowLayout *layout, void *userData )
 		checkBoxAsianFont->winHide(TRUE);
 		checkBoxNonAsianFont->winHide(TRUE);
 	}
+#endif
 
 	// set the asian check boxes
 	CustomMatchPreferences pref;
@@ -1326,7 +1377,8 @@ void GameSpyPlayerInfoOverlayInit( WindowLayout *layout, void *userData )
 	OSVERSIONINFO	osvi;
 	osvi.dwOSVersionInfoSize=sizeof(OSVERSIONINFO);
 	if (GetVersionEx(&osvi))
-	{	//check if we're running Win9x variant since they may need different fonts
+	{
+		//check if we're running Win9x variant since they may need different fonts
 		if (osvi.dwPlatformId == VER_PLATFORM_WIN32_WINDOWS)
 		{
 			if (checkBoxAsianFont)
@@ -1359,6 +1411,19 @@ void GameSpyPlayerInfoOverlayShutdown( WindowLayout *layout, void *userData )
 //-------------------------------------------------------------------------------------------------
 void GameSpyPlayerInfoOverlayUpdate( WindowLayout * layout, void *userData)
 {
+#if defined(SAGE_USE_NGMP)
+	if (g_waitingForPlayerStats)
+	{
+		PSPlayerStats dummy;
+		if (NGMP_OnlineServicesManager::getInstance().getCachedPlayerStats(g_waitingPlayerStatsID, dummy))
+		{
+			// Stats arrived! Re-populate
+			g_waitingForPlayerStats = false;
+			PopulatePlayerInfoWindows("PopupPlayerInfo.wnd");
+		}
+	}
+#endif
+
 	if (raiseMessageBox)
 		RaiseGSMessageBox();
 	raiseMessageBox = false;
@@ -1476,7 +1541,11 @@ WindowMsgHandledType GameSpyPlayerInfoOverlaySystem( GameWindow *window, Unsigne
 				{
 					RefreshGameListBoxes();
 					GameSpyCloseOverlay( GSOVERLAY_PLAYERINFO );
+#if defined(SAGE_USE_NGMP)
+					MessageBoxYesNo(UnicodeString(L"Log Out"), UnicodeString(L"Are you sure you want to log out?"), messageBoxYes, nullptr);
+#else
 					MessageBoxYesNo(TheGameText->fetch("GUI:DeleteAccount"), TheGameText->fetch("GUI:AreYouSureDeleteAccount"),messageBoxYes, nullptr);
+#endif
 				}
 				else if (controlID == checkBoxAsianFontID)
 				{
@@ -1529,9 +1598,19 @@ WindowMsgHandledType GameSpyPlayerInfoOverlaySystem( GameWindow *window, Unsigne
 
 static void messageBoxYes()
 {
+#if defined(SAGE_USE_NGMP)
+	NGMP_OnlineServices_AuthInterface* pAuthInterface = NGMP_OnlineServicesManager::GetInterface<NGMP_OnlineServices_AuthInterface>();
+	if (pAuthInterface != nullptr)
+	{
+		pAuthInterface->LogoutOfMyAccount();
+	}
+	RefreshGameListBoxes();
+	GameSpyCloseOverlay(GSOVERLAY_PLAYERINFO);
+#else
 	BuddyRequest breq;
 	breq.buddyRequestType = BuddyRequest::BUDDYREQUEST_DELETEACCT;
 	TheGameSpyBuddyMessageQueue->addRequest( breq );
 	TheGameSpyInfo->setLocalProfileID(0);
-
+#endif
 }
+#endif // SAGE_USE_GAMESPY || SAGE_USE_NGMP

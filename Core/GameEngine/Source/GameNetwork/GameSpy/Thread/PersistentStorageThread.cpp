@@ -31,13 +31,17 @@
 
 #include "PreRTS.h"	// This must go first in EVERY cpp file in the GameEngine
 
+#if defined(_UNIX) && !defined(__APPLE__) && !defined(__ANDROID__)
+#include <cxxabi.h>
+#endif
+
 #include "Common/UserPreferences.h"
 #include "Common/PlayerTemplate.h"
 #include "GameNetwork/GameSpy/PersistentStorageThread.h"
 #include "GameNetwork/GameSpy/PeerDefs.h"
 
-#include "mutex.h"
-#include "thread.h"
+#include "WWLib/mutex.h"
+#include "WWLib/thread.h"
 
 #include "Common/SubsystemInterface.h"
 
@@ -674,7 +678,7 @@ static void getPersistentDataCallback(int localid, int profileid, persisttype_t 
 		// check if we have discons we should update on the server
 		UserPreferences pref;
 		AsciiString userPrefFilename;
-		userPrefFilename.format("GeneralsOnline\\MiscPref%d.ini", MESSAGE_QUEUE->getLocalPlayerID());
+		userPrefFilename.format("GeneralsOnline/MiscPref%d.ini", MESSAGE_QUEUE->getLocalPlayerID());
 		DEBUG_LOG(("using the file %s", userPrefFilename.str()));
 		pref.load(userPrefFilename);
 		Int addedInDesyncs2 = pref.getInt("0", 0);
@@ -754,53 +758,13 @@ static void setPersistentDataCallback(int localid, int profileid, persisttype_t 
 	{
 		UserPreferences pref;
 		AsciiString userPrefFilename;
-		userPrefFilename.format("GeneralsOnline\\MiscPref%d.ini", profileid);
+		userPrefFilename.format("GeneralsOnline/MiscPref%d.ini", profileid);
 		DEBUG_LOG(("setPersistentDataCallback - writing stats to file %s", userPrefFilename.str()));
 		pref.load(userPrefFilename);
 		pref.clear();
 		pref.write();
 	}
 	t->decrOpCount();
-}
-
-struct CDAuthInfo
-{
-	Bool success;
-	Bool done;
-	Int id;
-};
-
-void preAuthCDCallback(int localid, int profileid, int authenticated, char *errmsg, void *instance)
-{
-	DEBUG_LOG(("preAuthCDCallback(): profileid: %d auth: %d err: %s", profileid, authenticated, errmsg));
-
-	CDAuthInfo *authInfo = (CDAuthInfo *)instance;
-	authInfo->success = authenticated;
-	authInfo->done = TRUE;
-	authInfo->id = profileid;
-}
-
-static void getPreorderCallback(int localid, int profileid, persisttype_t type, int index, int success, time_t modified, char *data, int len, void *instance)
-{
-	PSThreadClass *t = (PSThreadClass *)instance;
-	if (!t)
-		return;
-
-	t->decrOpCount();
-
-	PSResponse resp;
-
-	if (!success)
-	{
-		DEBUG_LOG(("Failed getPreorderCallback()"));
-		return;
-	}
-
-	resp.responseType = PSResponse::PSRESPONSE_PREORDER;
-	resp.preorder = (data && strcmp(data, "\\preorder\\1") == 0);
-	DEBUG_LOG(("getPreorderCallback() - data was '%s'", data));
-
-	TheGameSpyPSMessageQueue->addResponse(resp);
 }
 
 void PSThreadClass::Thread_Function()
@@ -906,7 +870,7 @@ void PSThreadClass::Thread_Function()
 					DEBUG_LOG(("Processing PSRequest::PSREQUEST_UPDATEPLAYERSTATS"));
 					UserPreferences pref;
 					AsciiString userPrefFilename;
-					userPrefFilename.format("GeneralsOnline\\MiscPref%d.ini", MESSAGE_QUEUE->getLocalPlayerID());
+					userPrefFilename.format("GeneralsOnline/MiscPref%d.ini", MESSAGE_QUEUE->getLocalPlayerID());
 					DEBUG_LOG(("using the file %s", userPrefFilename.str()));
 					pref.load(userPrefFilename);
 					Int addedInDesyncs2 = pref.getInt("0", 0);
@@ -1014,42 +978,6 @@ void PSThreadClass::Thread_Function()
 					}
 				}
 				break;
-			case PSRequest::PSREQUEST_READCDKEYSTATS:
-				{
-					DEBUG_LOG(("Processing PSRequest::PSREQUEST_READCDKEYSTATS"));
-					if (tryConnect())
-					{
-						incrOpCount();
-						CDAuthInfo cdAuthInfo;
-						cdAuthInfo.done = FALSE;
-						cdAuthInfo.success = FALSE;
-						cdAuthInfo.id = 0;
-						char cdkeyHash[33] = "";
-						char validationToken[33] = "";
-						char *munkeeHack = strdup(req.cdkey.c_str()); // GenerateAuth takes a char*, not a const char* :P
-
-						GenerateAuth(GetChallenge(nullptr), munkeeHack, validationToken); // validation token
-						GenerateAuth("", munkeeHack, cdkeyHash); // cdkey hash
-
-						free (munkeeHack);
-
-						PreAuthenticatePlayerCD( 0, "preorder", cdkeyHash, validationToken, preAuthCDCallback , &cdAuthInfo);
-
-						while (running && IsStatsConnected() && !cdAuthInfo.done)
-							PersistThink();
-
-						DEBUG_LOG(("Looking for preorder status for %d (success=%d, done=%d) from CDKey %s with hash %s",
-							cdAuthInfo.id, cdAuthInfo.success, cdAuthInfo.done, req.cdkey.c_str(), cdkeyHash));
-						if (cdAuthInfo.done && cdAuthInfo.success)
-						{
-							gsi_char keys[] = "\\preorder";
-							GetPersistDataValues(0, cdAuthInfo.id, pd_public_ro, 0, keys, getPreorderCallback, this);
-						}
-						else
-							decrOpCount();
-					}
-				}
-				break;
 			}
 		}
 
@@ -1072,8 +1000,12 @@ void PSThreadClass::Thread_Function()
 
 	if (IsStatsConnected())
 		CloseStatsConnection();
+#if defined(_UNIX) && !defined(__APPLE__) && !defined(__ANDROID__)
+	} catch ( abi::__forced_unwind& ) {
+		throw;
+#endif
 	} catch ( ... ) {
-		DEBUG_CRASH(("Exception in storage thread!"));
+		DEBUG_CRASH(("Exception in persistent storage thread!"));
 	}
 }
 

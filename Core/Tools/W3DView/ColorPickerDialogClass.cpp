@@ -24,6 +24,8 @@
 #include "ColorBar.h"
 #include "ColorPicker.h"
 
+#include <Utility/algorithm_adapter.h>
+
 
 #ifdef RTS_DEBUG
 #define new DEBUG_NEW
@@ -368,9 +370,9 @@ ColorPickerDialogClass::Update_Whiteness_Bar ()
 	//
 	//	Given the current color, determine the 'whiteness' and update
 	//
-	float whiteness = min (m_CurrentRed, m_CurrentGreen);
-	whiteness = min (whiteness, m_CurrentBlue);
-	float percent = whiteness / 255;
+	float whiteness = std::min (m_CurrentGreen, m_CurrentRed);
+	whiteness = std::min (m_CurrentBlue, whiteness);
+	//float percent = whiteness / 255;
 	m_WhitenessColorBar->Set_Selection_Pos (whiteness);
 
 	m_WhitenessColorBar->Modify_Point (0, 0, (float)red, (float)green, (float)blue);

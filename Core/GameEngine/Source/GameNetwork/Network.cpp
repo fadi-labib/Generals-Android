@@ -39,7 +39,7 @@
 #include "GameNetwork/NetworkInterface.h"
 #include "GameNetwork/udp.h"
 #include "GameNetwork/Transport.h"
-#include "strtok_r.h"
+#include "WWLib/strtok_r.h"
 #include "GameClient/Shell.h"
 #include "Common/CRCDebug.h"
 #include "GameLogic/GameLogic.h"
@@ -52,12 +52,25 @@
 #include "Common/Recorder.h"
 #include "GameClient/MessageBox.h"
 
+#include <Utility/algorithm_adapter.h>
 
-#if defined(DEBUG_CRC)
+
+#if defined(DEBUG_CRC) && !RETAIL_COMPATIBLE_NETWORKING
 Int NET_CRC_INTERVAL = 1;
 #else
-Int NET_CRC_INTERVAL = 100;
+// GeneralsX @bugfix Captain97r 26/11/2026 Preserve the LAN checksum cadence in seconds at both simulation rates.
+Int NET_CRC_INTERVAL = GameInfo::defaultCRCInterval;
 #endif
+
+// GeneralsX @feature Captain97r 12/12/2026 Debug CRC intervals are specified in ticks, normal LAN intervals in game time.
+Int networkCRCIntervalForRate(Int rate)
+{
+#if defined(DEBUG_CRC) && !RETAIL_COMPATIBLE_NETWORKING
+	return GameInfo::clampCRCInterval(NET_CRC_INTERVAL, GameInfo::crcIntervalForRate(rate));
+#else
+	return GameInfo::crcIntervalForRate(rate);
+#endif
+}
 
 // DEFINES ////////////////////////////////////////////////////////////////////
 
@@ -103,7 +116,7 @@ class Network : public NetworkInterface
 public:
 	//---------------------------------------------------------------------------------------
 	// Setup / Teardown functions
-	Network();
+	explicit Network(Int nativeSimulationRate);
 	virtual ~Network() override;
 	virtual void init() override;																				///< Initialize or re-initialize the instance
 	virtual void reset() override;																				///< Reinitialize the network
@@ -113,6 +126,7 @@ public:
 
 	virtual void setLocalAddress(UnsignedInt ip, UnsignedInt port) override;
 	virtual UnsignedInt getRunAhead() override { return m_runAhead; }
+	virtual UnsignedInt getBufferedFramesAvailable() override;
 	virtual UnsignedInt getFrameRate() override { return m_frameRate; }
 	virtual UnsignedInt getPacketArrivalCushion() override;								///< Returns the smallest packet arrival cushion since this was last called.
 	virtual Bool isFrameDataReady() override;
@@ -164,7 +178,11 @@ public:
 	virtual void attachTransport(Transport *transport) override;
 	virtual void initTransport() override;
 
+#if DEEP_CRC_TO_MEMORY
+	virtual void setSawCRCMismatch(const UnicodeString& strMismatchDetails) override;
+#else
 	virtual void setSawCRCMismatch() override;
+#endif
 	virtual Bool sawCRCMismatch() override { return m_sawCRCMismatch; }
 	virtual Bool isPlayerConnected( Int playerID ) override;
 
@@ -183,7 +201,8 @@ protected:
 	void SendCommandsToConnectionManager();												///< Send the new commands to the ConnectionManager
 	Bool AllCommandsReady(UnsignedInt frame);											///< Do we have all the commands for the given frame?
 	void RelayCommandsToCommandList(UnsignedInt frame);						///< Put the commands for the given frame onto TheCommandList.
-	Bool isTransferCommand(GameMessage *msg);											///< Is this a command that needs to be transfered to the other clients?
+	static Bool isMessageTypeWithinNetworkRange(GameMessage::Type type);
+	void updateLogicFrame();																			///< Send our frame info to the other players when the logic frame has changed.
 	Bool processCommand(GameMessage *msg);												///< Whatever needs to be done as a result of this command, do it now.
 	void processFrameSynchronizedNetCommand(NetCommandRef *msg);	///< If there is a network command that needs to be executed at the same frame number on all clients, it happens here.
 	void processRunAheadCommand(NetRunAheadCommandMsg *msg);			///< Do what needs to be done when we get a new run ahead command.
@@ -254,9 +273,13 @@ Bool Network::isPlayerConnected( Int playerID ) {
 /**
  * This creates a network object and returns it.
  */
-NetworkInterface *NetworkInterface::createNetwork()
+// GeneralsX @feature Captain97r 12/12/2026 Capture the native rate before initializing the transport and map transfer.
+NetworkInterface *NetworkInterface::createNetwork(Int nativeSimulationRate)
 {
-	return NEW Network;
+	DEBUG_ASSERTCRASH(TheNetwork == nullptr, ("Release the current network before creating another one."));
+	if (nativeSimulationRate != BaseFps && nativeSimulationRate != 60)
+		nativeSimulationRate = DefaultSimulationRate;
+	return NEW Network(nativeSimulationRate);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -264,8 +287,11 @@ NetworkInterface *NetworkInterface::createNetwork()
 /**
  * The constructor.
  */
-Network::Network()
+Network::Network(Int nativeSimulationRate) : NetworkInterface(nativeSimulationRate)
 {
+	// GeneralsX @feature Captain97r 12/12/2026 Set the frame windows before ConnectionManager allocates its history in init().
+	if (!TheNetwork)
+		configureNetworkTiming(getNativeSimulationRate());
 	m_checkCRCsThisFrame = FALSE;
 	m_didSelfSlug = FALSE;
 	m_frameDataReady = FALSE;
@@ -285,6 +311,9 @@ Network::Network()
 Network::~Network()
 {
 	deinit();
+	// GeneralsX @feature Captain97r 12/12/2026 Restore defaults only after all frame buffers have been released.
+	if (!TheNetwork || TheNetwork == this)
+		configureNetworkTiming(DefaultSimulationRate);
 }
 
 /**
@@ -328,8 +357,9 @@ void Network::init()
 	m_conMgr->init();
 
 	m_lastFrame = 0;
-	m_runAhead = min(max(30, MIN_RUNAHEAD), MAX_FRAMES_AHEAD/2); ///< @todo: don't hard-code the run-ahead.
-	m_frameRate = 30;
+	// GeneralsX @feature Codex 22/11/2026 Start all peers with the same one-second command horizon and tick rate.
+	m_frameRate = getNativeSimulationRate();
+	m_runAhead = std::clamp(m_frameRate, MIN_RUNAHEAD, MAX_FRAMES_AHEAD / 2);
 	m_lastExecutionFrame = m_runAhead - 1; // subtract 1 since we're starting on frame 0
 	m_lastFrameCompleted = m_runAhead - 1; // subtract 1 since we're starting on frame 0
 	m_frameDataReady = FALSE;
@@ -368,9 +398,16 @@ void Network::init()
 #endif
 }
 
+#if DEEP_CRC_TO_MEMORY
+void Network::setSawCRCMismatch(const UnicodeString& strMismatchDetails)
+#else
 void Network::setSawCRCMismatch()
+#endif
 {
 	m_sawCRCMismatch = TRUE;
+	// GeneralsX @build GitHubCopilot 12/04/2026 Surface mismatch UI activation in manual Linux/macOS captures.
+	/* 	fprintf(stderr, "[LAN86] setSawCRCMismatch logicFrame=%u latestMismatchFrame=%d runAhead=%d\n",
+		TheGameLogic->getFrame(), TheGameLogic->getFrame() - m_runAhead - 1, m_runAhead); */
 
 	TheScriptActions->closeWindows( TRUE );
 	m_messageWindow = TheWindowManager->winCreateFromScript("Menus/CRCMismatch.wnd");
@@ -452,25 +489,24 @@ void Network::attachTransport(Transport *transport) {
 	}
 }
 
-/**
- * Does this command need to be transfered to the other game clients?
- */
-Bool Network::isTransferCommand(GameMessage *msg) {
-	if ((msg != nullptr) && ((msg->getType() > GameMessage::MSG_BEGIN_NETWORK_MESSAGES) && (msg->getType() < GameMessage::MSG_END_NETWORK_MESSAGES))) {
-		return TRUE;
-	}
-	return FALSE;
+Bool Network::isMessageTypeWithinNetworkRange(GameMessage::Type type) {
+	return type > GameMessage::MSG_BEGIN_NETWORK_MESSAGES && type < GameMessage::MSG_END_NETWORK_MESSAGES;
 }
 
 /**
  * Take commands from TheCommandList and give them to the connection manager for transport.
  */
+// TheSuperHackers @refactor The logic frame update no longer depends on a MSG_FRAME_TICK in TheCommandList.
+// It now runs once before any message is sent, and on logic frame 1 it puts the local player in game.
 void Network::GetCommandsFromCommandList() {
+	updateLogicFrame();
+
 	GameMessage *msg = TheCommandList->getFirstMessage();
 	GameMessage *next = nullptr;
 	while (msg != nullptr) {
 		next = msg->next();
-		if (isTransferCommand(msg)) { // Is this something we should be sending to the other players?
+		if (isMessageTypeWithinNetworkRange(msg->getType())) {
+			// Is this something we should be sending to the other players?
 			if (m_localStatus == NETLOCALSTATUS_INGAME) {
 				m_conMgr->sendLocalGameMessage(msg, getExecutionFrame());
 			}
@@ -496,12 +532,10 @@ Int Network::getExecutionFrame() {
 }
 
 /**
- * This is where any processing that needs to be done for specific game messages.
- * Also check here to see if the logic frame number has changed to see if we need to
+ * Check to see if the logic frame number has changed to see if we need to
  * send our info for the last frame to the other players.
- * Return true if the message should be "eaten" by the network.
  */
-Bool Network::processCommand(GameMessage *msg)
+void Network::updateLogicFrame()
 {
 	if ((m_lastFrame != TheGameLogic->getFrame()) || (m_localStatus == NETLOCALSTATUS_PREGAME)) {
 		// If this is the start of a new game logic frame, then tell the connection manager that the last
@@ -509,13 +543,13 @@ Bool Network::processCommand(GameMessage *msg)
 
 		if (m_localStatus == NETLOCALSTATUS_PREGAME) {
 			// a sort-of-hack that prevents extraneous frames from being executed before the game actually starts.
-			// Idealy this shouldn't be necessary, but I don't think its hurting anything by being here.
+			// Ideally this shouldn't be necessary, but I don't think its hurting anything by being here.
 			if (TheGameLogic->getFrame() == 1) {
 				m_localStatus = NETLOCALSTATUS_INGAME;
 				NetCommandList *netcmdlist = m_conMgr->getFrameCommandList(0); // clear out frame 0 since we skipped it
 				deleteInstance(netcmdlist);
 			} else {
-				return FALSE;
+				return;
 			}
 		}
 
@@ -536,7 +570,14 @@ Bool Network::processCommand(GameMessage *msg)
 		//DEBUG_LOG(("Next Execution Frame - %d, last frame completed - %d", getExecutionFrame(), m_lastFrameCompleted));
 		m_lastFrame = TheGameLogic->getFrame();
 	}
+}
 
+/**
+ * This is where any processing that needs to be done for specific game messages.
+ * Return true if the message should be "eaten" by the network.
+ */
+Bool Network::processCommand(GameMessage *msg)
+{
 	// Are we leaving the game?
 	// This has to happen after the check to see if this is the start of a new logic frame.
 	// The reason is that we have to send all the frame info packets necessary to get to the
@@ -576,6 +617,16 @@ Bool Network::AllCommandsReady(UnsignedInt frame) {
 	}
 
 	return m_conMgr->allCommandsReady(frame);// && m_conMgr->allCRCsReady(frame);
+}
+
+UnsignedInt Network::getBufferedFramesAvailable() {
+	UnsignedInt currentFrame = TheGameLogic->getFrame();
+	UnsignedInt readyCount = 0;
+	// Limit the search so we don't loop forever if network is somehow way ahead
+	while(AllCommandsReady(currentFrame + readyCount) && readyCount < 100) {
+		readyCount++;
+	}
+	return readyCount;
 }
 
 /**
@@ -637,7 +688,6 @@ void Network::processFrameSynchronizedNetCommand(NetCommandRef *msg) {
 	else if (cmdMsg->getNetCommandType() == NETCOMMANDTYPE_DESTROYPLAYER) {
 		NetDestroyPlayerCommandMsg *netmsg = (NetDestroyPlayerCommandMsg *)cmdMsg;
 		processDestroyPlayerCommand(netmsg);
-		//DEBUG_LOG(("CRC command (%8.8X) on frame %d actually executed on frame %d", netmsg->getCRC(), netmsg->getExecutionFrame(), TheGameLogic->getFrame()));
 	}
 }
 
@@ -658,14 +708,12 @@ void Network::processRunAheadCommand(NetRunAheadCommandMsg *msg) {
 
 void Network::processDestroyPlayerCommand(NetDestroyPlayerCommandMsg *msg)
 {
-	UnsignedInt playerIndex = msg->getPlayerIndex();
-	DEBUG_ASSERTCRASH(playerIndex < MAX_SLOTS, ("Bad player index"));
-	if (playerIndex >= MAX_SLOTS)
+	UnsignedInt slotIndex = msg->getPlayerIndex();
+	DEBUG_ASSERTCRASH(slotIndex < MAX_SLOTS, ("Bad slot index"));
+	if (slotIndex >= MAX_SLOTS)
 		return;
 
-	AsciiString playerName;
-	playerName.format("player%d", playerIndex);
-	Player *pPlayer = ThePlayerList->findPlayerWithNameKey(NAMEKEY(playerName));
+	Player *pPlayer = ThePlayerList->getPlayerFromSlotIndex(slotIndex);
 	if (pPlayer)
 	{
 		GameMessage *msg = newInstance(GameMessage)(GameMessage::MSG_SELF_DESTRUCT);
@@ -715,14 +763,17 @@ void Network::update()
 
 	liteupdate();
 
-	if (m_localStatus == NETLOCALSTATUS_LEFT) {// || (m_localStatus == NETLOCALSTATUS_LEAVING)) {
+	if (m_localStatus == NETLOCALSTATUS_LEFT) {
+		// || (m_localStatus == NETLOCALSTATUS_LEAVING)) {
 		endOfGameCheck();
 	}
 
-	if (AllCommandsReady(TheGameLogic->getFrame())) { // If all the commands are ready for the next frame...
+	if (AllCommandsReady(TheGameLogic->getFrame())) {
+		// If all the commands are ready for the next frame...
 		m_conMgr->handleAllCommandsReady();
 //		DEBUG_LOG(("Network::update - frame %d is ready", TheGameLogic->getFrame()));
-		if (timeForNewFrame()) { // This needs to come after any other pre-frame execution checks as this changes the timing variables.
+		if (timeForNewFrame()) {
+			// This needs to come after any other pre-frame execution checks as this changes the timing variables.
 			RelayCommandsToCommandList(TheGameLogic->getFrame());	// Put the commands for the next frame on TheCommandList.
 			m_frameDataReady = TRUE; // Tell the GameEngine to run the commands for the new frame.
 		}

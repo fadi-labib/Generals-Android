@@ -306,7 +306,7 @@ public:
 	virtual void setRedrawMode(RedrawMode mode)	{m_currentRedrawMode=mode;} ///<set cursor drawing method.
 	virtual RedrawMode getRedrawMode() { return m_currentRedrawMode; } //get cursor drawing method
 	virtual void setVisibility(Bool visible) { m_visible = visible; } // set visibility for load screens, etc
-	Bool getVisibility() { return m_visible; } // get visibility state
+	virtual Bool getVisibility() { return m_visible; } // get visibility state
 
 	void drawTooltip();					///< draw the tooltip text
 	void drawCursorText();			///< draw the mouse cursor text
@@ -324,7 +324,21 @@ public:
 	void onGameModeChanged(GameMode prev, GameMode next);
 	void onGamePaused(Bool paused);
 
-	Bool isClick(const ICoord2D *anchor, const ICoord2D *dest, UnsignedInt previousMouseClick, UnsignedInt currentMouseClick);
+	Bool isClick(
+		UnsignedInt mouseClickTimeMs0,
+		UnsignedInt mouseClickTimeMs1,
+		const ICoord2D &mouseAnchor0,
+		const ICoord2D &mouseAnchor1
+		) const;
+
+	Bool isClick(
+		UnsignedInt mouseClickTimeMs0,
+		UnsignedInt mouseClickTimeMs1,
+		const ICoord2D &mouseAnchor0,
+		const ICoord2D &mouseAnchor1,
+		const Coord3D &cameraPos0,
+		const Coord3D &cameraPos1
+		) const;
 
 	AsciiString m_tooltipFontName;		///< tooltip font
 	Int m_tooltipFontSize;						///< tooltip font

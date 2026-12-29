@@ -34,6 +34,8 @@
 #include "GameLogic/Module/DynamicGeometryInfoUpdate.h"
 #include "GameLogic/Object.h"
 
+#include <Utility/algorithm_adapter.h>
+
 //-------------------------------------------------------------------------------------------------
 //-------------------------------------------------------------------------------------------------
 DynamicGeometryInfoUpdateModuleData::DynamicGeometryInfoUpdateModuleData()
@@ -49,7 +51,7 @@ DynamicGeometryInfoUpdateModuleData::DynamicGeometryInfoUpdateModuleData()
 	m_finalMajorRadius = 0;
 	m_finalMinorRadius = 0;
 
-	m_transitionTime = 1;
+	m_transitionTime.setFixedValue(1);
 	m_reverseAtTransitionTime = FALSE;
 
 }
@@ -86,7 +88,7 @@ DynamicGeometryInfoUpdate::DynamicGeometryInfoUpdate( Thing *thing, const Module
 {
 	DynamicGeometryInfoUpdateModuleData *modData = (DynamicGeometryInfoUpdateModuleData *)moduleData;
 	m_startingDelayCountdown = modData->m_initialDelay;
-	m_startingDelayCountdown = max( m_startingDelayCountdown, 1u );
+	m_startingDelayCountdown = std::max( 1u, m_startingDelayCountdown );
 	m_timeActive = 0;
 
 	m_started = FALSE;
@@ -136,7 +138,11 @@ UpdateSleepTime DynamicGeometryInfoUpdate::update()
 	Object *me = getObject();
 	Real newHeight, newMajor, newMinor;
 
-	Real ratio = (float)m_timeActive / (float)data->m_transitionTime;
+	Real ratio = 1.0f;
+	if (data->m_transitionTime > 0)
+	{
+		ratio = (float)m_timeActive / (float)data->m_transitionTime;
+	}
 
 	newHeight = m_initialHeight + (ratio * (m_finalHeight - m_initialHeight));
 	newMajor = m_initialMajorRadius + (ratio * (m_finalMajorRadius - m_initialMajorRadius));

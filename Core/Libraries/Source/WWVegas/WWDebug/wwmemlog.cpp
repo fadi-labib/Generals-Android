@@ -32,17 +32,14 @@
  *                                                                                             *
  *                    $Revision:: 27                                                          $*
  *                                                                                             *
- *---------------------------------------------------------------------------------------------*
- * Functions:                                                                                  *
- *   WWMemoryLogClass::Allocate_Memory -- allocates memory                                     *
- *   WWMemoryLogClass::Release_Memory -- frees memory                                          *
  * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - */
 
-#include "always.h"
+#include "WWLib/always.h"
 #include "wwmemlog.h"
 #include "wwdebug.h"
-#include "Vector.h"
-#include "FastAllocator.h"
+#include "WWLib/Vector.h"
+#include "WWLib/FastAllocator.h"
+#include <Utility/algorithm_adapter.h>
 
 #define USE_FAST_ALLOCATOR
 
@@ -92,8 +89,7 @@ static unsigned AllocateCount;
 static unsigned FreeCount;
 
 /*
-** Name for each memory category.  I'm padding the array with some "undefined" strings in case
-** someone forgets to set the name when adding a new category.
+** Name for each memory category.
 */
 static const char *const _MemoryCategoryNames[] =
 {
@@ -114,11 +110,8 @@ static const char *const _MemoryCategoryNames[] =
 	"Renderer",
 	"Network",
 	"BINK",
-	"<undefined>",
-	"<undefined>",
-	"<undefined>",
-	"<undefined>",
 };
+static_assert(ARRAY_SIZE(_MemoryCategoryNames) == MEM_COUNT, "Incorrect array size");
 
 
 /**
@@ -131,7 +124,7 @@ class MemoryCounterClass
 public:
 	MemoryCounterClass() : CurrentAllocation(0), PeakAllocation(0) { }
 
-	void		Memory_Allocated(int size)						{ CurrentAllocation+=size; PeakAllocation = MAX(PeakAllocation,CurrentAllocation); }
+	void		Memory_Allocated(int size)						{ CurrentAllocation+=size; PeakAllocation = std::max(CurrentAllocation, PeakAllocation); }
 	void		Memory_Released(int size)						{ CurrentAllocation-=size; }
 
 	int		Get_Current_Allocated_Memory()			{ return CurrentAllocation; }
@@ -320,18 +313,24 @@ WWINLINE void Lock_Mem_Log_Mutex()
 	#define ts_lock _emit 0xF0
 	assert(((unsigned)&nFlag % 4) == 0);
 
-	__asm mov ebx, [nFlag]
-	__asm ts_lock
-	__asm bts dword ptr [ebx], 0
-	__asm jc The_Bit_Was_Previously_Set_So_Try_Again
+	__asm
+	{
+		mov ebx, [nFlag]
+		ts_lock
+		bts dword ptr [ebx], 0
+		jc The_Bit_Was_Previously_Set_So_Try_Again
+	}
 	return;
 
 	The_Bit_Was_Previously_Set_So_Try_Again:
 	ThreadClass::Switch_Thread();
-	__asm mov ebx, [nFlag]
-	__asm ts_lock
-	__asm bts dword ptr [ebx], 0
-	__asm jc  The_Bit_Was_Previously_Set_So_Try_Again
+	__asm
+	{
+		mov ebx, [nFlag]
+		ts_lock
+		bts dword ptr [ebx], 0
+		jc  The_Bit_Was_Previously_Set_So_Try_Again
+	}
 
 #endif
 }
@@ -393,7 +392,11 @@ ActiveCategoryStackClass::operator = (const ActiveCategoryStackClass & that)
 ActiveCategoryStackClass & ActiveCategoryClass::Get_Active_Stack()
 {
 	// GeneralsX @bugfix BenderAI 24/02/2026 Phase 5 - Use GetCurrentThreadIdAsInt for int-based thread tracking
+#ifdef _WIN32
+	int current_thread = static_cast<int>(::GetCurrentThreadId());
+#else
 	int current_thread = GetCurrentThreadIdAsInt();
+#endif
 
 	/*
 	** If we already have an allocated category stack for the current thread,
@@ -556,23 +559,7 @@ MemLogClass * WWMemoryLogClass::Get_Log()
 }
 
 
-/***********************************************************************************************
- * WWMemoryLogClass::Release_Log -- Free the memory used by WWMemoryLogClass so it doesn't leak*
- *                                                                                             *
- *                                                                                             *
- *                                                                                             *
- * INPUT:    Nothing                                                                           *
- *                                                                                             *
- * OUTPUT:   Nothing                                                                           *
- *                                                                                             *
- * WARNINGS: Called as part of _onexit processing                                              *
- *                                                                                             *
- *           It's messy, but I assume there's a reason it's not statically allocated...        *
- *           OK, now I get it                                                                  *
- *                                                                                             *
- * HISTORY:                                                                                    *
- *   6/13/2001 8:55PM ST : Created                                                             *
- *=============================================================================================*/
+// WARNING: Called as part of _onexit processing.
 void WWMemoryLogClass::Release_Log()
 {
 	MemLogMutexLockClass lock;
@@ -624,22 +611,9 @@ struct MemoryLogStruct
 
 
 
-/***********************************************************************************************
- * WWMemoryLogClass::Allocate_Memory -- allocates memory                                       *
- *                                                                                             *
- *    This function adds a header to the memory allocated so that when the memory is freed     *
- *    the proper memory category size can be decremented.  The application using this logging  *
- *    system should call this function from inside its overloaded 'new' operator.              *
- *                                                                                             *
- * INPUT:                                                                                      *
- *                                                                                             *
- * OUTPUT:                                                                                     *
- *                                                                                             *
- * WARNINGS:                                                                                   *
- *                                                                                             *
- * HISTORY:                                                                                    *
- *   5/29/2001  gth : Created.                                                                 *
- *=============================================================================================*/
+// Adds a header to the memory allocated so that when the memory is freed the proper memory category
+// size can be decremented. The application using this logging system should call this function from
+// inside its overloaded 'new' operator.
 void * WWMemoryLogClass::Allocate_Memory(size_t size)
 {
 	AllocateCount++;
@@ -688,21 +662,8 @@ void * WWMemoryLogClass::Allocate_Memory(size_t size)
 }
 
 
-/***********************************************************************************************
- * WWMemoryLogClass::Release_Memory -- frees memory                                            *
- *                                                                                             *
- *    This function checks for a wwmemlog header and decrements the relevant memory category.  *
- *    It should be called in the application's custom delete operator.                         *
- *                                                                                             *
- * INPUT:                                                                                      *
- *                                                                                             *
- * OUTPUT:                                                                                     *
- *                                                                                             *
- * WARNINGS:                                                                                   *
- *                                                                                             *
- * HISTORY:                                                                                    *
- *   5/29/2001  gth : Created.                                                                 *
- *=============================================================================================*/
+// Checks for a wwmemlog header and decrements the relevant memory category. It should be called in
+// the application's custom delete operator.
 void WWMemoryLogClass::Release_Memory(void *ptr)
 {
 	FreeCount++;

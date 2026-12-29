@@ -45,17 +45,19 @@
 #include "GameLogic/Module/PhysicsUpdate.h"
 #include "GameLogic/Weapon.h"
 
+#include <Utility/algorithm_adapter.h>
+
 
 //-----------------------------------------------------------------------------
 //-----------------------------------------------------------------------------
 //-----------------------------------------------------------------------------
 
 //-----------------------------------------------------------------------------
-const Int DEFAULT_MAX_LIFESPAN = 10 * LOGICFRAMES_PER_SECOND;
+static inline Int getDefaultMaxLifespan() { return 10 * LOGICFRAMES_PER_SECOND; }
 
 //-----------------------------------------------------------------------------
 DumbProjectileBehaviorModuleData::DumbProjectileBehaviorModuleData() :
-	m_maxLifespan(DEFAULT_MAX_LIFESPAN),
+	m_maxLifespan(getDefaultMaxLifespan()),
 	m_detonateCallsKill(FALSE),
 	m_orientToFlightPath(TRUE),
 	m_tumbleRandomly(FALSE),
@@ -169,28 +171,28 @@ static Bool calcTrajectory(
 	Real dz = end.z - start.z;
 
 	// calculating the angle is trivial.
-	angle = atan2(dy, dx);
+	angle = WWMath::Atan2(dy, dx);
 
 	// calculating the pitch requires a bit more effort.
 	Real horizDistSqr = sqr(dx) + sqr(dy);
-	Real horizDist = sqrt(horizDistSqr);
+	Real horizDist = WWMath::Sqrt(horizDistSqr);
 
 	// calc the two possible pitches that will cover the given horizontal range.
 	// (this is actually only true if dz==0, but is a good first guess)
-	Real gravity = fabs(TheGlobalData->m_gravity);
+	Real gravity = WWMath::Fabs(TheGlobalData->m_gravity);
 	Real gravityTwoDZ = gravity * 2.0f * dz;
 
 	// let's start by aiming directly for it. we know this isn't right (unless gravity
 	// is zero, which it's not) but is a good starting point...
-	Real theta = atan2(dz, horizDist);
+	Real theta = WWMath::Atan2(dz, horizDist);
 	// if the angle isn't pretty shallow, we can get a better initial guess by using
 	// the code below...
 	const Real SHALLOW_ANGLE = 0.5f * PI / 180.0f;
-	if (fabs(theta) > SHALLOW_ANGLE)
+	if (WWMath::Fabs(theta) > SHALLOW_ANGLE)
 	{
 		Real t = horizDist / velocity;
 		Real vz = (dz/t + 0.5f*gravity*t);
-		Real sineOfAngle = clamp(-1.0f, vz / velocity, 1.0f);
+		Real sineOfAngle = std::clamp(vz / velocity, -1.0f, 1.0f);
 		theta = ASin(sineOfAngle)*0.5f;
 	}
 
@@ -209,8 +211,8 @@ static Bool calcTrajectory(
 	Real pitches[2];
 	Real cosPitches[2];
 	Real sinPitches[2];
-	Real theta_min = max(minPitch, -PI/2);
-	Real theta_max = min(maxPitch, PI/2);
+	Real theta_min = std::max(-PI/2, minPitch);
+	Real theta_max = std::min(PI/2, maxPitch);
 	const Real MIN_ANGLE_DIFF = (PI/(180.0f*16.0f));	// 1/16th of a degree. yes, we need that accuracy.
 //Int numLoops = 0;
 	while (theta_max > theta_min + MIN_ANGLE_DIFF)
@@ -232,8 +234,8 @@ static Bool calcTrajectory(
 		Real t0 = (horizDist / (velocity * cosPitches[0]));
 		Real t1 = (horizDist / (velocity * cosPitches[1]));
 
-		t0 = MAX(0,t0);
-		t1 = MAX(0,t1);
+		t0 = std::max(t0, 0.0f);
+		t1 = std::max(t1, 0.0f);
 
 
 		DEBUG_ASSERTCRASH(t0>=0&&t1>=0,("neg time"));
@@ -287,7 +289,7 @@ static Bool calcTrajectory(
 #endif
 
 		vx = velocity*cosPitches[preferred];
-		Real actualRange = (vx*(vz + sqrt(root)))/gravity;
+		Real actualRange = (vx*(vz + WWMath::Sqrt(root)))/gravity;
 		const Real CLOSE_ENOUGH_RANGE = 5.0f;
 		if (tooClose || (actualRange < horizDist - CLOSE_ENOUGH_RANGE))
 		{
@@ -366,7 +368,7 @@ void DumbProjectileBehavior::projectileFireAtObjectOrPosition( const Object *vic
 		// Some weapons want to scale their start speed to the range
 		Real minRange = detWeap->getMinimumAttackRange();
 		Real maxRange = detWeap->getUnmodifiedAttackRange();
-		Real range = sqrt(ThePartitionManager->getDistanceSquared( projectile, &victimPosToUse, FROM_CENTER_2D ) );
+		Real range = WWMath::Sqrt(ThePartitionManager->getDistanceSquared( projectile, &victimPosToUse, FROM_CENTER_2D ) );
 		Real rangeRatio = (range - minRange) / (maxRange - minRange);
 		m_flightPathSpeed = (rangeRatio * (weaponSpeed - minWeaponSpeed)) + minWeaponSpeed;
 	}
@@ -378,9 +380,10 @@ void DumbProjectileBehavior::projectileFireAtObjectOrPosition( const Object *vic
  	PhysicsBehavior* physics = projectile->getPhysics();
  	if ( d->m_tumbleRandomly && physics)
 	{
-		physics->setPitchRate( GameLogicRandomValueReal( -1.0f/PI, 1.0f/PI ) );
-		physics->setYawRate( GameLogicRandomValueReal( -1.0f/PI, 1.0f/PI ) );
-		physics->setRollRate( GameLogicRandomValueReal( -1.0f/PI, 1.0f/PI ) );
+		// GeneralsX @feature Codex 22/11/2026 Preserve projectile spin per second at the native step size.
+		physics->setPitchRate( logicRateFromBaseRate(GameLogicRandomValueReal( -1.0f/PI, 1.0f/PI )) );
+		physics->setYawRate( logicRateFromBaseRate(GameLogicRandomValueReal( -1.0f/PI, 1.0f/PI )) );
+		physics->setRollRate( logicRateFromBaseRate(GameLogicRandomValueReal( -1.0f/PI, 1.0f/PI )) );
 	}
 
 	m_flightPathStart = *getObject()->getPosition();
@@ -430,8 +433,8 @@ Bool DumbProjectileBehavior::calcFlightPath(Bool recalcNumSegments)
 	controlPoints[2].y = secondPointAlongLine.Y + controlPoints[0].y;
 
 	// Z's are determined using the highest intervening height so they won't hit hills, low end bounded by current Zs
-	highestInterveningTerrain = max( highestInterveningTerrain, controlPoints[0].z );
-	highestInterveningTerrain = max( highestInterveningTerrain, controlPoints[3].z );
+	highestInterveningTerrain = std::max( controlPoints[0].z, highestInterveningTerrain );
+	highestInterveningTerrain = std::max( controlPoints[3].z, highestInterveningTerrain );
 	controlPoints[1].z = highestInterveningTerrain + d->m_firstHeight;
 	controlPoints[2].z = highestInterveningTerrain + d->m_secondHeight;
 
@@ -441,7 +444,7 @@ Bool DumbProjectileBehavior::calcFlightPath(Bool recalcNumSegments)
 	if (recalcNumSegments)
 	{
 		Real flightDistance = flightCurve.getApproximateLength();
-		m_flightPathSegments = ceil( flightDistance / m_flightPathSpeed );
+		m_flightPathSegments = (Int)WWMath::Ceil( WWMath::Div_Safe(flightDistance, m_flightPathSpeed, 1.0f) );
 	}
 	flightCurve.getSegmentPoints( m_flightPathSegments, &m_flightPath );
 	DEBUG_ASSERTCRASH(m_flightPathSegments == m_flightPath.size(), ("m_flightPathSegments mismatch"));
@@ -464,8 +467,10 @@ Bool DumbProjectileBehavior::projectileHandleCollision( Object *other )
 	{
 		Object *projectileLauncher = TheGameLogic->findObjectByID( projectileGetLauncherID() );
 
-			// if it's not the specific thing we were targeting, see if we should incidentally collide...
-		if (!m_detonationWeaponTmpl->shouldProjectileCollideWith(projectileLauncher, getObject(), other, m_victimID))
+		// if it's not the specific thing we were targeting, see if we should incidentally collide...
+		// GeneralsX @bugfix Mr. Meeseeks 27/12/2026 Guard null m_detonationWeaponTmpl for OCL-spawned projectiles (issue #541).
+		if (m_detonationWeaponTmpl != nullptr &&
+			!m_detonationWeaponTmpl->shouldProjectileCollideWith(projectileLauncher, getObject(), other, m_victimID))
 		{
 			//DEBUG_LOG(("ignoring projectile collision with %s at frame %d",other->getTemplate()->getName().str(),TheGameLogic->getFrame()));
 			return true;
@@ -596,7 +601,7 @@ UpdateSleepTime DumbProjectileBehavior::update()
 			Real distVictimMovedSqr = sqr(delta.x) + sqr(delta.y) + sqr(delta.z);
 			if (distVictimMovedSqr > 0.1f)
 			{
-				Real distVictimMoved = sqrtf(distVictimMovedSqr);
+				Real distVictimMoved = WWMath::Sqrtf(distVictimMovedSqr);
 				if (distVictimMoved > d->m_flightPathAdjustDistPerFrame)
 					distVictimMoved = d->m_flightPathAdjustDistPerFrame;
 				delta.normalize();

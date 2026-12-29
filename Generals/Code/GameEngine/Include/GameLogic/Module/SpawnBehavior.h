@@ -30,7 +30,9 @@
 
 #pragma once
 
-const Int SPAWN_UPDATE_RATE = LOGICFRAMES_PER_SECOND/2; ///< This is a low priority module that only needs to be called every this many frames
+#include "Common/SimulationValue.h"
+
+static inline Int getSpawnUpdateRate() { return LOGICFRAMES_PER_SECOND/2; } ///< This is a low priority module that only needs to be called every this many frames
 
 // INCLUDES ///////////////////////////////////////////////////////////////////////////////////////
 #include "Common/INI.h"
@@ -49,7 +51,7 @@ class SpawnBehaviorModuleData : public BehaviorModuleData
 public:
 	Int m_spawnNumberData;								///< How many spawn I maintain
 	Int m_spawnStartNumberData;				  	///< How many spawn I start with
-	Int m_spawnReplaceDelayData;					///< After this many frames, I can replace one
+	SimulationFrameValue<Int> m_spawnReplaceDelayData;					///< After this many frames, I can replace one
 	Int m_initialBurst;						        ///< How many should I make immediately, ignoring the delay?
 	Bool m_isOneShotData;									///< Do I just spawn once and go dormant?
 	Bool m_canReclaimOrphans;							///< Can I reclaim orphans for purposes of spawning
@@ -88,7 +90,8 @@ public:
 			{ "SpawnTemplateName",				INI::parseAsciiStringVectorAppend,nullptr, offsetof( SpawnBehaviorModuleData, m_spawnTemplateNameData ) },
 			{ "SpawnedRequireSpawner",		INI::parseBool,										nullptr,	offsetof( SpawnBehaviorModuleData, m_spawnedRequireSpawner ) },
 			{ "PropagateDamageTypesToSlavesWhenExisting",   INI::parseDamageTypeFlags, nullptr, offsetof( SpawnBehaviorModuleData, m_damageTypesToPropagateToSlaves ) },
-			{ "InitialBurst",				      INI::parseInt,						        nullptr, offsetof( SpawnBehaviorModuleData, m_initialBurst ) },			{ 0, 0, 0, 0 }
+			{ "InitialBurst",				      INI::parseInt,						        nullptr, offsetof( SpawnBehaviorModuleData, m_initialBurst ) },
+			{ nullptr, nullptr, nullptr, 0 }
 		};
     p.add(dataFieldParse);
 		p.add(DieMuxData::getFieldParse(), offsetof( SpawnBehaviorModuleData, m_dieMuxData ));
@@ -111,6 +114,7 @@ public:
 	virtual CanAttackResult getCanAnySlavesUseWeaponAgainstTarget( AbleToAttackType attackType, const Object *victim, const Coord3D *pos, CommandSourceType cmdSource ) = 0;
 	virtual Bool canAnySlavesAttack() = 0;
 	virtual void orderSlavesToGoIdle( CommandSourceType cmdSource ) = 0;
+	virtual Int getSlaveCount() const = 0;
 };
 
 // ------------------------------------------------------------------------------------------------
@@ -160,6 +164,7 @@ public:
 	virtual CanAttackResult getCanAnySlavesUseWeaponAgainstTarget( AbleToAttackType attackType, const Object *victim, const Coord3D *pos, CommandSourceType cmdSource ) override;
 	virtual Bool canAnySlavesAttack() override;
 	virtual void orderSlavesToGoIdle( CommandSourceType cmdSource ) override;
+	virtual Int getSlaveCount() const override { return m_spawnCount; }
 
 	// **********************************************************************************************
 	// our own methods

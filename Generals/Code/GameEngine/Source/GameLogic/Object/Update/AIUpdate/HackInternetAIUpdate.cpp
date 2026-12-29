@@ -129,8 +129,16 @@ void HackInternetAIUpdate::aiDoCommand(const AICommandParms* parms)
 	const StateID currentState = getStateMachine()->getCurrentStateID();
 
 #if !RETAIL_COMPATIBLE_CRC
+	const Bool isUnpackingOrHacking = currentState == UNPACKING || currentState == HACK_INTERNET;
+
+	// TheSuperHackers @bugfix arcticdolphin 15/10/2026 prevent the player-issued Stop command from interrupting contained hackers, e.g. in the Internet Center.
+	if (parms->m_cmd == AICMD_IDLE && parms->m_cmdSource == CMD_FROM_PLAYER && isUnpackingOrHacking && getObject()->isContained())
+	{
+		return;
+	}
+
 	// TheSuperHackers @bugfix andrew-2e128 / Mauller 14/07/2025 prevent hacking hackers packing and unpacking when commanded to hack the internet
-	if (parms->m_cmd == AICMD_HACK_INTERNET && ( currentState == HACK_INTERNET || currentState == UNPACKING ) )
+	if (parms->m_cmd == AICMD_HACK_INTERNET && isUnpackingOrHacking)
 	{
 		return;
 	}
@@ -191,7 +199,8 @@ UnsignedInt HackInternetAIUpdate::getPackTime() const
 // ------------------------------------------------------------------------------------------------
 UnsignedInt HackInternetAIUpdate::getCashUpdateDelay() const
 {
-	return getHackInternetAIUpdateModuleData()->m_cashUpdateDelay;
+	// GeneralsX @feature Codex 22/11/2026 The payout occupies a retail tick after the countdown reaches zero.
+	return getHackInternetAIUpdateModuleData()->m_cashUpdateDelay + (logicFramesFromBaseFrames(1) - 1);
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -536,7 +545,7 @@ StateReturnType HackInternetState::update()
 				moneyString.format( TheGameText->fetch( "GUI:AddCash" ), amount );
 				Coord3D pos;
 				pos.zero();
-				pos.add( owner->getPosition() );
+				pos.add( *owner->getPosition() );
 				pos.z += 20.0f; //add a little z to make it show up above the unit.
 				TheInGameUI->addFloatingText( moneyString, &pos, GameMakeColor( 0, 255, 0, 255 ) );
 

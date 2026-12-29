@@ -116,6 +116,7 @@ void DisconnectManager::update(ConnectionManager *conMgr) {
 	if (m_disconnectState != DISCONNECTSTATETYPE_SCREENOFF) {
 		updateDisconnectStatus(conMgr);
 
+#if defined(SAGE_USE_GAMESPY)
 		// check to see if we need to send pings
 		if (m_pingFrame < TheGameLogic->getFrame())
 		{
@@ -178,6 +179,7 @@ void DisconnectManager::update(ConnectionManager *conMgr) {
 				}
 			}
 		}
+#endif
 	}
 }
 
@@ -359,6 +361,11 @@ void DisconnectManager::processPacketRouterAck(NetCommandMsg *msg, ConnectionMan
 void DisconnectManager::processDisconnectVote(NetCommandMsg *msg, ConnectionManager *conMgr) {
 	NetDisconnectVoteCommandMsg *cmdMsg = (NetDisconnectVoteCommandMsg *)msg;
 	DEBUG_LOG(("DisconnectManager::processDisconnectVote - Got a disconnect vote for player %d command from player %d", cmdMsg->getSlot(), cmdMsg->getPlayerID()));
+
+	if (cmdMsg->getSlot() >= MAX_SLOTS) {
+		return;
+	}
+
 	Int transSlot = translatedSlotPosition(msg->getPlayerID(), conMgr->getLocalPlayerID());
 
 	if (isPlayerInGame(transSlot, conMgr) == FALSE) {
@@ -485,7 +492,7 @@ void DisconnectManager::sendKeepAlive(ConnectionManager *conMgr) {
 		if (DoesCommandRequireACommandID(msg->getNetCommandType()) == TRUE) {
 			msg->setID(GenerateNextCommandID());
 		}
-		conMgr->sendLocalCommandDirect(msg, 0xff ^ (1 << msg->getPlayerID()));
+		conMgr->sendLocalCommandDirect(msg, ALL_SLOTS ^ (1 << msg->getPlayerID()));
 		msg->detach();
 
 		m_lastKeepAliveSendTime = curTime;
@@ -634,7 +641,7 @@ void DisconnectManager::sendVoteCommand(Int slot, ConnectionManager *conMgr) {
 		msg->setID(GenerateNextCommandID());
 	}
 
-	conMgr->sendLocalCommandDirect(msg, 0xff & ~(1 << conMgr->getLocalPlayerID()));
+	conMgr->sendLocalCommandDirect(msg, ALL_SLOTS & ~(1 << conMgr->getLocalPlayerID()));
 
 	msg->detach();
 }

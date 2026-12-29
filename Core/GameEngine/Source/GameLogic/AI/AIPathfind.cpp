@@ -26,8 +26,11 @@
 // AI pathfinding system
 // Author: Michael S. Booth, October 2001
 #include "PreRTS.h"	// This must go first in EVERY cpp file in the GameEngine
+#include "GeneralsX/Diagnostics/PerfStats.h"
 
+#include "WWMath/wwmath.h"
 #include "GameLogic/AIPathfind.h"
+#include "GameLogic/Pathfinder/PathfindConstants.h"
 
 #include "Common/PerfTimer.h"
 #include "Common/Player.h"
@@ -106,1027 +109,18 @@ struct TCheckMovementInfo
 	Bool							allyGoal;
 };
 
-inline Int IABS(Int x) {	if (x>=0) return x; return -x;};
-
 //-----------------------------------------------------------------------------------
 static Int frameToShowObstacles;
 
-constexpr const UnsignedInt ZONE_UPDATE_FREQUENCY = 300;
-constexpr const UnsignedInt MAX_CELL_COUNT = 500;
-constexpr const UnsignedInt MAX_ADJUSTMENT_CELL_COUNT = 400;
-constexpr const UnsignedInt MAX_SAFE_PATH_CELL_COUNT = 2000;
-
-constexpr const UnsignedInt PATHFIND_CELLS_PER_FRAME = 5000; // Number of cells we will search pathfinding per frame.
-constexpr const UnsignedInt CELL_INFOS_TO_ALLOCATE = 30000;
-
-//-----------------------------------------------------------------------------------
-PathNode::PathNode() :
-	m_nextOpti(nullptr),
-	m_next(nullptr),
-	m_prev(nullptr),
-	m_nextOptiDist2D(0),
-	m_canOptimize(false),
-	m_id(-1)
-{
-	m_nextOptiDirNorm2D.x = 0;
-	m_nextOptiDirNorm2D.y = 0;
-	m_pos.zero();
-	m_layer = LAYER_INVALID;
-}
-
-//-----------------------------------------------------------------------------------
-PathNode::~PathNode()
-{
-}
-
-//-----------------------------------------------------------------------------------
-void PathNode::setNextOptimized(PathNode *node)
-{
-	m_nextOpti = node;
-	if (node)
-	{
-		m_nextOptiDirNorm2D.x = node->getPosition()->x - getPosition()->x;
-		m_nextOptiDirNorm2D.y = node->getPosition()->y - getPosition()->y;
-		m_nextOptiDist2D = m_nextOptiDirNorm2D.length();
-		if (m_nextOptiDist2D == 0.0f)
-		{
-			//DEBUG_LOG(("Warning - Path Seg length == 0, adjusting. john a."));
-			m_nextOptiDist2D = 0.01f;
-		}
-		m_nextOptiDirNorm2D.x /= m_nextOptiDist2D;
-		m_nextOptiDirNorm2D.y /= m_nextOptiDist2D;
-	}
-	else
-	{
-		m_nextOptiDist2D = 0;
-	}
-}
-
-//-----------------------------------------------------------------------------------
-/// given a list, prepend this node, return new list
-PathNode *PathNode::prependToList( PathNode *list )
-{
-	m_next = list;
-	if (list)
-		list->m_prev = this;
-	m_prev = nullptr;
-	return this;
-}
-
-//-----------------------------------------------------------------------------------
-/// given a list, append this node, return new list.  slow implementation.
-/// @todo optimize this
-PathNode *PathNode::appendToList( PathNode *list )
-{
-	if (list == nullptr)
-	{
-		m_next = nullptr;
-		m_prev = nullptr;
-		return this;
-	}
-
-	PathNode *tail;
-	for( tail = list; tail->m_next; tail = tail->m_next )
-		;
-
-	tail->m_next = this;
-	m_prev = tail;
-	m_next = nullptr;
-
-	return list;
-}
-
-//-----------------------------------------------------------------------------------
-/// given a node, append new node to this.
-void PathNode::append( PathNode *newNode )
-{
-	newNode->m_next = this->m_next;
-	newNode->m_prev = this;
-	if (newNode->m_next) {
-		newNode->m_next->m_prev = newNode;
-	}
-	this->m_next = newNode;
-
-}
-
-//-----------------------------------------------------------------------------------
-/**
- * Compute direction vector to next node
- */
-const Coord3D *PathNode::computeDirectionVector()
-{
-	static Coord3D dir;
-
-	if (m_next == nullptr)
-	{
-		if (m_prev == nullptr)
-		{
-			// only one node on whole path - no direction
-			dir.x = 0.0f;
-			dir.y = 0.0f;
-			dir.z = 0.0f;
-		}
-		else
-		{
-			// tail node - continue prior direction
-			return m_prev->computeDirectionVector();
-		}
-	}
-	else
-	{
-		dir.x = m_next->m_pos.x - m_pos.x;
-		dir.y = m_next->m_pos.y - m_pos.y;
-		dir.z = m_next->m_pos.z - m_pos.z;
-	}
-
-	return &dir;
-}
-
-
-//-----------------------------------------------------------------------------------
-Path::Path():
-m_path(nullptr),
-m_pathTail(nullptr),
-m_isOptimized(FALSE),
-m_blockedByAlly(FALSE),
-m_cpopRecentStart(nullptr),
-m_cpopCountdown(MAX_CPOP),
-m_cpopValid(FALSE)
-{
-	m_cpopIn.zero();
-	m_cpopOut.distAlongPath=0;
-	m_cpopOut.layer = LAYER_GROUND;
-	m_cpopOut.posOnPath.zero();
-}
-
-Path::~Path()
-{
-	PathNode *node, *nextNode;
-
-	// delete all of the path nodes
-	for( node = m_path; node; node = nextNode )
-	{
-		nextNode = node->getNext();
-		deleteInstance(node);
-	}
-}
-
-// ------------------------------------------------------------------------------------------------
-/** CRC */
-// ------------------------------------------------------------------------------------------------
-void Path::crc( Xfer *xfer )
-{
-}
-
-// ------------------------------------------------------------------------------------------------
-/** Xfer Method */
-// ------------------------------------------------------------------------------------------------
-void Path::xfer( Xfer *xfer )
-{
-  // version
-  XferVersion currentVersion = 1;
-  XferVersion version = currentVersion;
-  xfer->xferVersion( &version, currentVersion );
-
-	PathNode *node = m_path;
-	Int count = 0;
-	while (node) {
-		count++;
-		node = node->getNext();
-	}
-	xfer->xferInt(&count);
-
-	if (xfer->getXferMode() == XFER_SAVE)	{
-		node = m_pathTail;  // Write them out backwards.
-		while (node) {
-			node->m_id = count;
-			xfer->xferInt(&count);
-			Coord3D pos = *node->getPosition();
-			xfer->xferCoord3D(&pos);
-			PathfindLayerEnum layer = node->getLayer();
-			xfer->xferUser(&layer, sizeof(layer));
-			Bool canOpt = node->getCanOptimize();
-			xfer->xferBool(&canOpt);
-			Int id = -1;
-			if (node->getNextOptimized()) {
-				id = node->getNextOptimized()->m_id;
-			}
-			xfer->xferInt(&id);
-			count--;
-			node = node->getPrevious();
-		}
-		DEBUG_ASSERTCRASH(count==0, ("Wrong data count"));
-	} else {
-		m_cpopValid = FALSE;
-		while (count) {
-			Int nodeId;
-			xfer->xferInt(&nodeId);
-			DEBUG_ASSERTCRASH(nodeId==count, ("Bad data"));
-			Coord3D pos;
-			xfer->xferCoord3D(&pos);
-			PathfindLayerEnum layer;
-			xfer->xferUser(&layer, sizeof(layer));
-			Bool canOpt;
-			xfer->xferBool(&canOpt);
-			Int optID = -1;
-			xfer->xferInt(&optID);
-			PathNode *node = newInstance(PathNode);
-			node->m_id = nodeId;
-			node->setPosition(&pos);
-			node->setLayer(layer);
-			node->setCanOptimize(canOpt);
-			PathNode *optNode = nullptr;
-			if (optID > 0) {
-				optNode = m_path;
-				while (optNode && optNode->m_id != optID) {
-					optNode = optNode->getNext();
-				}
-				DEBUG_ASSERTCRASH (optNode && optNode->m_id == optID, ("Could not find optimized link."));
-			}
-			m_path = node->prependToList(m_path);
-			if (m_pathTail == nullptr)
-				m_pathTail = node;
-			if (optNode) {
-				node->setNextOptimized(optNode);
-			}
-			count--;
-		}
-	}
-
-	xfer->xferBool(&m_isOptimized);
-	Int obsolete1 = 0;
-	xfer->xferInt(&obsolete1);
-	UnsignedInt obsolete2;
-	xfer->xferUnsignedInt(&obsolete2);
-	xfer->xferBool(&m_blockedByAlly);
-
-
-#if defined(RTS_DEBUG)
-	if (TheGlobalData->m_debugAI == AI_DEBUG_PATHS)
-	{
-		extern void addIcon(const Coord3D *pos, Real width, Int numFramesDuration, RGBColor color);
- 		RGBColor color;
-		color.blue = 0;
-		color.red = color.green = 1;
-		Coord3D pos;
-		addIcon(nullptr, 0, 0, color); // erase feedback.
-		for( PathNode *node = getFirstNode(); node; node = node->getNext() )
-		{
-
-			// create objects to show path - they decay
-
-			pos = *node->getPosition();
-			addIcon(&pos, PATHFIND_CELL_SIZE_F*.25f, 200, color);
-		}
-
-		// show optimized path
-		for( node = getFirstNode(); node; node = node->getNextOptimized() )
-		{
-			pos = *node->getPosition();
-			addIcon(&pos, PATHFIND_CELL_SIZE_F*.8f, 200, color);
-		}
-		TheAI->pathfinder()->setDebugPath(this);
-	}
-#endif
-}
-
-// ------------------------------------------------------------------------------------------------
-/** Load post process */
-// ------------------------------------------------------------------------------------------------
-void Path::loadPostProcess()
-{
-}
-
-/**
- * Create a new node at the head of the path
- */
-void Path::prependNode( const Coord3D *pos, PathfindLayerEnum layer )
-{
-	PathNode *node = newInstance(PathNode);
-
-	node->setPosition( pos );
-	node->setLayer(layer);
-
-	m_path = node->prependToList( m_path );
-
-	if (m_pathTail == nullptr)
-		m_pathTail = node;
-
-	m_isOptimized = false;
-
-#ifdef CPOP_STARTS_FROM_PREV_SEG
-	m_cpopRecentStart = nullptr;
-#endif
-}
-
-/**
- * Create a new node at the tail of the path
- */
-void Path::appendNode( const Coord3D *pos, PathfindLayerEnum layer )
-{
-	if (m_isOptimized && m_pathTail)
-	{
-		/* Check for duplicates. */
-		if (pos->x == m_pathTail->getPosition()->x && pos->y == m_pathTail->getPosition()->y) {
-			DEBUG_LOG(("Warning - Path Seg length == 0, ignoring. john a."));
-			return;
-		}
-	}
-	PathNode *node = newInstance(PathNode);
-
-	node->setPosition( pos );
-	node->setLayer(layer);
-
-	m_path = node->appendToList( m_path );
-
-	if (m_isOptimized && m_pathTail)
-	{
-		m_pathTail->setNextOptimized(node);
-	}
-
-	m_pathTail = node;
-
-#ifdef CPOP_STARTS_FROM_PREV_SEG
-	m_cpopRecentStart = nullptr;
-#endif
-}
-/**
- * Create a new node at the tail of the path
- */
-void Path::updateLastNode( const Coord3D *pos )
-{
-	PathfindLayerEnum layer = TheTerrainLogic->getLayerForDestination(pos);
-	if (m_pathTail) {
-		m_pathTail->setPosition(pos);
-		m_pathTail->setLayer(layer);
-	}
-	if (m_isOptimized && m_pathTail)
-	{
-		PathNode *node = m_path;
-		while(node && node->getNextOptimized() != m_pathTail) {
-			node = node->getNextOptimized();
-		}
-		if (node && node->getNextOptimized() == m_pathTail) {
-			node->setNextOptimized(m_pathTail);
-		}
-	}
-}
-
-/**
- * Optimize the path by checking line of sight
- */
-void Path::optimize( const Object *obj, LocomotorSurfaceTypeMask acceptableSurfaces, Bool blocked )
-{
-	PathNode *node, *anchor;
-
-	// start with first node in the path
-	anchor = getFirstNode();
-
-	Bool firstNode = true;
-	PathfindLayerEnum firstLayer = anchor->getLayer();
-
-	// backwards.
-
-	//
-	// For each node in the path, check LOS from last node in path, working forward.
-	// When a clear LOS is found, keep the resulting straight line segment.
-	//
-	while( anchor != getLastNode() )
-	{
-		// find the farthest node in the path that has a clear line-of-sight to this anchor
-		Bool optimizedSegment = false;
-		PathfindLayerEnum layer = anchor->getLayer();
-		PathfindLayerEnum curLayer = anchor->getLayer();
-		Int count = 0;
-		const Int ALLOWED_STEPS = 3; // we can optimize 3 steps to or from a bridge.  Otherwise, we need to insert a point. jba.
-		for (node = anchor->getNext(); node->getNext(); node=node->getNext()) {
-			count++;
-			if (curLayer==LAYER_GROUND) {
-				if (node->getLayer() != curLayer) {
-					layer = node->getLayer();
-					curLayer = layer;
-					if (count > ALLOWED_STEPS) break;
-				}
-			}	else {
-				if (node->getNext()->getLayer() != curLayer) {
-					if (count > ALLOWED_STEPS) break;
-				}
-			}
-			curLayer = node->getLayer();
-			if (node->getCanOptimize()==false) {
-				break;
-			}
-		}
-		if (firstNode) {
-			layer = firstLayer;
-			firstNode = false;
-		}
-		//PathfindLayerEnum curLayer = LAYER_GROUND;
-		for( ; node != anchor; node = node->getPrevious() )
-		{
-			Bool isPassable = false;
-			//CRCDEBUG_LOG(("Path::optimize() calling isLinePassable()"));
-			if (TheAI->pathfinder()->isLinePassable( obj, acceptableSurfaces, layer, *anchor->getPosition(),
-				*node->getPosition(), blocked, false))
-			{
-				isPassable = true;
-			}
-			PathfindCell* cell = TheAI->pathfinder()->getCell( layer, node->getPosition());
-			if (cell && cell->getType()==PathfindCell::CELL_CLIFF && !cell->getPinched()) {
-				isPassable = true;
-			}
-			// Horizontal, diagonal, and vertical steps are passable.
-			if (!isPassable) {
-				Int dx = node->getPosition()->x - anchor->getPosition()->x;
-				Int dy = node->getPosition()->y - anchor->getPosition()->y;
-				Bool mightBePassable = false;
-				if (IABS(dx)==PATHFIND_CELL_SIZE && IABS(dy)==PATHFIND_CELL_SIZE) {
-					isPassable = true;
-				}
-				PathNode *tmpNode;
-				if (dx==0) {
-					mightBePassable = true;
-					for (tmpNode = node->getPrevious(); tmpNode && tmpNode != anchor; tmpNode = tmpNode->getPrevious()) {
-						dx = tmpNode->getNext()->getPosition()->x - tmpNode->getPosition()->x;
-						if (dx!=0) mightBePassable = false;
-					}
-				}
-				if (dy==0) {
-					mightBePassable = true;
-					for (tmpNode = node->getPrevious(); tmpNode && tmpNode != anchor; tmpNode = tmpNode->getPrevious()) {
-						dy = tmpNode->getNext()->getPosition()->y - tmpNode->getPosition()->y;
-						if (dy!=0) mightBePassable = false;
-					}
-				}
-				if (dx == dy) {
-					mightBePassable = true;
-					for (tmpNode = node->getPrevious(); tmpNode &&   tmpNode != anchor; tmpNode = tmpNode->getPrevious()) {
-						dx = tmpNode->getNext()->getPosition()->x - tmpNode->getPosition()->x;
-						dy = tmpNode->getNext()->getPosition()->y - tmpNode->getPosition()->y;
-						if (dy!=dx) mightBePassable = false;
-					}
-				}
-				if (dx == -dy) {
-					mightBePassable = true;
-					for (tmpNode = node->getPrevious(); tmpNode &&   tmpNode != anchor; tmpNode = tmpNode->getPrevious()) {
-						dx = tmpNode->getNext()->getPosition()->x - tmpNode->getPosition()->x;
-						dy = tmpNode->getNext()->getPosition()->y - tmpNode->getPosition()->y;
-						if (dy!=-dx) mightBePassable = false;
-					}
-				}
-				if (mightBePassable) {
-					isPassable = true;
-				}
-			}
-			if (isPassable)
-			{
-				// anchor can directly see this node, make it next in the optimized path
-				anchor->setNextOptimized( node );
-				anchor = node;
-				optimizedSegment = true;
-				break;
-			}
-		}
-
-		if (optimizedSegment == false)
-		{
-			// for some reason, there is no clear LOS between the anchor node and the very next node
-			anchor->setNextOptimized( anchor->getNext() );
-			anchor = anchor->getNext();
-		}
-	}
-
-	// the path has been optimized
-	m_isOptimized = true;
-}
-
-/**
- * Optimize the path by checking line of sight
- */
-void Path::optimizeGroundPath( Bool crusher, Int pathDiameter )
-{
-	PathNode *node, *anchor;
-
-	// start with first node in the path
-	anchor = getFirstNode();
-
-	//
-	// For each node in the path, check LOS from last node in path, working forward.
-	// When a clear LOS is found, keep the resulting straight line segment.
-	//
-	while( anchor != getLastNode() )
-	{
-		// find the farthest node in the path that has a clear line-of-sight to this anchor
-		Bool optimizedSegment = false;
-		PathfindLayerEnum layer = anchor->getLayer();
-		PathfindLayerEnum curLayer = anchor->getLayer();
-		Int count = 0;
-		const Int ALLOWED_STEPS = 3; // we can optimize 3 steps to or from a bridge.  Otherwise, we need to insert a point. jba.
-		for (node = anchor->getNext(); node->getNext(); node=node->getNext()) {
-			count++;
-			if (curLayer==LAYER_GROUND) {
-				if (node->getLayer() != curLayer) {
-					layer = node->getLayer();
-					curLayer = layer;
-					if (count > ALLOWED_STEPS) break;
-				}
-			}	else {
-				if (node->getNext()->getLayer() != curLayer) {
-					if (count > ALLOWED_STEPS) break;
-				}
-			}
-			curLayer = node->getLayer();
-		}
-
-		// find the farthest node in the path that has a clear line-of-sight to this anchor
-		for( ; node != anchor; node = node->getPrevious() )
-		{
-			Bool isPassable = false;
-			//CRCDEBUG_LOG(("Path::optimize() calling isLinePassable()"));
-			if (TheAI->pathfinder()->isGroundPathPassable( crusher, *anchor->getPosition(), layer,
-				*node->getPosition(), pathDiameter))
-			{
-				isPassable = true;
-			}
-			// Horizontal, diagonal, and vertical steps are passable.
-			if (!isPassable) {
-				Int dx = node->getPosition()->x - anchor->getPosition()->x;
-				Int dy = node->getPosition()->y - anchor->getPosition()->y;
-				Bool mightBePassable = false;
-				PathNode *tmpNode;
-				if (dx==0) {
-					mightBePassable = true;
-					for (tmpNode = node->getPrevious(); tmpNode && tmpNode != anchor; tmpNode = tmpNode->getPrevious()) {
-						dx = tmpNode->getNext()->getPosition()->x - tmpNode->getPosition()->x;
-						if (dx!=0) mightBePassable = false;
-					}
-				}
-				if (dy==0) {
-					mightBePassable = true;
-					for (tmpNode = node->getPrevious(); tmpNode && tmpNode != anchor; tmpNode = tmpNode->getPrevious()) {
-						dy = tmpNode->getNext()->getPosition()->y - tmpNode->getPosition()->y;
-						if (dy!=0) mightBePassable = false;
-					}
-				}
-				if (dx == dy) {
-					mightBePassable = true;
-					for (tmpNode = node->getPrevious(); tmpNode &&   tmpNode != anchor; tmpNode = tmpNode->getPrevious()) {
-						dx = tmpNode->getNext()->getPosition()->x - tmpNode->getPosition()->x;
-						dy = tmpNode->getNext()->getPosition()->y - tmpNode->getPosition()->y;
-						if (dy!=dx) mightBePassable = false;
-					}
-				}
-				if (dx == -dy) {
-					mightBePassable = true;
-					for (tmpNode = node->getPrevious(); tmpNode &&   tmpNode != anchor; tmpNode = tmpNode->getPrevious()) {
-						dx = tmpNode->getNext()->getPosition()->x - tmpNode->getPosition()->x;
-						dy = tmpNode->getNext()->getPosition()->y - tmpNode->getPosition()->y;
-						if (dy!=-dx) mightBePassable = false;
-					}
-				}
-				if (mightBePassable) {
-					isPassable = true;
-				}
-			}
-			if (isPassable)
-			{
-				// anchor can directly see this node, make it next in the optimized path
-				anchor->setNextOptimized( node );
-				anchor = node;
-				optimizedSegment = true;
-				break;
-			}
-		}
-
-		if (optimizedSegment == false)
-		{
-			// for some reason, there is no clear LOS between the anchor node and the very next node
-			anchor->setNextOptimized( anchor->getNext() );
-			anchor = anchor->getNext();
-		}
-	}
-
-	// Remove jig/jogs :) jba.
-	for (anchor=getFirstNode(); anchor!=nullptr; anchor=anchor->getNextOptimized()) {
-		node = anchor->getNextOptimized();
-		if (node && node->getNextOptimized()) {
-			Real dx = node->getPosition()->x - anchor->getPosition()->x;
-			Real dy = node->getPosition()->y - anchor->getPosition()->y;
-			// If the x & y offsets are less than 2 pathfind cells, kill it.
-			if (dx*dx+dy*dy < sqr(PATHFIND_CELL_SIZE_F)*3.9f) {
-				anchor->setNextOptimized(node->getNextOptimized());
-			}
-		}
-	}
-
-	// the path has been optimized
-	m_isOptimized = true;
-}
-
-inline Bool isReallyClose(const Coord3D& a, const Coord3D& b)
-{
-	const Real CLOSE_ENOUGH = 0.1f;
-	return
-		fabs(a.x-b.x) <= CLOSE_ENOUGH &&
-		fabs(a.y-b.y) <= CLOSE_ENOUGH &&
-		fabs(a.z-b.z) <= CLOSE_ENOUGH;
-}
-
-/**
- * Given a location, return the closest position on the path.
- * If 'allowBacktrack' is true, the entire path is considered.
- * If it is false, the point computed cannot be prior to previously returned non-backtracking points on this path.
- * Because the path "knows" the direction of travel, it will "lead" the given position a bit
- * to ensure the path is followed in the intended direction.
- *
- * Note: The path cleanup does not take into account rolling terrain, so we can end up with
- * these situations:
- *
- *           B
- *        ######
- *      ##########
- *  A-##----------##---C
- * #######################
- *
- *
- * When an agent gets to B, he seems far off of the path, but it really not.
- * There are similar problems with valleys.
- *
- * Since agents track the closest path, if a high hill gets close to the underside of
- * a bridge, an agent may 'jump' to the higher path.  This must be avoided in maps.
- *
- * return along-path distance to the end will be returned as function result
- */
-void Path::computePointOnPath(
-	const Object* obj,
-	const LocomotorSet& locomotorSet,
-	const Coord3D& pos,
-	ClosestPointOnPathInfo& out
-)
-{
-	CRCDEBUG_LOG(("Path::computePointOnPath() for %s", DebugDescribeObject(obj).str()));
-
-	out.layer = LAYER_GROUND;
-	out.posOnPath.zero();
-	out.distAlongPath = 0;
-
-	if (m_path == nullptr)
-	{
-		m_cpopValid = false;
-		return;
-	}
-	out.layer = m_path->getLayer();
-
-	if (m_cpopValid && m_cpopCountdown>0 && isReallyClose(pos, m_cpopIn))
-	{
-		out = m_cpopOut;
-		m_cpopCountdown--;
-		CRCDEBUG_LOG(("Path::computePointOnPath() end because we're really close"));
-		return;
-	}
-	m_cpopCountdown = MAX_CPOP;
-
-	// default pathPos to end of the path
-	out.posOnPath = *getLastNode()->getPosition();
-
-	const PathNode* closeNode = nullptr;
-	Coord2D toPos;
-	Real closeDistSqr = 99999999.9f;
-	Real totalPathLength = 0.0f;
-	Real lengthAlongPathToPos = 0.0f;
-
-	//
-	// Find the closest segment of the path
-	//
-#ifdef CPOP_STARTS_FROM_PREV_SEG
-	const PathNode* prevNode = m_cpopRecentStart;
-	if (prevNode == nullptr)
-		prevNode = m_path;
-#else
-	const PathNode* prevNode = m_path;
-#endif
-	Coord2D segmentDirNorm;
-	Real segmentLength;
-
-	// note that the seg dir and len returned by this is the dist & vec from 'prevNode' to 'node'
-	for ( const PathNode* node = prevNode->getNextOptimized(&segmentDirNorm, &segmentLength);
-				node != nullptr;
-				node = node->getNextOptimized(&segmentDirNorm, &segmentLength) )
-	{
-		const Coord3D* prevNodePos = prevNode->getPosition();
-		const Coord3D* nodePos = node->getPosition();
-
-		// compute vector from start of segment to pos
-		toPos.x = pos.x - prevNodePos->x;
-		toPos.y = pos.y - prevNodePos->y;
-
-		// compute distance projection of 'toPos' onto segment
-		Real alongPathDist = segmentDirNorm.x * toPos.x + segmentDirNorm.y * toPos.y;
-
-		Coord3D pointOnPath;
-		if (alongPathDist < 0.0f)
-		{
-			// projected point is before start of segment, use starting point
-			alongPathDist = 0.0f;
-			pointOnPath = *prevNodePos;
-		}
-		else if (alongPathDist > segmentLength)
-		{
-			// projected point is beyond end of segment, use end point
-			if (node->getNextOptimized() == nullptr)
-			{
-				alongPathDist = segmentLength;
-				pointOnPath = *nodePos;
-			}
-			else
-			{
-				// beyond the end of this segment, skip this segment
-				// if bend is sharp, start of next segment will grab this point
-				// if bend is gradual, the point will project into the next segment
-				totalPathLength += segmentLength;
-				prevNode = node;
-				continue;
-			}
-		}
-		else
-		{
-			// projected point is on this segment, compute it
-			pointOnPath.x = prevNodePos->x + alongPathDist * segmentDirNorm.x;
-			pointOnPath.y = prevNodePos->y + alongPathDist * segmentDirNorm.y;
-			pointOnPath.z = 0;
-		}
-
-		// compute distance to point on path, and track the closest we've found so far
-		Coord2D offset;
-		offset.x = pos.x - pointOnPath.x;
-		offset.y = pos.y - pointOnPath.y;
-
-		Real offsetDistSqr = offset.x*offset.x + offset.y*offset.y;
-		if (offsetDistSqr < closeDistSqr)
-		{
-			closeDistSqr = offsetDistSqr;
-			closeNode = prevNode;
-			out.posOnPath = pointOnPath;
-
-			lengthAlongPathToPos = totalPathLength + alongPathDist;
-		}
-
-		// add this segment's length to find total path length
-		/// @todo Precompute this and store in path
-		totalPathLength += segmentLength;
-		prevNode = node;
-		DUMPCOORD3D(&pointOnPath);
-	}
-
-#ifdef CPOP_STARTS_FROM_PREV_SEG
-	m_cpopRecentStart = closeNode;
-#endif
-
-	//
-	// Compute the goal movement position for this agent
-	//
-	if (closeNode && closeNode->getNextOptimized())
-	{
-		// note that the seg dir and len returned by this is the dist & vec from 'closeNode' to 'closeNext'
-		const PathNode* closeNext = closeNode->getNextOptimized(&segmentDirNorm, &segmentLength);
-		const Coord3D* nextNodePos = closeNext->getPosition();
-		const Coord3D* closeNodePos = closeNode->getPosition();
-
-		const PathNode* closePrev = closeNode->getPrevious();
-		if (closePrev && closePrev->getLayer() > LAYER_GROUND)
-		{
-			out.layer = closeNode->getLayer();
-		}
-		if (closeNode->getLayer() > LAYER_GROUND)
-		{
-			out.layer = closeNode->getLayer();
-		}
-
-		if (closeNext->getLayer() > LAYER_GROUND)
-		{
-			out.layer = closeNext->getLayer();
-		}
-
-		// compute vector from start of segment to pos
-		toPos.x = pos.x - closeNodePos->x;
-		toPos.y = pos.y - closeNodePos->y;
-
-		// compute distance projection of 'toPos' onto segment
-		Real alongPathDist = segmentDirNorm.x * toPos.x + segmentDirNorm.y * toPos.y;
-
-		// we know this is the closest segment, so don't allow farther back than the start node
-		if (alongPathDist < 0.0f)
-			alongPathDist = 0.0f;
-
-		// compute distance of point from this path segment
-		Real toDistSqr = sqr(toPos.x) + sqr(toPos.y);
-		Real offsetDistSq = toDistSqr - sqr(alongPathDist);
-		Real offsetDist = (offsetDistSq <= 0.0) ? 0.0 : sqrt(offsetDistSq);
-
-		// If we are basically on the path, return the next path node as the movement goal.
-		// However, the farther off the path we get, the movement goal becomes closer to our
-		// projected position on the path.  If we are very far off the path, we will move
-		// directly towards the nearest point on the path, and not the next path node.
-		const Real maxPathError = 3.0f * PATHFIND_CELL_SIZE_F;
-		const Real maxPathErrorInv = 1.0 / maxPathError;
-		Real k = offsetDist * maxPathErrorInv;
-		if (k > 1.0f)
-			k = 1.0f;
-
-		Bool gotPos = false;
-		CRCDEBUG_LOG(("Path::computePointOnPath() calling isLinePassable() 1"));
-		if (TheAI->pathfinder()->isLinePassable( obj, locomotorSet.getValidSurfaces(), out.layer, pos, *nextNodePos,
-			false, true ))
-		{
-			out.posOnPath = *nextNodePos;
-			gotPos = true;
-
-			Bool tryAhead = alongPathDist > segmentLength * 0.5;
-			if (closeNext->getCanOptimize() == false)
-			{
-				tryAhead = false; // don't go past no-opt nodes.
-			}
-			if (closeNode->getLayer() != closeNext->getLayer())
-			{
-				tryAhead = false; // don't go past layers.
-			}
-			if (obj->getLayer()!=LAYER_GROUND) {
-				tryAhead = false;
-			}
-			Bool veryClose = false;
-			if (segmentLength-alongPathDist<1.0f) {
-				tryAhead = true;
-				veryClose = true;
-			}
-			if (tryAhead)
-			{
-				// try next segment middle.
-				const PathNode *next = closeNext->getNextOptimized();
-				if (next)
-				{
-					Coord3D tryPos;
-					tryPos.x = (nextNodePos->x + next->getPosition()->x) * 0.5;
-					tryPos.y = (nextNodePos->y + next->getPosition()->y) * 0.5;
-					tryPos.z = nextNodePos->z;
-					CRCDEBUG_LOG(("Path::computePointOnPath() calling isLinePassable() 2"));
-					if (veryClose || TheAI->pathfinder()->isLinePassable( obj, locomotorSet.getValidSurfaces(), closeNext->getLayer(), pos, tryPos, false, true ))
-					{
-						gotPos = true;
-						out.posOnPath = tryPos;
-					}
-				}
-			}
-		}
-		else if (k > 0.5f)
-		{
-			Real tryDist = alongPathDist + (0.5) * (segmentLength - alongPathDist);
-
-			// projected point is on this segment, compute it
-			out.posOnPath.x = closeNodePos->x + tryDist * segmentDirNorm.x;
-			out.posOnPath.y = closeNodePos->y + tryDist * segmentDirNorm.y;
-			out.posOnPath.z = closeNodePos->z;
-
-			CRCDEBUG_LOG(("Path::computePointOnPath() calling isLinePassable() 3"));
-			if (TheAI->pathfinder()->isLinePassable( obj, locomotorSet.getValidSurfaces(), out.layer, pos, out.posOnPath, false, true ))
-			{
-				k = 0.5f;
-				gotPos = true;
-			}
-		}
-
-		// if we are on the path (k == 0), then alongPathDist == segmentLength
-		// if we are way off the path (k == 1), then alongPathDist is unchanged, and it projection of actual pos
-		alongPathDist += (1.0f - k) * (segmentLength - alongPathDist);
-
-		if (!gotPos)
-		{
-			if (alongPathDist > segmentLength)
-			{
-				alongPathDist = segmentLength;
-				out.posOnPath = *nextNodePos;
-			}
-			else
-			{
-				// projected point is on this segment, compute it
-				out.posOnPath.x = closeNodePos->x + alongPathDist * segmentDirNorm.x;
-				out.posOnPath.y = closeNodePos->y + alongPathDist * segmentDirNorm.y;
-				out.posOnPath.z = closeNodePos->z;
-				Real dx = fabs(pos.x - out.posOnPath.x);
-				Real dy = fabs(pos.y - out.posOnPath.y);
-				if (dx<1 && dy<1 && closeNode->getNextOptimized() && closeNode->getNextOptimized()->getNextOptimized()) {
-					out.posOnPath = *closeNode->getNextOptimized()->getNextOptimized()->getPosition();
-				}
-			}
-		}
-	}
-
-	TheAI->pathfinder()->setDebugPathPosition( &out.posOnPath );
-
-	out.distAlongPath = totalPathLength - lengthAlongPathToPos;
-
-	Coord3D delta;
-	delta.x = out.posOnPath.x - pos.x;
-	delta.y = out.posOnPath.y - pos.y;
-	delta.z = 0;
-	Real lenDelta = delta.length();
-	if (lenDelta > out.distAlongPath && out.distAlongPath > PATHFIND_CLOSE_ENOUGH)
-	{
-		out.distAlongPath = lenDelta;
-	}
-
-	m_cpopIn = pos;
-	m_cpopOut = out;
-	m_cpopValid = true;
-	CRCDEBUG_LOG(("Path::computePointOnPath() end"));
-
-}
-
-
-/**
-	Given a position, computes the distance to the goal.  Returns 0 if we are past the goal.
-	Returns the goal position in goalPos.  This is intended for use with flying paths, that go
-	directly to the goal and don't consider obstacles.  jba.
- */
-Real Path::computeFlightDistToGoal( const Coord3D *pos, Coord3D& goalPos )
-{
-	if (m_path == nullptr)
-	{
-		goalPos.x = 0.0f;
-		goalPos.y = 0.0f;
-		goalPos.z = 0.0f;
-		return 0.0f;
-	}
-	const PathNode *curNode = getFirstNode();
-	if (m_cpopRecentStart) {
-		curNode = m_cpopRecentStart;
-	} else {
-		m_cpopRecentStart = curNode;
-	}
-	const PathNode *nextNode = curNode->getNextOptimized();
-	goalPos = *curNode->getPosition();
-	Real distance = 0;
-	Bool useNext = true;
-	while (nextNode) {
-
-		if (useNext) {
-			goalPos = *nextNode->getPosition();
-		}
-
-		Coord3D startPos = *curNode->getPosition();
-		Coord3D endPos = *nextNode->getPosition();
-
-		Coord2D posToGoalVector;
-		// posToGoalVector is pos to goalPos vector.
-		posToGoalVector.x = endPos.x - pos->x;
-		posToGoalVector.y = endPos.y - pos->y;
-
-		// pathVector is the startPos to goal pos vector.
-		Coord2D pathVector;
-		pathVector.x = endPos.x - startPos.x;
-		pathVector.y = endPos.y - startPos.y;
-
-		// Normalize pathVector
-		pathVector.normalize();
-
-		// Dot product is the posToGoal vector projected onto the path vector.
-		Real dotProduct = posToGoalVector.x*pathVector.x	+ posToGoalVector.y*pathVector.y;
-		if (dotProduct>=0) {
-			distance += dotProduct;
-			useNext = false;
-		}	else if (useNext) {
-			m_cpopRecentStart = nextNode;
-		}
-		curNode = nextNode;
-		nextNode = curNode->getNextOptimized();
-	}
-	return distance;
-
-}
-//-----------------------------------------------------------------------------------
-
-PathfindCellInfo *PathfindCellInfo::s_infoArray = nullptr;
-PathfindCellInfo *PathfindCellInfo::s_firstFree = nullptr;
 
 #if RETAIL_COMPATIBLE_PATHFINDING
-// TheSuperHackers @info This variable is here so the code will run down the retail compatible path till a failure mode is hit
-// The pathfinding will then switch over to the corrected pathfinding code for SH clients
-Bool s_useFixedPathfinding = false;
-Bool s_forceCleanCells = false;
-
-void PathfindCellInfo::forceCleanPathFindCellInfos()
-{
-	for (Int i = 0; i < CELL_INFOS_TO_ALLOCATE - 1; i++) {
-		s_infoArray[i].m_nextOpen = nullptr;
-		s_infoArray[i].m_prevOpen = nullptr;
-		s_infoArray[i].m_open = FALSE;
-		s_infoArray[i].m_closed = FALSE;
-	}
-}
 
 void Pathfinder::forceCleanCells()
 {
-	UnicodeString pathfinderFailoverMessage = TheGameText->FETCH_OR_SUBSTITUTE("GUI:PathfindingCrashPrevented", L"A pathfinding crash was prevented, now switching to the crash fixed pathfinding.");
+	UnicodeString pathfinderFailoverMessage = TheGameText->FETCH_OR_SUBSTITUTE_FORMAT("GUI:PathfindingCrashPrevented", L"A pathfinding crash was prevented at frame %u, now switching to the crash fixed pathfinding.", TheGameLogic->getFrame());
 	TheInGameUI->message(pathfinderFailoverMessage);
+
+	printf("%ls\n", pathfinderFailoverMessage.str());
 
 	TheAudio->addAudioEvent(&TheAudio->getMiscAudio()->m_allCheerSound);
 
@@ -1153,2888 +147,27 @@ void Pathfinder::forceCleanCells()
 }
 #endif
 
-/**
- * Allocates a pool of pathfind cell infos.
- */
-void PathfindCellInfo::allocateCellInfos()
-{
-	releaseCellInfos();
-	s_infoArray = MSGNEW("PathfindCellInfo") PathfindCellInfo[CELL_INFOS_TO_ALLOCATE];	// pool[]ify
-	s_infoArray[CELL_INFOS_TO_ALLOCATE-1].m_pathParent = nullptr;
-	s_infoArray[CELL_INFOS_TO_ALLOCATE-1].m_isFree = true;
-	s_firstFree = s_infoArray;
-	for (Int i=0; i<CELL_INFOS_TO_ALLOCATE-1; i++) {
-		s_infoArray[i].m_pathParent = &s_infoArray[i+1];
-		s_infoArray[i].m_isFree = true;
-	}
-}
-
-/**
- * Releases a pool of pathfind cell infos.
- */
-void PathfindCellInfo::releaseCellInfos()
-{
-	if (s_infoArray==nullptr) {
-		return; // haven't allocated any yet.
-	}
-	Int count=0;
-	while (s_firstFree) {
-		count++;
-		DEBUG_ASSERTCRASH(s_firstFree->m_isFree, ("Should be freed."));
-		s_firstFree = s_firstFree->m_pathParent;
-	}
-	DEBUG_ASSERTCRASH(count==CELL_INFOS_TO_ALLOCATE, ("Error - Allocated cellinfos."));
-	delete[] s_infoArray;
-	s_infoArray = nullptr;
-	s_firstFree = nullptr;
-}
-
-/**
- * Gets a pathfindcellinfo.
- */
-PathfindCellInfo *PathfindCellInfo::getACellInfo(PathfindCell *cell,const ICoord2D &pos)
-{
-	PathfindCellInfo *info = s_firstFree;
-	if (s_firstFree) {
-		DEBUG_ASSERTCRASH(s_firstFree->m_isFree, ("Should be freed."));
-		s_firstFree = s_firstFree->m_pathParent;
-		info->m_isFree = false;  // Just allocated it.
-		info->m_cell = cell;
-		info->m_pos = pos;
-
-		info->m_nextOpen = nullptr;
-		info->m_prevOpen = nullptr;
-		info->m_pathParent = nullptr;
-		info->m_costSoFar = 0;
-		info->m_totalCost = 0;
-		info->m_open = 0;
-		info->m_closed = 0;
-		info->m_obstacleID = INVALID_ID;
-		info->m_goalUnitID = INVALID_ID;
-		info->m_posUnitID = INVALID_ID;
-		info->m_goalAircraftID = INVALID_ID;
-		info->m_obstacleIsFence = false;
-		info->m_obstacleIsTransparent = false;
-		info->m_blockedByAlly = false;
-	}
-	return info;
-}
-
-/**
- * Returns a pathfindcellinfo.
- */
-void PathfindCellInfo::releaseACellInfo(PathfindCellInfo *theInfo)
-{
-	DEBUG_ASSERTCRASH(!theInfo->m_isFree, ("Shouldn't be free."));
-	//@ todo -fix this assert on usa04.  jba.
-	//DEBUG_ASSERTCRASH(theInfo->m_obstacleID==0, ("Shouldn't be obstacle."));
-	theInfo->m_pathParent = s_firstFree;
-	s_firstFree = theInfo;
-	s_firstFree->m_isFree = true;
-}
-
-//-----------------------------------------------------------------------------------
-
-Bool PathfindCellList::canReverseSort(PathfindCell& currentCell) const
-{
-	if (m_head && m_tail)
-		return m_head->getTotalCostDifference(currentCell) > m_tail->getTotalCostDifference(currentCell);
-
-	return false;
-}
-
-//-----------------------------------------------------------------------------------
-
-/**
- * Constructor
- */
-PathfindCell::PathfindCell() :m_info(nullptr)
-{
-	reset();
-}
-
-/**
- * Destructor
- */
-PathfindCell::~PathfindCell()
-{
-	if (m_info) PathfindCellInfo::releaseACellInfo(m_info);
-	m_info = nullptr;
-	static Bool warn = true;
-	if (warn) {
-		warn = false;
-		DEBUG_LOG( ("PathfindCell::~PathfindCell m_info Allocated."));
-	}
-}
-
-/**
- * Reset the cell to default values
- */
-void PathfindCell::reset()
-{
-	m_type = PathfindCell::CELL_CLEAR;
-	m_flags = PathfindCell::NO_UNITS;
-	m_zone = 0;
-	m_aircraftGoal = false;
-	m_pinched = false;
-	if (m_info) {
-		m_info->m_obstacleID = INVALID_ID;
-		PathfindCellInfo::releaseACellInfo(m_info);
-		m_info = nullptr;
-	}
-	m_obstacleID = INVALID_ID;
-	m_blockedByAlly = false;
-	m_obstacleIsFence = false;
-	m_obstacleIsTransparent = false;
-
-	m_connectsToLayer = LAYER_INVALID;
-	m_layer = LAYER_GROUND;
-
-}
-
-/**
- * Reset the pathfinding values in the cell.
- */
-Bool PathfindCell::startPathfind( PathfindCell *goalCell  )
-{
-	DEBUG_ASSERTCRASH(m_info, ("Has to have info."));
-	m_info->m_nextOpen = nullptr;
-	m_info->m_prevOpen = nullptr;
-	m_info->m_pathParent = nullptr;
-	m_info->m_costSoFar = 0;		// start node, no cost to get here
-	m_info->m_totalCost = 0;
-	if (goalCell) {
-		m_info->m_totalCost = costToGoal( goalCell );
-	}
-#if RETAIL_COMPATIBLE_PATHFINDING
-	if (!s_useFixedPathfinding) {
-		m_info->m_open = TRUE;
-	} else
-#endif
-	{
-		m_info->m_open = FALSE;
-	}
-	m_info->m_closed = FALSE;
-	return true;
-}
-
-/**
- * Set the blocked by ally flag on the pathfind cell info.
- */
-inline Bool PathfindCell::isBlockedByAlly() const
-{
-#if RETAIL_COMPATIBLE_PATHFINDING_ALLOCATION
-	if (s_useFixedPathfinding) {
-		return m_blockedByAlly;
-	}
-
-	return m_info->m_blockedByAlly;
-#else
-	return m_blockedByAlly;
-#endif
-}
-
-inline void PathfindCell::setBlockedByAlly(Bool blocked)
-{
-#if RETAIL_COMPATIBLE_PATHFINDING_ALLOCATION
-	if (s_useFixedPathfinding) {
-		m_blockedByAlly = (blocked != 0);
-		return;
-	}
-
-	m_info->m_blockedByAlly = (blocked != 0);
-#else
-	m_blockedByAlly = (blocked != 0);
-#endif
-}
-
-/**
- * Determine absolute total path cost difference between two cells.
- * Returns UINT_MAX if used with an uninitialised cell, so will be sorted as maximally dissimilar.
- */
-inline UnsignedInt PathfindCell::getTotalCostDifference(PathfindCell& other) const
-{
-	if (m_info && other.m_info)
-		return abs((Int)m_info->m_totalCost - (Int)other.m_info->m_totalCost);
-
-	return UINT_MAX;
-}
-
-/**
- * Set the parent pointer.
- */
-void PathfindCell::setParentCell( PathfindCell* parent  )
-{
-	DEBUG_ASSERTCRASH(m_info, ("Has to have info."));
-	m_info->m_pathParent = parent->m_info;
-	Int dx = m_info->m_pos.x - parent->m_info->m_pos.x;
-	Int dy = m_info->m_pos.y - parent->m_info->m_pos.y;
-	if (dx<-1 || dx>1 || dy<-1 || dy>1) {
-		DEBUG_CRASH(("Invalid parent index."));
-	}
-}
-
-/**
- * Set the parent pointer.
- */
-void PathfindCell::setParentCellHierarchical( PathfindCell* parent  )
-{
-	DEBUG_ASSERTCRASH(m_info, ("Has to have info."));
-	m_info->m_pathParent = parent->m_info;
-}
-
-/**
- * Reset the parent cell.
- */
-void PathfindCell::clearParentCell(  )
-{
-	DEBUG_ASSERTCRASH(m_info, ("Has to have info."));
-	m_info->m_pathParent = nullptr;
-}
-
-
-/**
- * Allocates an info record for a cell.
- */
-Bool PathfindCell::allocateInfo( const ICoord2D &pos )
-{
-	if (!m_info) {
-		m_info = PathfindCellInfo::getACellInfo(this, pos);
-		return (m_info != nullptr);
-	}
-	return true;
-}
-
-/**
- * Releases an info record for a cell.
- */
-void PathfindCell::releaseInfo()
-{
-	// TheSuperHackers @bugfix Mauller/SkyAero 05/06/2025 Parent cell links need clearing to prevent dangling pointers on starting points that can link them to an invalid parent cell.
-	// Parent cells are only cleared within Pathfinder::prependCells, so cells that do not make it onto the final path do not get their parent cell cleared.
-	// Cells with a special flags also do not get their PathfindCellInfo cleared and therefore can leave a parent cell set on a starting cell.
-#if RETAIL_COMPATIBLE_PATHFINDING
-	if (s_useFixedPathfinding)
-#endif
-	{
-		if (m_info) {
-			m_info->m_pathParent = nullptr;
-		}
-	}
-
-	if (m_type == PathfindCell::CELL_OBSTACLE || m_flags != NO_UNITS || m_aircraftGoal) {
-		return;
-	}
-
-	if (!m_info) {
-		return;
-	}
-
-	DEBUG_ASSERTCRASH(m_info->m_prevOpen==nullptr && m_info->m_nextOpen==nullptr, ("Shouldn't be linked."));
-	DEBUG_ASSERTCRASH(m_info->m_open==0 && m_info->m_closed==0, ("Shouldn't be linked."));
-	DEBUG_ASSERTCRASH(m_info->m_goalUnitID==INVALID_ID && m_info->m_posUnitID==INVALID_ID, ("Shouldn't be occupied."));
-	DEBUG_ASSERTCRASH(m_info->m_goalAircraftID==INVALID_ID , ("Shouldn't be occupied by aircraft."));
-	if (m_info->m_prevOpen || m_info->m_nextOpen || m_info->m_open || m_info->m_closed) {
-		// Bad release.  Skip for now, better leak than crash.  jba.
-		return;
-	}
-
-	PathfindCellInfo::releaseACellInfo(m_info);
-	m_info = nullptr;
-
-}
-
-/**
- * Sets the goal unit into the info record for a cell.
- */
-void PathfindCell::setGoalUnit(ObjectID unitID, const ICoord2D &pos )
-{
-	if (unitID==INVALID_ID) {
-		// removing goal.
-		if (m_info) {
-			m_info->m_goalUnitID = INVALID_ID;
-			if (m_info->m_posUnitID == INVALID_ID) {
-				// No units here.
-				DEBUG_ASSERTCRASH(m_flags==UNIT_GOAL, ("Bad flags."));
-				m_flags = NO_UNITS;
-				releaseInfo();
-			} else{
-				m_flags = UNIT_PRESENT_MOVING;
-			}
-		}	else {
-			DEBUG_ASSERTCRASH(m_flags == NO_UNITS, ("Bad flags."));
-		}
-	} else {
-		// adding goal.
-		if (!m_info) {
-			DEBUG_ASSERTCRASH(m_flags == NO_UNITS, ("Bad flags."));
-			allocateInfo(pos);
-		}
-		if (!m_info) {
-			DEBUG_CRASH(("Ran out of pathfind cells - fatal error!!!!! jba."));
-			return;
-		}
-		m_info->m_goalUnitID = unitID;
-		if (unitID==m_info->m_posUnitID) {
-			m_flags = UNIT_PRESENT_FIXED;
-		} else if (m_info->m_posUnitID==INVALID_ID) {
-			m_flags = UNIT_GOAL;
-		}	else {
-			m_flags = UNIT_GOAL_OTHER_MOVING;
-		}
-	}
-}
-
-
-/**
- * Sets the goal aircraft into the info record for a cell.
- */
-void PathfindCell::setGoalAircraft(ObjectID unitID, const ICoord2D &pos )
-{
-	if (unitID==INVALID_ID) {
-		// removing goal.
-		if (m_info) {
-			m_info->m_goalAircraftID = INVALID_ID;
-			m_aircraftGoal = false;
-			releaseInfo();
-		}	else {
-			DEBUG_ASSERTCRASH(m_aircraftGoal==false, ("Bad flags."));
-		}
-	} else {
-		// adding goal.
-		if (!m_info) {
-			DEBUG_ASSERTCRASH(m_aircraftGoal==false, ("Bad flags."));
-			allocateInfo(pos);
-		}
-		if (!m_info) {
-			DEBUG_CRASH(("Ran out of pathfind cells - fatal error!!!!! jba."));
-			return;
-		}
-		m_info->m_goalAircraftID = unitID;
-		m_aircraftGoal = true;
-	}
-}
-
-
-/**
- * Sets the position unit into the info record for a cell.
- */
-void PathfindCell::setPosUnit(ObjectID unitID, const ICoord2D &pos )
-{
-	if (unitID==INVALID_ID) {
-		// removing position.
-		if (m_info) {
-			m_info->m_posUnitID = INVALID_ID;
-			if (m_info->m_goalUnitID == INVALID_ID) {
-				// No units here.
-				DEBUG_ASSERTCRASH(m_flags==UNIT_PRESENT_MOVING, ("Bad flags."));
-				m_flags = NO_UNITS;
-				releaseInfo();
-			}	else {
-				m_flags = UNIT_GOAL;
-			}
-		}	else {
-			DEBUG_ASSERTCRASH(m_flags == NO_UNITS, ("Bad flags."));
-		}
-	} else {
-		// adding goal.
-		if (!m_info) {
-			DEBUG_ASSERTCRASH(m_flags == NO_UNITS, ("Bad flags."));
-			allocateInfo(pos);
-		}
-		if (!m_info) {
-			DEBUG_CRASH(("Ran out of pathfind cells - fatal error!!!!! jba."));
-			return;
-		}
-		if (m_info->m_goalUnitID!=INVALID_ID && (m_info->m_goalUnitID==m_info->m_posUnitID)) {
-			// A unit is already occupying this cell.
-			return;
-		}
-		m_info->m_posUnitID = unitID;
-		if (unitID==m_info->m_goalUnitID) {
-			m_flags = UNIT_PRESENT_FIXED;
-		} else if (m_info->m_goalUnitID==INVALID_ID) {
-			m_flags = UNIT_PRESENT_MOVING;
-		}	else {
-			m_flags = UNIT_GOAL_OTHER_MOVING;
-		}
-	}
-}
-
-
-/**
- * Return the relevant obstacle ID.
- */
-inline ObjectID PathfindCell::getObstacleID() const
-{
-#if RETAIL_COMPATIBLE_PATHFINDING_ALLOCATION
-	if (s_useFixedPathfinding) {
-		return m_obstacleID;
-	}
-
-	return m_info ? m_info->m_obstacleID : INVALID_ID;
-#else
-	return m_obstacleID;
-#endif
-}
-
-
-/**
- * Flag this cell as an obstacle, from the given one.
- * Return true if cell was flagged.
- */
-Bool PathfindCell::setTypeAsObstacle( Object *obstacle, Bool isFence, const ICoord2D &pos )
-{
-	if (m_type!=PathfindCell::CELL_CLEAR && m_type != PathfindCell::CELL_IMPASSABLE) {
-		return false;
-	}
-
-	Bool isRubble = false;
-	if (obstacle->getBodyModule() && obstacle->getBodyModule()->getDamageState() == BODY_RUBBLE)
-	{
-		isRubble = true;
-	}
-
-	if (isRubble) {
-		m_type = PathfindCell::CELL_RUBBLE;
-		m_obstacleID = INVALID_ID;
-		m_obstacleIsFence = false;
-		m_obstacleIsTransparent = false;
-#if RETAIL_COMPATIBLE_PATHFINDING_ALLOCATION
-		if (s_useFixedPathfinding) {
-			return true;
-		}
-
-		if (m_info) {
-			m_info->m_obstacleID = INVALID_ID;
-			releaseInfo();
-		}
-#endif
-		return true;
-	}
-
-	m_type = PathfindCell::CELL_OBSTACLE;
-	m_obstacleID = obstacle->getID();
-	m_obstacleIsFence = isFence;
-	m_obstacleIsTransparent = obstacle->isKindOf(KINDOF_CAN_SEE_THROUGH_STRUCTURE);
-#if RETAIL_COMPATIBLE_PATHFINDING_ALLOCATION
-	// TheSuperHackers @info In retail mode we need to track orphaned cells set as obstacles so we can cleanup and failover properly
-	// So we always make sure to set and clear the local obstacle data on the PathfindCell regardless of retail compat or not
-	if (s_useFixedPathfinding) {
-		return true;
-	}
-
-	if (!m_info) {
-		m_info = PathfindCellInfo::getACellInfo(this, pos);
-		if (!m_info) {
-			DEBUG_CRASH(("Not enough PathFindCellInfos in pool."));
-			return false;
-		}
-	}
-	m_info->m_obstacleID = obstacle->getID();
-	m_info->m_obstacleIsFence = isFence;
-	m_info->m_obstacleIsTransparent = obstacle->isKindOf(KINDOF_CAN_SEE_THROUGH_STRUCTURE);
-#endif
-	return true;
-}
-
-/**
- * Flag this cell as given type.
- */
-void PathfindCell::setType( CellType type )
-{
-#if RETAIL_COMPATIBLE_PATHFINDING_ALLOCATION
-	if (s_useFixedPathfinding) {
-		if (m_obstacleID != INVALID_ID) {
-			DEBUG_ASSERTCRASH(type == PathfindCell::CELL_OBSTACLE, ("Wrong type."));
-			m_type = PathfindCell::CELL_OBSTACLE;
-			return;
-		}
-	}
-
-	if (m_info && (m_info->m_obstacleID != INVALID_ID)) {
-		DEBUG_ASSERTCRASH(type==PathfindCell::CELL_OBSTACLE, ("Wrong type."));
-		m_type = PathfindCell::CELL_OBSTACLE;
-		return;
-	}
-#else
-	if (m_obstacleID != INVALID_ID) {
-		DEBUG_ASSERTCRASH(type == PathfindCell::CELL_OBSTACLE, ("Wrong type."));
-		m_type = PathfindCell::CELL_OBSTACLE;
-		return;
-	}
-#endif
-	m_type = type;
-}
-
-/**
- * Unflag this cell as an obstacle, from the given one.
- * Return true if this cell was previously flagged as an obstacle by this object.
- */
-Bool PathfindCell::removeObstacle( Object *obstacle )
-{
-	if (m_type == PathfindCell::CELL_RUBBLE) {
-		m_type = PathfindCell::CELL_CLEAR;
-	}
-#if RETAIL_COMPATIBLE_PATHFINDING_ALLOCATION
-	if (s_useFixedPathfinding) {
-		if (m_obstacleID != obstacle->getID()) return false;
-		m_type = PathfindCell::CELL_CLEAR;
-		m_obstacleID = INVALID_ID;
-		m_obstacleIsFence = false;
-		m_obstacleIsTransparent = false;
-		return true;
-	}
-
-	if (!m_info) return false;
-	if (m_info->m_obstacleID != obstacle->getID()) return false;
-	m_type = PathfindCell::CELL_CLEAR;
-	m_info->m_obstacleID = INVALID_ID;
-	releaseInfo();
-
-#else
-	if (m_obstacleID != obstacle->getID()) return false;
-	m_type = PathfindCell::CELL_CLEAR;
-#endif
-	m_obstacleID = INVALID_ID;
-	m_obstacleIsFence = false;
-	m_obstacleIsTransparent = false;
-	return true;
-}
-
-#if RETAIL_COMPATIBLE_PATHFINDING
-// Retail compatible insertion sort
-void PathfindCell::forwardInsertionSortRetailCompatible(PathfindCellList& list)
-{
-	DEBUG_ASSERTCRASH(m_info, ("Has to have info."));
-	DEBUG_ASSERTCRASH(m_info->m_closed == FALSE && m_info->m_open == FALSE, ("Serious error - Invalid flags. jba"));
-
-	// mark the newCell as being on the open list
-	m_info->m_open = true;
-	m_info->m_closed = false;
-
-	if (list.m_head == nullptr)
-	{
-		list.m_head = this;
-		m_info->m_prevOpen = nullptr;
-		m_info->m_nextOpen = nullptr;
-		return;
-	}
-
-	// insertion sort
-	PathfindCell* currentCell = list.m_head;
-	PathfindCell* previousCell = nullptr;
-	UnsignedInt cellCount = 0;
-	while (currentCell && cellCount < PATHFIND_CELLS_PER_FRAME && currentCell->m_info->m_totalCost <= m_info->m_totalCost)
-	{
-		cellCount++;
-		previousCell = currentCell;
-		currentCell = currentCell->getNextOpen();
-	}
-
-	if (currentCell)
-	{
-		// insert just before "currentCell"
-		if (currentCell->m_info->m_prevOpen)
-			currentCell->m_info->m_prevOpen->m_nextOpen = this->m_info;
-		else
-			list.m_head = this;
-
-		m_info->m_prevOpen = currentCell->m_info->m_prevOpen;
-		currentCell->m_info->m_prevOpen = this->m_info;
-
-		m_info->m_nextOpen = currentCell->m_info;
-
-	}
-	else
-	{
-		// append after "previousCell" - we are at the end of the list
-		previousCell->m_info->m_nextOpen = this->m_info;
-		m_info->m_prevOpen = previousCell->m_info;
-		m_info->m_nextOpen = nullptr;
-	}
-}
-#endif
-
-// Forward insertion sort, returns early if the list is being initialized or we are prepending the list
-void PathfindCell::forwardInsertionSort(PathfindCellList& list)
-{
-	DEBUG_ASSERTCRASH(m_info, ("Has to have info."));
-	DEBUG_ASSERTCRASH(m_info->m_closed == FALSE && m_info->m_open == FALSE, ("Serious error - Invalid flags. jba"));
-
-	// mark the new cell as being on the open list
-	m_info->m_open = true;
-	m_info->m_closed = false;
-
-	if (list.m_head == nullptr) {
-		m_info->m_prevOpen = nullptr;
-		m_info->m_nextOpen = nullptr;
-		list.m_head = this;
-		list.m_tail = this;
-		return;
-	}
-
-	// If the node needs inserting before the current list head
-	if (m_info->m_totalCost < list.m_head->m_info->m_totalCost) {
-		m_info->m_prevOpen = nullptr;
-		list.m_head->m_info->m_prevOpen = this->m_info;
-		m_info->m_nextOpen = list.m_head->m_info;
-		list.m_head = this;
-		return;
-	}
-
-	// Traverse the list to find correct position
-	PathfindCell* current = list.m_head;
-	while (current->m_info->m_nextOpen && current->m_info->m_nextOpen->m_totalCost <= m_info->m_totalCost) {
-		current = current->getNextOpen();
-	}
-
-	// Insert the new node in the correct position
-	m_info->m_nextOpen = current->m_info->m_nextOpen;
-	if (current->m_info->m_nextOpen != nullptr) {
-		current->m_info->m_nextOpen->m_prevOpen = this->m_info;
-	}
-	else {
-		list.m_tail = this;
-	}
-
-	current->m_info->m_nextOpen = this->m_info;
-	m_info->m_prevOpen = current->m_info;
-}
-
-// Reverse insertion sort, returns early if the list is being initialized or we are appending the list
-void PathfindCell::reverseInsertionSort(PathfindCellList& list)
-{
-	DEBUG_ASSERTCRASH(m_info, ("Has to have info."));
-	DEBUG_ASSERTCRASH(m_info->m_closed == FALSE && m_info->m_open == FALSE, ("Serious error - Invalid flags. jba"));
-
-	// mark the new cell as being on the open list
-	m_info->m_open = true;
-	m_info->m_closed = false;
-
-	if (list.m_tail == nullptr) {
-		m_info->m_prevOpen = nullptr;
-		m_info->m_nextOpen = nullptr;
-		list.m_tail = this;
-		list.m_head = this;
-		return;
-	}
-
-	// If the node needs inserting after the current list tail
-	if (m_info->m_totalCost >= list.m_tail->m_info->m_totalCost) {
-		m_info->m_prevOpen = list.m_tail->m_info;
-		list.m_tail->m_info->m_nextOpen = this->m_info;
-		m_info->m_nextOpen = nullptr;
-		list.m_tail = this;
-		return;
-	}
-
-	// Traverse the list to find correct position
-	PathfindCell* current = list.m_tail;
-	while (current->m_info->m_prevOpen && current->m_info->m_prevOpen->m_totalCost > m_info->m_totalCost) {
-		current = current->getPrevOpen();
-	}
-
-	// Insert the new node in the correct position
-	m_info->m_prevOpen = current->m_info->m_prevOpen;
-	if (current->m_info->m_prevOpen != nullptr) {
-		current->m_info->m_prevOpen->m_nextOpen = this->m_info;
-	}
-	else {
-		list.m_head = this;
-	}
-
-	current->m_info->m_prevOpen = this->m_info;
-	m_info->m_nextOpen = current->m_info;
-}
-
-/// put self on "open" list in ascending cost order, return new list
-void PathfindCell::putOnSortedOpenList( PathfindCellList &list )
-{
-#if RETAIL_COMPATIBLE_PATHFINDING
-	if (!s_useFixedPathfinding) {
-		forwardInsertionSortRetailCompatible(list);
-		return;
-	}
-#endif
-
-	// TheSuperHackers @performance Mauller 20/03/2026 Implement reverse insertion sorting.
-	// Long and complex paths often append PathfindCell's, with high total path costs, to the open list.
-	// Appending and reverse traversal allow faster insertion of these cells, reducing pathfinding overhead by 50 - 66%.
-	if (list.canReverseSort(*this)) {
-		reverseInsertionSort(list);
-	}
-	else {
-		forwardInsertionSort(list);
-	}
-}
-
-/// remove self from "open" list
-void PathfindCell::removeFromOpenList( PathfindCellList &list )
-{
-	DEBUG_ASSERTCRASH(m_info, ("Has to have info."));
-	DEBUG_ASSERTCRASH(m_info->m_closed==FALSE && m_info->m_open==TRUE, ("Serious error - Invalid flags. jba"));
-	if (m_info->m_nextOpen)
-		m_info->m_nextOpen->m_prevOpen = m_info->m_prevOpen;
-	else {
-		list.m_tail = getPrevOpen();
-	}
-
-	if (m_info->m_prevOpen)
-		m_info->m_prevOpen->m_nextOpen = m_info->m_nextOpen;
-	else
-		list.m_head = getNextOpen();
-
-	m_info->m_open = false;
-	m_info->m_nextOpen = nullptr;
-	m_info->m_prevOpen = nullptr;
-
-}
-
-/// remove all cells from "open" list
-Int PathfindCell::releaseOpenList( PathfindCellList &list )
-{
-	Int count = 0;
-	while (list.m_head) {
-		count++;
-		DEBUG_ASSERTCRASH(list.m_head->m_info, ("Has to have info."));
-		DEBUG_ASSERTCRASH(list.m_head->m_info->m_closed==FALSE && list.m_head->m_info->m_open==TRUE, ("Serious error - Invalid flags. jba"));
-		PathfindCell *cur = list.m_head;
-		PathfindCellInfo *curInfo = list.m_head->m_info;
-
-#if RETAIL_COMPATIBLE_PATHFINDING
-		// TheSuperHackers @info This is only here to catch a crash point in the retail compatible pathfinding
-		// One crash mode is where a cell has no PathfindCellInfo, resulting in a nullptr access and a crash.
-		// Therefore we signal that we need to clean the maps cells and the PathfindCellInfos
-		if(!curInfo && !s_useFixedPathfinding) {
-			s_useFixedPathfinding = true;
-			s_forceCleanCells = true;
-			return count;
-		}
-#endif
-
-		if (curInfo->m_nextOpen) {
-			list.m_head = curInfo->m_nextOpen->m_cell;
-		} else {
-			list.reset();
-		}
-		DEBUG_ASSERTCRASH(cur == curInfo->m_cell, ("Bad backpointer in PathfindCellInfo"));
-		curInfo->m_nextOpen = nullptr;
-		curInfo->m_prevOpen = nullptr;
-		curInfo->m_open = FALSE;
-		cur->releaseInfo();
-	}
-	return count;
-}
-
-/// remove all cells from "closed" list
-Int PathfindCell::releaseClosedList( PathfindCellList &list )
-{
-	Int count = 0;
-	while (list.m_head) {
-		count++;
-		DEBUG_ASSERTCRASH(list.m_head->m_info, ("Has to have info."));
-		DEBUG_ASSERTCRASH(list.m_head->m_info->m_closed==TRUE && list.m_head->m_info->m_open==FALSE, ("Serious error - Invalid flags. jba"));
-		PathfindCell *cur = list.m_head;
-		PathfindCellInfo *curInfo = list.m_head->m_info;
-#if RETAIL_COMPATIBLE_PATHFINDING
-		// TheSuperHackers @info This is only here to catch a crash point in the retail compatible pathfinding
-		// One crash mode is where a cell has no PathfindCellInfo, resulting in a nullptr access and a crash.
-		// Therefore we signal that we need to clean the maps cells and the PathfindCellInfos
-		if(!curInfo && !s_useFixedPathfinding) {
-			s_useFixedPathfinding = true;
-			s_forceCleanCells = true;
-			return count;
-		}
-#endif
-
-		if (curInfo->m_nextOpen) {
-			list.m_head = curInfo->m_nextOpen->m_cell;
-		} else {
-			list.reset();
-		}
-		DEBUG_ASSERTCRASH(cur == curInfo->m_cell, ("Bad backpointer in PathfindCellInfo"));
-		curInfo->m_nextOpen = nullptr;
-		curInfo->m_prevOpen = nullptr;
-		curInfo->m_closed = FALSE;
-		cur->releaseInfo();
-	}
-	return count;
-}
-
-/// put self on "closed" list, return new list
-void PathfindCell::putOnClosedList( PathfindCellList &list )
-{
-	DEBUG_ASSERTCRASH(m_info, ("Has to have info."));
-	DEBUG_ASSERTCRASH(m_info->m_closed==FALSE && m_info->m_open==FALSE, ("Serious error - Invalid flags. jba"));
-	// only put on list if not already on it
-	if (m_info->m_closed == FALSE)
-	{
-		m_info->m_closed = FALSE;
-		m_info->m_closed = TRUE;
-
-		m_info->m_prevOpen = nullptr;
-		m_info->m_nextOpen = list.m_head ? list.m_head->m_info : nullptr;
-		if (list.m_head)
-			list.m_head->m_info->m_prevOpen = this->m_info;
-
-		list.m_head = this;
-	}
-
-}
-
-/// remove self from "closed" list
-void PathfindCell::removeFromClosedList( PathfindCellList &list )
-{
-	DEBUG_ASSERTCRASH(m_info, ("Has to have info."));
-	DEBUG_ASSERTCRASH(m_info->m_closed==TRUE && m_info->m_open==FALSE, ("Serious error - Invalid flags. jba"));
-	if (m_info->m_nextOpen)
-		m_info->m_nextOpen->m_prevOpen = m_info->m_prevOpen;
-
-	if (m_info->m_prevOpen)
-		m_info->m_prevOpen->m_nextOpen = m_info->m_nextOpen;
-	else
-		list.m_head = getNextOpen();
-
-	m_info->m_closed = false;
-	m_info->m_nextOpen = nullptr;
-	m_info->m_prevOpen = nullptr;
-
-}
-
-/**
- * Return true if the given object ID is registered as an obstacle in this cell
- */
-inline Bool PathfindCell::isObstaclePresent(ObjectID objID) const
-{
-	if (objID != INVALID_ID && (getType() == PathfindCell::CELL_OBSTACLE))
-	{
-#if RETAIL_COMPATIBLE_PATHFINDING_ALLOCATION
-		if (s_useFixedPathfinding) {
-			return m_obstacleID == objID;
-		}
-
-		DEBUG_ASSERTCRASH(m_info, ("Should have info to be obstacle."));
-		return (m_info && m_info->m_obstacleID == objID);
-#else
-		return m_obstacleID == objID;
-#endif
-	}
-
-	return false;
-}
-
-
-/**
- * return true if the obstacle in the cell is KINDOF_CAN_SEE_THROUGHT_STRUCTURE
- */
-inline Bool PathfindCell::isObstacleTransparent() const
-{
-#if RETAIL_COMPATIBLE_PATHFINDING_ALLOCATION
-	if (s_useFixedPathfinding) {
-		return m_obstacleIsTransparent;
-	}
-
-	return m_info ? m_info->m_obstacleIsTransparent : false;
-#else
-	return m_obstacleIsTransparent;
-#endif
-}
-
-/**
- * return true if the given obstacle in the cell is a fence.
- */
-inline Bool PathfindCell::isObstacleFence() const
-{
-#if RETAIL_COMPATIBLE_PATHFINDING_ALLOCATION
-	if (s_useFixedPathfinding) {
-		return m_obstacleIsFence;
-	}
-
-	return m_info ? m_info->m_obstacleIsFence : false;
-#else
-	return m_obstacleIsFence;
-#endif
-}
-
-
-const Int COST_ORTHOGONAL = 10;
-const Int COST_DIAGONAL = 14;
-const Real COST_TO_DISTANCE_FACTOR = 1.0f/10.0f;
-const Real COST_TO_DISTANCE_FACTOR_SQR = COST_TO_DISTANCE_FACTOR*COST_TO_DISTANCE_FACTOR;
-
-UnsignedInt PathfindCell::costToGoal( PathfindCell *goal )
-{
-	DEBUG_ASSERTCRASH(m_info, ("Has to have info."));
-	Int dx = m_info->m_pos.x - goal->getXIndex();
-	Int dy = m_info->m_pos.y - goal->getYIndex();
-#define NO_REAL_DIST
-#ifdef REAL_DIST
-	Int cost = COST_ORTHOGONAL*sqrt(dx*dx + dy*dy);
-#else
-	if (dx<0) dx = -dx;
-	if (dy<0) dy = -dy;
-	Int cost;
-	if (dx>dy) {
-		cost= COST_ORTHOGONAL*dx + (COST_ORTHOGONAL*dy)/2;
-	}	else {
-		cost= COST_ORTHOGONAL*dy + (COST_ORTHOGONAL*dx)/2;
-	}
-
-#endif
-
-
-	return cost;
-}
-
-UnsignedInt PathfindCell::costToHierGoal( PathfindCell *goal )
-{
-	if( !m_info )
-	{
-		DEBUG_CRASH( ("Has to have info.") );
-		return 100000; //...patch hack 1.01
-	}
-	Int dx = m_info->m_pos.x - goal->getXIndex();
-	Int dy = m_info->m_pos.y - goal->getYIndex();
-	Int cost = REAL_TO_INT_FLOOR(COST_ORTHOGONAL*sqrt(dx*dx + dy*dy) + 0.5f);
-	return cost;
-}
-
-UnsignedInt PathfindCell::costSoFar( PathfindCell *parent )
-{
-	DEBUG_ASSERTCRASH(m_info, ("Has to have info."));
-	// very first node in path - no turns, no cost
-	if (parent == nullptr)
-		return 0;
-
-	// add in number of turns in path so far
-	ICoord2D prevDir;
-	Int cost;
-
-	prevDir.x = parent->getXIndex() - m_info->m_pos.x;
-	prevDir.y = parent->getYIndex() - m_info->m_pos.y;
-
-	// diagonal moves cost a bit more than orthogonal ones
-	if (prevDir.x == 0 || prevDir.y == 0)
-		cost = parent->getCostSoFar() + COST_ORTHOGONAL;
-	else
-		cost = parent->getCostSoFar() + COST_DIAGONAL;
-	if (getPinched()) {
-		cost += 1*COST_DIAGONAL;
-	}
-
-#if 1
-	// Increase cost of turns.
-	Int numTurns = 0;
-	PathfindCell *prevCell = parent->getParentCell();
-	if (prevCell) {
-
-#if RETAIL_COMPATIBLE_PATHFINDING
-		// TheSuperHackers @info this is a possible crash point in the retail pathfinding, we just prevent the crash at this point
-		// External code should catch the issue in another block and cleanup the pathfinding before switching to the fixed pathfinding.
-		if (!prevCell->hasInfo())
-		{
-			return cost;
-		}
-#endif
-
-		ICoord2D dir;
-		dir.x = prevCell->getXIndex() - parent->getXIndex();
-		dir.y = prevCell->getYIndex() - parent->getYIndex();
-
-		// count number of direction changes
-		if (dir.x != prevDir.x || dir.y != prevDir.y)
-		{
-			Int dot = dir.x * prevDir.x + dir.y * prevDir.y;
-			if (dot > 0)
-				numTurns=4;				// 45 degree turn
-			else if (dot == 0)
-				numTurns = 8;		// 90 degree turn
-			else
-				numTurns = 16;		// 135 degree turn
-		}
-	}
-
-	return cost + numTurns;
-#else
-	return cost;
-#endif
-
-}
-
-
-inline Bool typesMatch(const PathfindCell &targetCell, const PathfindCell &sourceCell) {
-	PathfindCell::CellType targetType = targetCell.getType();
-	PathfindCell::CellType srcType = sourceCell.getType();
-	if (targetType == srcType) return true;
-
-	return false;
-}
-
-inline Bool waterGround(const PathfindCell &targetCell, const PathfindCell &sourceCell) {
-	PathfindCell::CellType targetType = targetCell.getType();
-	PathfindCell::CellType srcType = sourceCell.getType();
-	if ( (targetType==PathfindCell::CELL_CLEAR &&
-		(srcType&PathfindCell::CELL_WATER ))) {
-			return true;
-	}
-	if ( (srcType==PathfindCell::CELL_CLEAR &&
-		(targetType&PathfindCell::CELL_WATER ))) {
-			return true;
-	}
-
-	return false;
-}
-
-inline Bool groundRubble(const PathfindCell &targetCell, const PathfindCell &sourceCell) {
-	PathfindCell::CellType targetType = targetCell.getType();
-	PathfindCell::CellType srcType = sourceCell.getType();
-	if ( (targetType==PathfindCell::CELL_CLEAR &&
-		(srcType==PathfindCell::CELL_RUBBLE ))) {
-			return true;
-	}
-	if ( (srcType==PathfindCell::CELL_CLEAR &&
-		(targetType==PathfindCell::CELL_RUBBLE ))) {
-			return true;
-	}
-
-	return false;
-}
-
-inline Bool terrain(const PathfindCell &targetCell, const PathfindCell &sourceCell) {
-	Int targetType = targetCell.getType();
-	Int srcType = sourceCell.getType();
-	if (targetType == PathfindCell::CELL_OBSTACLE) targetType = PathfindCell::CELL_CLEAR;
-	if (srcType == PathfindCell::CELL_OBSTACLE) srcType = PathfindCell::CELL_CLEAR;
-	if (targetType==srcType) {
-		return true;
-	}
-	return false;
-}
-
-inline Bool crusherGround(const PathfindCell &targetCell, const PathfindCell &sourceCell) {
-	Int targetType = targetCell.getType();
-	Int srcType = sourceCell.getType();
-	if (targetType==PathfindCell::CELL_OBSTACLE) {
-		if (targetCell.isObstacleFence()) {
-			if (srcType == PathfindCell::CELL_CLEAR) {
-				return true;
-			}
-		}
-	}
-	if (srcType==PathfindCell::CELL_OBSTACLE) {
-		if (sourceCell.isObstacleFence()) {
-			if (targetType == PathfindCell::CELL_CLEAR) {
-				return true;
-			}
-		}
-	}
-	return false;
-}
-
-inline Bool groundCliff(const PathfindCell &targetCell, const PathfindCell &sourceCell) {
-	PathfindCell::CellType targetType = targetCell.getType();
-	PathfindCell::CellType srcType = sourceCell.getType();
-
-	if ( (targetType==PathfindCell::CELL_CLIFF ) &&
-			 (srcType==PathfindCell::CELL_CLEAR) ) {
-			return true;
-	}
-	if ( (targetType==PathfindCell::CELL_CLEAR ) &&
-			 (srcType==PathfindCell::CELL_CLIFF) ) {
-			return true;
-	}
-	return false;
-}
-
-static void __fastcall resolveBlockZones(Int srcZone, Int targetZone, zoneStorageType *zoneEquivalency, Int sizeOfZE)
-{
-	Int i;
-	// We have two zones being combined now. Keep the lower zone.
-	DEBUG_ASSERTCRASH(srcZone!=0 && targetZone!=0,  ("Bad resolve zones	."));
-	if (targetZone<srcZone) {
-		for (i=0; i<sizeOfZE; i++) {
-			if (zoneEquivalency[i] == srcZone) {
-				zoneEquivalency[i] = targetZone;
-			}
-		}
-	} else {
-		for (i=0; i<sizeOfZE; i++) {
-			if (zoneEquivalency[i] == targetZone) {
-				zoneEquivalency[i] = srcZone;
-			}
-		}
-	}
-}
-
-static void __fastcall resolveZones(Int srcZone, Int targetZone, zoneStorageType *zoneEquivalency, Int sizeOfZE)
-{
-	Int i;
-	// We have two zones being combined now. Keep the lower zone.
-	DEBUG_ASSERTCRASH(srcZone!=0 && targetZone!=0,  ("Bad resolve zones	."));
-	DEBUG_ASSERTCRASH(srcZone<sizeOfZE && targetZone<sizeOfZE,  ("Bad resolve zones	."));
-	srcZone = zoneEquivalency[srcZone];
-	targetZone = zoneEquivalency[targetZone];
-	DEBUG_ASSERTCRASH(srcZone<sizeOfZE && targetZone<sizeOfZE,  ("Bad resolve zones	."));
-	zoneStorageType finalZone;
-	if (targetZone<srcZone) {
-		finalZone = zoneEquivalency[targetZone];
-	} else {
-		finalZone = zoneEquivalency[srcZone];
-	}
-	DEBUG_ASSERTCRASH(finalZone<sizeOfZE ,  ("Bad resolve zones	."));
-	for (i=0; i<sizeOfZE; i++) {
-		zoneStorageType ze = zoneEquivalency[i];
-		if (ze == targetZone || ze == srcZone) {
-			zoneEquivalency[i] = finalZone;
-		}
-	}
-}
-
-static void flattenZones(zoneStorageType *zoneArray, zoneStorageType *zoneHierarchical, Int sizeOfZones)
-{
-	Int i;
-	for (i=0; i<sizeOfZones; i++) {
-		Int zone1 = zoneArray[i];
-		Int zone2 = zoneHierarchical[zone1];
-		zone1 = zoneArray[zone2];
-		zone2 = zoneHierarchical[zone1];
-		zoneArray[i] = zone2;
-	}
-#if 1
-
-	for (i=0; i<sizeOfZones; i++) {
-		Int zone1 = zoneArray[i];
-		Int zone2 = zoneHierarchical[i];
-		if (zone1!=zone2) {
-			resolveZones(zone1, zone2, zoneArray, sizeOfZones);
-		}
-	}
-#endif
-}
-
-inline void applyZone(PathfindCell &targetCell, const PathfindCell &sourceCell, zoneStorageType *zoneEquivalency, Int sizeOfZE)
-{
-	DEBUG_ASSERTCRASH(sourceCell.getZone()!=0, ("Unset source zone."));
-	Int srcZone = zoneEquivalency[sourceCell.getZone()];
-	Int targetZone = zoneEquivalency[targetCell.getZone()];
-
-	if (targetZone == 0) {
-		targetCell.setZone(srcZone);
-		return;
-	}
-	if (targetZone == srcZone) {
-		return; // already match.
-	}
-	resolveZones(srcZone, targetZone, zoneEquivalency, sizeOfZE);
-
-}
-
-inline void applyBlockZone(PathfindCell &targetCell, const PathfindCell &sourceCell,
-													 zoneStorageType *zoneEquivalency, Int firstZone, Int sizeOfZE)
-{
-	DEBUG_ASSERTCRASH(sourceCell.getZone()>=firstZone && sourceCell.getZone()<firstZone+sizeOfZE, ("Memory overrun - FATAL ERROR."));
-	Int srcZone = zoneEquivalency[sourceCell.getZone()-firstZone];
-	DEBUG_ASSERTCRASH(targetCell.getZone()>=firstZone && sourceCell.getZone()<firstZone+sizeOfZE, ("Memory overrun - FATAL ERROR."));
-	Int targetZone = zoneEquivalency[targetCell.getZone()-firstZone];
-	if (targetZone == srcZone) {
-		return; // already match.
-	}
-	resolveBlockZones(srcZone, targetZone, zoneEquivalency, sizeOfZE);
-
-}
-
-//------------------------  ZoneBlock  -------------------------------
-ZoneBlock::ZoneBlock() : m_firstZone(0),
-m_numZones(0),
-m_groundCliffZones(nullptr),
-m_groundWaterZones(nullptr),
-m_groundRubbleZones(nullptr),
-m_crusherZones(nullptr),
-m_zonesAllocated(0),
-m_interactsWithBridge(FALSE)
-{
-	m_cellOrigin.x = 0;
-	m_cellOrigin.y = 0;
-	m_firstZone = 0;
-	m_markedPassable = TRUE;
-}
-
-ZoneBlock::~ZoneBlock()
-{
-	freeZones();
-}
-
-void ZoneBlock::freeZones()
-{
-	delete [] m_groundCliffZones;
-	m_groundCliffZones = nullptr;
-
-	delete [] m_groundWaterZones;
-	m_groundWaterZones = nullptr;
-
-	delete [] m_groundRubbleZones;
-	m_groundRubbleZones = nullptr;
-
-	delete [] m_crusherZones;
-	m_crusherZones = nullptr;
-}
-
-/* Allocate zone equivalency arrays large enough to hold required entries.  If the arrays are already
-large enough, reuse.  Then calculate terrain equivalencies. */
-void ZoneBlock::blockCalculateZones(PathfindCell **map, PathfindLayer layers[], const IRegion2D &bounds)
-{
-	Int i, j;
-	m_cellOrigin = bounds.lo;
-	UnsignedInt minZone = map[bounds.lo.x][bounds.lo.y].getZone();
-	UnsignedInt maxZone = minZone;
-
-	for( j=bounds.lo.y; j<=bounds.hi.y; j++ )	{
-		for( i=bounds.lo.x; i<=bounds.hi.x; i++ )	{
-			PathfindCell *cell = &map[i][j];
-			zoneStorageType zone = cell->getZone();
-			if (minZone>zone) minZone=zone;
-			if (maxZone<zone) maxZone=zone;
-		}
-	}
-	m_firstZone = minZone;
-	m_numZones = 1 + maxZone - minZone;
-
-	allocateZones();
-
-	if (m_numZones==1) return; // all zones are equivalent.
-
-	// Determine water/ground equivalent zones, and ground/cliff equivalent zones.
-	for (i=0; i<m_zonesAllocated; i++) {
-		m_groundCliffZones[i] = i+m_firstZone;
-		m_groundWaterZones[i] = i+m_firstZone;
-		m_groundRubbleZones[i] = i+m_firstZone;
-		m_crusherZones[i] = i+m_firstZone;
-	}
-
-	for( j=bounds.lo.y; j<=bounds.hi.y; j++ )	{
-		for( i=bounds.lo.x; i<=bounds.hi.x; i++ )	{
-			if (i>bounds.lo.x && map[i][j].getZone()!=map[i-1][j].getZone()) {
-
-				if (waterGround(map[i][j], map[i-1][j])) {
-					applyBlockZone(map[i][j], map[i-1][j], m_groundWaterZones, m_firstZone, m_numZones);
-				}
-				if (groundRubble(map[i][j], map[i-1][j])) {
-					applyBlockZone(map[i][j], map[i-1][j], m_groundRubbleZones, m_firstZone, m_numZones);
-				}
-				if (groundCliff(map[i][j], map[i-1][j])) {
-					applyBlockZone(map[i][j], map[i-1][j], m_groundCliffZones, m_firstZone, m_numZones);
-				}
-				if (crusherGround(map[i][j], map[i-1][j])) {
-					applyBlockZone(map[i][j], map[i-1][j], m_crusherZones, m_firstZone, m_numZones);
-				}
-			}
-			if (j>bounds.lo.y && map[i][j].getZone()!=map[i][j-1].getZone()) {
-				if (waterGround(map[i][j],map[i][j-1])) {
-					applyBlockZone(map[i][j], map[i][j-1], m_groundWaterZones, m_firstZone, m_numZones);
-				}
-				if (groundRubble(map[i][j], map[i][j-1])) {
-					applyBlockZone(map[i][j], map[i][j-1], m_groundRubbleZones, m_firstZone, m_numZones);
-				}
-				if (groundCliff(map[i][j],map[i][j-1])) {
-					applyBlockZone(map[i][j], map[i][j-1], m_groundCliffZones, m_firstZone, m_numZones);
-				}
-				if (crusherGround(map[i][j], map[i][j-1])) {
-					applyBlockZone(map[i][j], map[i][j-1], m_crusherZones, m_firstZone, m_numZones);
-				}
-			}
-			DEBUG_ASSERTCRASH(map[i][j].getZone() != 0, ("Cleared the zone."));
-		}
-	}
-
-}
-
-//
-// Return the zone at this location.
-//
-zoneStorageType ZoneBlock::getEffectiveZone( LocomotorSurfaceTypeMask acceptableSurfaces,
-																					 Bool crusher, zoneStorageType zone) const
-{
-#if !(RTS_GENERALS && RETAIL_COMPATIBLE_PATHFINDING)
-	if (zone==PathfindZoneManager::UNINITIALIZED_ZONE) {
-		return zone;
-	}
-#endif
-
-	if (acceptableSurfaces&LOCOMOTORSURFACE_AIR) return 1; // air is all zone 1.
-
-	if ( (acceptableSurfaces&LOCOMOTORSURFACE_GROUND) &&
-			(acceptableSurfaces&LOCOMOTORSURFACE_WATER) &&
-			(acceptableSurfaces&LOCOMOTORSURFACE_CLIFF)) {
-		// Locomotors can go on ground, water & cliff, so all is zone 1.
-		return 1;
-	}
-	if (m_numZones<2) {
-		return m_firstZone; // if we only got 1 zone, it's all the same zone.
-	}
-	DEBUG_ASSERTCRASH(zone >=m_firstZone && zone < m_firstZone+m_numZones, ("Invalid range."));
-	if (zone<m_firstZone || zone >= m_firstZone+m_numZones) {
-		return m_firstZone;
-	}
-	zone -= m_firstZone;
-	if (crusher) {
-		zone = m_crusherZones[zone];
-		DEBUG_ASSERTCRASH(zone >=m_firstZone && zone < m_firstZone+m_numZones, ("Invalid range."));
-		zone -= m_firstZone;
-	}
-
-	if ( (acceptableSurfaces&LOCOMOTORSURFACE_GROUND) &&
-			(acceptableSurfaces&LOCOMOTORSURFACE_CLIFF)) {
-		// Locomotors can go on ground & cliff, so use the ground cliff combiner.
-		zone = m_groundCliffZones[zone];
-		DEBUG_ASSERTCRASH(zone >=m_firstZone && zone < m_firstZone+m_numZones, ("Invalid range."));
-		return zone;
-	}
-
-	if ( (acceptableSurfaces&LOCOMOTORSURFACE_GROUND) &&
-			(acceptableSurfaces&LOCOMOTORSURFACE_WATER)) {
-		// Locomotors can go on ground & water, so use the ground water combiner.
-		zone = m_groundWaterZones[zone];
-		DEBUG_ASSERTCRASH(zone >=m_firstZone && zone < m_firstZone+m_numZones, ("Invalid range."));
-		return zone;
-	}
-
-	if ( (acceptableSurfaces&LOCOMOTORSURFACE_GROUND) &&
-			(acceptableSurfaces&LOCOMOTORSURFACE_RUBBLE)) {
-		// Locomotors can go on ground & rubble, so use the ground rubble combiner.
-		zone = m_groundRubbleZones[zone];
-		return zone;
-	}
-
-	if ( (acceptableSurfaces&LOCOMOTORSURFACE_CLIFF) &&
-			(acceptableSurfaces&LOCOMOTORSURFACE_WATER)) {
-		// Locomotors can go on ground & cliff, so use the ground cliff combiner.
-		DEBUG_CRASH(("Cliff water only locomotor sets not supported yet."));
-	}
-
-	return zone+m_firstZone;
-}
-
-
-/* Allocate zone equivalency arrays large enough to hold m_maxZone entries.  If the arrays are already
-large enough, just return. */
-void ZoneBlock::allocateZones()
-{
-	if (m_zonesAllocated>m_numZones && m_groundCliffZones!=nullptr) {
-		return;
-	}
-	freeZones();
-
-	if (m_numZones==1) {
-		return; // we don't need any zone equivalency tables.
-	}
-
-	if (m_zonesAllocated == 0) {
-		m_zonesAllocated = 4;
-	}
-	while (m_zonesAllocated <= m_numZones) {
-		m_zonesAllocated *= 2;
-	}
-	// pool[]ify
-	m_groundCliffZones = MSGNEW("PathfindZoneInfo") zoneStorageType [m_zonesAllocated];
-	m_groundWaterZones = MSGNEW("PathfindZoneInfo") zoneStorageType[m_zonesAllocated];
-	m_groundRubbleZones = MSGNEW("PathfindZoneInfo") zoneStorageType[m_zonesAllocated];
-	m_crusherZones = MSGNEW("PathfindZoneInfo") zoneStorageType[m_zonesAllocated];
-}
-
-
-//------------------------  PathfindZoneManager  -------------------------------
-PathfindZoneManager::PathfindZoneManager() : m_maxZone(0),
-m_nextFrameToCalculateZones(0),
-m_groundCliffZones(nullptr),
-m_groundWaterZones(nullptr),
-m_groundRubbleZones(nullptr),
-m_terrainZones(nullptr),
-m_crusherZones(nullptr),
-m_hierarchicalZones(nullptr),
-m_blockOfZoneBlocks(nullptr),
-m_zoneBlocks(nullptr),
-m_zonesAllocated(0)
-{
-	m_zoneBlockExtent.x = 0;
-	m_zoneBlockExtent.y = 0;
-}
-
-PathfindZoneManager::~PathfindZoneManager()
-{
-	freeZones();
-	freeBlocks();
-}
-
-void PathfindZoneManager::freeZones()
-{
-	delete [] m_groundCliffZones;
-	m_groundCliffZones = nullptr;
-
-	delete [] m_groundWaterZones;
-	m_groundWaterZones = nullptr;
-
-	delete [] m_groundRubbleZones;
-	m_groundRubbleZones = nullptr;
-
-	delete [] m_terrainZones;
-	m_terrainZones = nullptr;
-
-	delete [] m_crusherZones;
-	m_crusherZones = nullptr;
-
-	delete [] m_hierarchicalZones;
-	m_hierarchicalZones = nullptr;
-
-	m_zonesAllocated = 0;
-}
-
-void PathfindZoneManager::freeBlocks()
-{
-	delete [] m_blockOfZoneBlocks;
-	m_blockOfZoneBlocks = nullptr;
-
-	delete [] m_zoneBlocks;
-	m_zoneBlocks = nullptr;
-
-	m_zoneBlockExtent.x = 0;
-	m_zoneBlockExtent.y = 0;
-}
-
-/* Allocate zone equivalency arrays large enough to hold m_maxZone entries.  If the arrays are already
-large enough, just return. */
-void PathfindZoneManager::allocateZones()
-{
-	if (m_zonesAllocated>m_maxZone && m_groundCliffZones!=nullptr) {
-		return;
-	}
-	freeZones();
-
-	if (m_zonesAllocated == 0) {
-		m_zonesAllocated = INITIAL_ZONES;
-	}
-	while (m_zonesAllocated <= m_maxZone) {
-		m_zonesAllocated *= 2;
-	}
-	DEBUG_LOG(("Allocating zone tables of size %d", m_zonesAllocated));
-	// pool[]ify
-	m_groundCliffZones = MSGNEW("PathfindZoneInfo") zoneStorageType[m_zonesAllocated];
-	m_groundWaterZones = MSGNEW("PathfindZoneInfo") zoneStorageType[m_zonesAllocated];
-	m_groundRubbleZones = MSGNEW("PathfindZoneInfo") zoneStorageType[m_zonesAllocated];
-	m_terrainZones = MSGNEW("PathfindZoneInfo") zoneStorageType[m_zonesAllocated];
-	m_crusherZones = MSGNEW("PathfindZoneInfo") zoneStorageType[m_zonesAllocated];
-	m_hierarchicalZones = MSGNEW("PathfindZoneInfo") zoneStorageType[m_zonesAllocated];
-}
-
-/* Allocate zone blocks for hierarchical pathfinding.   */
-void PathfindZoneManager::allocateBlocks(const IRegion2D &globalBounds)
-{
-	freeBlocks();
-
-	m_zoneBlockExtent.x = (globalBounds.hi.x-globalBounds.lo.x+1+ZONE_BLOCK_SIZE-1)/ZONE_BLOCK_SIZE;
-	m_zoneBlockExtent.y = (globalBounds.hi.y-globalBounds.lo.y+1+ZONE_BLOCK_SIZE-1)/ZONE_BLOCK_SIZE;
-
-	m_blockOfZoneBlocks = MSGNEW("PathfindZoneBlocks") ZoneBlock[(m_zoneBlockExtent.x)*(m_zoneBlockExtent.y)];
-	m_zoneBlocks = MSGNEW("PathfindZoneBlocks") ZoneBlockP[m_zoneBlockExtent.x];
-	Int i;
-	for (i=0; i<m_zoneBlockExtent.x; i++) {
-		m_zoneBlocks[i] = &m_blockOfZoneBlocks[i*(m_zoneBlockExtent.y)];
-	}
-}
-
-void PathfindZoneManager::reset()  ///< Called when the map is reset.
-{
-	freeZones();
-	freeBlocks();
-}
-
-
-void PathfindZoneManager::markZonesDirty()  ///< Called when the zones need to be recalculated.
-{
-#if RTS_GENERALS && RETAIL_COMPATIBLE_PATHFINDING
-	m_nextFrameToCalculateZones = TheGameLogic->getFrame();
-#else
-	if (TheGameLogic->getFrame()<2) {
-		m_nextFrameToCalculateZones = 2;
-		return;
-	}
-	m_nextFrameToCalculateZones = MIN( m_nextFrameToCalculateZones, TheGameLogic->getFrame() + ZONE_UPDATE_FREQUENCY );
-#endif
-}
-
-/**
- * Calculate zones.  A zone is an area of the same terrain - clear, water or cliff.
- * The utility of zones is that if current location and destination are in the same zone,
- * you can successfully pathfind.
- * If you are a multiple terrain vehicle, like amphibious transport, the lookup is a little more
- * complicated.
- */
-void PathfindZoneManager::calculateZones( PathfindCell **map, PathfindLayer layers[], const IRegion2D &globalBounds )
-{
-#ifdef DEBUG_QPF
-#if defined(DEBUG_LOGGING)
-	__int64 startTime64;
-	static double timeToUpdate = 0.0f;
-	static double averageTimeToUpdate = 0.0f;
-	static Int updateSamples = 0;
-	__int64 endTime64,freq64;
-	QueryPerformanceFrequency((LARGE_INTEGER *)&freq64);
-	QueryPerformanceCounter((LARGE_INTEGER *)&startTime64);
-#endif
-#endif
-
-	m_maxZone = 1;	// we start using zone 0 as a flag.
-	const Int maxZones=24000;
-	zoneStorageType zoneEquivalency[maxZones];
-	Int i, j;
-	for (i=0; i<maxZones; i++) {
-		zoneEquivalency[i] = i;
-	}
-	for (i=0; i<=LAYER_LAST; i++) {
-		layers[i].setZone(0);
-	}
-
-	Int xCount = (globalBounds.hi.x-globalBounds.lo.x+1+ZONE_BLOCK_SIZE-1)/ZONE_BLOCK_SIZE;
-	Int yCount = (globalBounds.hi.y-globalBounds.lo.y+1+ZONE_BLOCK_SIZE-1)/ZONE_BLOCK_SIZE;
-
-	Int xBlock, yBlock;
-	for (xBlock = 0; xBlock<xCount; xBlock++) {
-		for (yBlock=0; yBlock<yCount; yBlock++) {
-			IRegion2D bounds;
-			bounds.lo.x = globalBounds.lo.x + xBlock*ZONE_BLOCK_SIZE;
-			bounds.lo.y = globalBounds.lo.y + yBlock*ZONE_BLOCK_SIZE;
-			bounds.hi.x = bounds.lo.x + ZONE_BLOCK_SIZE - 1; // bounds are inclusive.
-			bounds.hi.y = bounds.lo.y + ZONE_BLOCK_SIZE - 1; // bounds are inclusive.
-			if (bounds.hi.x > globalBounds.hi.x) {
-				bounds.hi.x = globalBounds.hi.x;
-			}
-			if (bounds.hi.y > globalBounds.hi.y) {
-				bounds.hi.y = globalBounds.hi.y;
-			}
-#if RTS_GENERALS && RETAIL_COMPATIBLE_PATHFINDING
-			if (bounds.lo.x>bounds.hi.x || bounds.lo.y>bounds.hi.y) {
-				DEBUG_CRASH(("Incorrect bounds calculation. Logic error, fix me. jba."));
-				continue;
-			}
-#endif
-			m_zoneBlocks[xBlock][yBlock].setInteractsWithBridge(false);
-			for( j=bounds.lo.y; j<=bounds.hi.y; j++ )	{
-				for( i=bounds.lo.x; i<=bounds.hi.x; i++ )	{
-					PathfindCell *cell = &map[i][j];
-					cell->setZone(0);
-
-					if (i>bounds.lo.x) {
-						if (map[i][j].getType() == map[i-1][j].getType()) {
-							applyZone(map[i][j], map[i-1][j], zoneEquivalency, m_maxZone);
-						}
-					}
-					if (j>bounds.lo.y) {
-						if (map[i][j].getType() == map[i][j-1].getType()) {
-							applyZone(map[i][j], map[i][j-1], zoneEquivalency, m_maxZone);
-						}
-					}
-					if (cell->getZone()==0) {
-						cell->setZone(m_maxZone);
-						m_maxZone++;
-#if RTS_GENERALS && RETAIL_COMPATIBLE_PATHFINDING
-						if (m_maxZone>= maxZones) {
-							DEBUG_CRASH(("Ran out of pathfind zones.  SERIOUS ERROR! jba."));
-							break;
-						}
-#endif
-					}
-					if (cell->getConnectLayer() > LAYER_GROUND) {
- 						m_zoneBlocks[xBlock][yBlock].setInteractsWithBridge(true);
-					}
-
-				}
-			}
- 		}
-	}
-
-	Int totalZones = m_maxZone;
-
-	// Collapse the zones into a 1,2,3... sequence, removing collapsed zones.
-	m_maxZone = 1;
-	Int collapsedZones[maxZones];
-	collapsedZones[0] = 0;
-	for (i=1; i<totalZones; i++) {
-		Int zone = zoneEquivalency[i];
-		if (zone == i) {
-			collapsedZones[i] = m_maxZone;
-			++m_maxZone;
-		} else {
-			collapsedZones[i] = collapsedZones[zone];
-		}
-	}
-
-	// Now map the zones in the map back into the collapsed zones.
-	for( j=globalBounds.lo.y; j<=globalBounds.hi.y; j++ ) {
-		for( i=globalBounds.lo.x; i<=globalBounds.hi.x; i++ ) {
-			PathfindCell &cell = map[i][j];
-			cell.setZone(collapsedZones[cell.getZone()]);
-		}
-	}
-	
-	for (i=0; i<=LAYER_LAST; i++) {
-		PathfindLayer &r_thisLayer = layers[i];
-
-		Int zone = collapsedZones[r_thisLayer.getZone()];
-		if (zone == 0) {
-			zone = m_maxZone;
-			m_maxZone++;
-		}
-
-		r_thisLayer.setZone( zone );
-		r_thisLayer.applyZone();
-
-		if (!r_thisLayer.isUnused() && !r_thisLayer.isDestroyed()) {
-			ICoord2D ndx;
-			r_thisLayer.getStartCellIndex(&ndx);
-			setBridge(ndx.x, ndx.y, true);
-			r_thisLayer.getEndCellIndex(&ndx);
-			setBridge(ndx.x, ndx.y, true);
-		}
-	}
-
-	allocateZones();
-
-	for (xBlock=0; xBlock<xCount; xBlock++) {
-		for (yBlock=0; yBlock<yCount; yBlock++) {
-			IRegion2D bounds;
-			bounds.lo.x = globalBounds.lo.x + xBlock*ZONE_BLOCK_SIZE;
-			bounds.lo.y = globalBounds.lo.y + yBlock*ZONE_BLOCK_SIZE;
-			bounds.hi.x = bounds.lo.x + ZONE_BLOCK_SIZE - 1; // bounds are inclusive.
-			bounds.hi.y = bounds.lo.y + ZONE_BLOCK_SIZE - 1; // bounds are inclusive.
-
-			if (bounds.hi.x > globalBounds.hi.x)
-				bounds.hi.x = globalBounds.hi.x;
-
-			if (bounds.hi.y > globalBounds.hi.y)
-				bounds.hi.y = globalBounds.hi.y;
-#if RTS_GENERALS && RETAIL_COMPATIBLE_PATHFINDING
-			if (bounds.lo.x>bounds.hi.x || bounds.lo.y>bounds.hi.y) {
-				DEBUG_CRASH(("Incorrect bounds calculation. Logic error, fix me. jba."));
-				continue;
-			}
-#endif
-			m_zoneBlocks[xBlock][yBlock].blockCalculateZones(map, layers, bounds);
-		}
-	}
-
-	// Determine water/ground equivalent zones, and ground/cliff equivalent zones.
-	for (i=0; i<m_zonesAllocated; i++) {
-		m_groundCliffZones[i] = i;
-		m_groundWaterZones[i] = i;
-		m_groundRubbleZones[i] = i;
-		m_terrainZones[i] = i;
-		m_crusherZones[i] = i;
-		m_hierarchicalZones[i] = i;
-	}
-
-	for( j=globalBounds.lo.y; j<=globalBounds.hi.y; j++ ) {
-		for( i=globalBounds.lo.x; i<=globalBounds.hi.x; i++ ) {
-			PathfindCell &r_thisCell = map[i][j];
-
-			if ( (r_thisCell.getConnectLayer() > LAYER_GROUND) &&
-				(r_thisCell.getType() == PathfindCell::CELL_CLEAR) ) {
-				PathfindLayer *layer = layers + r_thisCell.getConnectLayer();
-				resolveZones(r_thisCell.getZone(), layer->getZone(), m_hierarchicalZones, m_maxZone);
-			}
-
-			if ( i > globalBounds.lo.x && r_thisCell.getZone() != map[i-1][j].getZone() ) {
-				const PathfindCell &r_leftCell = map[i-1][j];
-
-#if RTS_GENERALS && RETAIL_COMPATIBLE_PATHFINDING
-				if (r_thisCell.getType() == r_leftCell.getType()) {
-					applyZone(r_thisCell, r_leftCell, m_hierarchicalZones, m_maxZone);
-				}
-				if (waterGround(r_thisCell, r_leftCell)) {
-					applyZone(r_thisCell, r_leftCell, m_groundWaterZones, m_maxZone);
-				}
-				if (groundRubble(r_thisCell, r_leftCell)) {
-					applyZone(r_thisCell, r_leftCell, m_groundRubbleZones, m_maxZone);
-				}
-				if (groundCliff(r_thisCell, r_leftCell)) {
-					applyZone(r_thisCell, r_leftCell, m_groundCliffZones, m_maxZone);
-				}
-				if (terrain(r_thisCell, r_leftCell)) {
-					applyZone(r_thisCell, r_leftCell, m_terrainZones, m_maxZone);
-				}
-				if (crusherGround(r_thisCell, r_leftCell)) {
-					applyZone(r_thisCell, r_leftCell, m_crusherZones, m_maxZone);
-				}
-#else
-				//if this is true, skip all the ones below
-				if (r_thisCell.getType() == r_leftCell.getType())
-					applyZone(r_thisCell, r_leftCell, m_hierarchicalZones, m_maxZone);
-				else {
-					Bool notTerrainOrCrusher = TRUE; // if this is false, skip the if-else-ladder below
-
-					if (terrain(r_thisCell, r_leftCell)) {
-						applyZone(r_thisCell, r_leftCell, m_terrainZones, m_maxZone);
-						notTerrainOrCrusher = FALSE;
-					}
-
-					if (crusherGround(r_thisCell, r_leftCell)) {
-						applyZone(r_thisCell, r_leftCell, m_crusherZones, m_maxZone);
-						notTerrainOrCrusher = FALSE;
-					}
-
-					if ( notTerrainOrCrusher ) {
-						if (waterGround(r_thisCell, r_leftCell))
-							applyZone(r_thisCell, r_leftCell, m_groundWaterZones, m_maxZone);
-						else if (groundRubble(r_thisCell, r_leftCell))
-							applyZone(r_thisCell, r_leftCell, m_groundRubbleZones, m_maxZone);
-						else if (groundCliff(r_thisCell, r_leftCell))
-							applyZone(r_thisCell, r_leftCell, m_groundCliffZones, m_maxZone);
-					}
-
-				}
-#endif
-
-			}
-
-			if (j>globalBounds.lo.y && r_thisCell.getZone()!=map[i][j-1].getZone()) {
-				const PathfindCell &r_topCell = map[i][j-1];
-
-#if RTS_GENERALS && RETAIL_COMPATIBLE_PATHFINDING
-				if (r_thisCell.getType() == r_topCell.getType()) {
-					applyZone(r_thisCell, r_topCell, m_hierarchicalZones, m_maxZone);
-				}
-				if (waterGround(r_thisCell, r_topCell)) {
-					applyZone(r_thisCell, r_topCell, m_groundWaterZones, m_maxZone);
-				}
-				if (groundRubble(r_thisCell, r_topCell)) {
-					applyZone(r_thisCell, r_topCell, m_groundRubbleZones, m_maxZone);
-				}
-				if (groundCliff(r_thisCell, r_topCell)) {
-					applyZone(r_thisCell, r_topCell, m_groundCliffZones, m_maxZone);
-				}
-				if (terrain(r_thisCell, r_topCell)) {
-					applyZone(r_thisCell, r_topCell, m_terrainZones, m_maxZone);
-				}
-				if (crusherGround(r_thisCell, r_topCell)) {
-					applyZone(r_thisCell, r_topCell, m_crusherZones, m_maxZone);
-				}
-#else
-				//if this is true, skip all the ones below
-				if (r_thisCell.getType() == r_topCell.getType())
-					applyZone(r_thisCell, r_topCell, m_hierarchicalZones, m_maxZone);
-				else {
-					Bool notTerrainOrCrusher = TRUE; // if this is false, skip the if-else-ladder below
-
-					if (terrain(r_thisCell, r_topCell)) {
-						applyZone(r_thisCell, r_topCell, m_terrainZones, m_maxZone);
-						notTerrainOrCrusher = FALSE;
-					}
-
-					if (crusherGround(r_thisCell, r_topCell)) {
-						applyZone(r_thisCell, r_topCell, m_crusherZones, m_maxZone);
-						notTerrainOrCrusher = FALSE;
-					}
-
-					if (notTerrainOrCrusher) {
-						if (waterGround(r_thisCell, r_topCell))
-							applyZone(r_thisCell, r_topCell, m_groundWaterZones, m_maxZone);
-						else if (groundRubble(r_thisCell, r_topCell))
-							applyZone(r_thisCell, r_topCell, m_groundRubbleZones, m_maxZone);
-						else if (groundCliff(r_thisCell, r_topCell))
-							applyZone(r_thisCell, r_topCell, m_groundCliffZones, m_maxZone);
-					}
-
-				}
-#endif
-
-			}
-
-		}
-	}
-
-	//FLATTEN HIERARCHICAL ZONES
-	for (i=1; i<m_maxZone; i++) {
-		Int zone = m_hierarchicalZones[i];
-		m_hierarchicalZones[i] = m_hierarchicalZones[zone];
-	}
-
-	//THIS BLOCK IS 20%
-	flattenZones(m_groundCliffZones, m_hierarchicalZones, m_maxZone);
-	flattenZones(m_groundWaterZones, m_hierarchicalZones, m_maxZone);
-	flattenZones(m_groundRubbleZones, m_hierarchicalZones, m_maxZone);
-	flattenZones(m_terrainZones, m_hierarchicalZones, m_maxZone);
-	flattenZones(m_crusherZones, m_hierarchicalZones, m_maxZone);
-
-#ifdef DEBUG_QPF
-#if defined(DEBUG_LOGGING)
-	QueryPerformanceCounter((LARGE_INTEGER *)&endTime64);
-	timeToUpdate = ((double)(endTime64-startTime64) / (double)(freq64));
-
-	if ( updateSamples < 400 ) {
-		averageTimeToUpdate = ((averageTimeToUpdate * updateSamples) + timeToUpdate) / (updateSamples + 1.0f);
-		updateSamples++;
-		DEBUG_LOG(("computing...: %f", averageTimeToUpdate));
-	}
-	else if ( updateSamples == 400 ) {
-		DEBUG_LOG((" =============DONE============= Average time to calculate zones: %f", averageTimeToUpdate));
-		DEBUG_LOG(("                                           Percent of baseline : %f", averageTimeToUpdate/0.003335f));
-		updateSamples = 777;
-	}
-
-#endif
-#endif
-#if defined(RTS_DEBUG)
-	if (TheGlobalData->m_debugAI == AI_DEBUG_ZONES)
-	{
-		extern void addIcon(const Coord3D *pos, Real width, Int numFramesDuration, RGBColor color);
-		RGBColor color;
-		memset(&color, 0, sizeof(Color));
-		addIcon(nullptr, 0, 0, color);
-		for( j=0; j<globalBounds.hi.y; j++ )	{
-			for( i=0; i<globalBounds.hi.x; i++ )	{
-				Int zone = map[i][j].getZone();
-				zone = m_hierarchicalZones[zone];
-
-				color.blue = (zone%3) * 0.5f;
-				zone = zone/3;
-				color.green = (zone%3) * 0.5f;
-				zone = zone/3;
-				color.red = (zone%3) * 0.5;
-				Coord3D pos;
-				pos.x = ((Real)i + 0.5f) * PATHFIND_CELL_SIZE_F;
-				pos.y = ((Real)j + 0.5f) * PATHFIND_CELL_SIZE_F;
-				pos.z = TheTerrainLogic->getLayerHeight( pos.x, pos.y, map[i][j].getLayer() ) + 0.5f;
-				addIcon(&pos, PATHFIND_CELL_SIZE_F*0.8f, 500, color);
-			}
-		}
-	}
-#endif
-	m_nextFrameToCalculateZones = 0xffffffff;
-}
-
-/**
- * Update zones where a structure has been added or removed.
- * This can be done by just updating the equivalency arrays, without rezoning the map..
- */
-void PathfindZoneManager::updateZonesForModify(PathfindCell **map, PathfindLayer layers[], const IRegion2D &structureBounds, const IRegion2D &globalBounds )
-{
-
-#ifdef DEBUG_QPF
-#if defined(DEBUG_LOGGING)
-	__int64 startTime64;
-	double timeToUpdate=0.0f;
-	__int64 endTime64,freq64;
-	QueryPerformanceFrequency((LARGE_INTEGER *)&freq64);
-	QueryPerformanceCounter((LARGE_INTEGER *)&startTime64);
-#endif
-#endif
-	IRegion2D bounds = structureBounds;
-	bounds.hi.x++;
-	bounds.hi.y++;
-	if (bounds.hi.x > globalBounds.hi.x) {
-		bounds.hi.x = globalBounds.hi.x;
-	}
-	if (bounds.hi.y > globalBounds.hi.y) {
-		bounds.hi.y = globalBounds.hi.y;
-	}
-
-	Int xBlock, yBlock;
-	for (xBlock = 0; xBlock<m_zoneBlockExtent.x; xBlock++) {
-		for (yBlock=0; yBlock<m_zoneBlockExtent.y; yBlock++) {
-			IRegion2D blockBounds;
-			blockBounds.lo.x = globalBounds.lo.x + xBlock*ZONE_BLOCK_SIZE;
-			blockBounds.lo.y = globalBounds.lo.y + yBlock*ZONE_BLOCK_SIZE;
-			blockBounds.hi.x = blockBounds.lo.x + ZONE_BLOCK_SIZE - 1; // blockBounds are inclusive.
-			blockBounds.hi.y = blockBounds.lo.y + ZONE_BLOCK_SIZE - 1; // blockBounds are inclusive.
-			if (blockBounds.hi.x > bounds.hi.x) {
-				blockBounds.hi.x = bounds.hi.x;
-			}
-			if (blockBounds.hi.y > bounds.hi.y) {
-				blockBounds.hi.y = bounds.hi.y;
-			}
-			if (blockBounds.lo.x < bounds.lo.x) {
-				blockBounds.lo.x = bounds.lo.x;
-			}
-			if (blockBounds.lo.y < bounds.lo.y) {
-				blockBounds.lo.y = bounds.lo.y;
-			}
-			if (blockBounds.lo.x>blockBounds.hi.x || blockBounds.lo.y>blockBounds.hi.y) {
-				continue;
-			}
-			m_zoneBlocks[xBlock][yBlock].setInteractsWithBridge(false);
-			Int i, j;
-			for( j=blockBounds.lo.y; j<=blockBounds.hi.y; j++ )	{
-				for( i=blockBounds.lo.x; i<=blockBounds.hi.x; i++ )	{
-					PathfindCell *cell = &map[i][j];
-					if (cell->getZone()!=UNINITIALIZED_ZONE) continue;
-
-					if (i>blockBounds.lo.x) {
-						if (map[i][j].getType() == map[i-1][j].getType()) {
-							cell->setZone(map[i-1][j].getZone());
-							if (cell->getZone()!=UNINITIALIZED_ZONE) continue;
-						}
-					}
-					if (j>blockBounds.lo.y) {
-						if (cell->getType() == map[i][j-1].getType()) {
-							cell->setZone(map[i][j-1].getZone());
-							if (cell->getZone()!=UNINITIALIZED_ZONE) continue;
-						}
-						if (i<blockBounds.hi.x) {
-							if (typesMatch(*cell, map[i+1][j-1]) &&
-									typesMatch(*cell, map[i+1][j])) {
-								cell->setZone(map[i+1][j-1].getZone());
-								if (cell->getZone()!=UNINITIALIZED_ZONE) continue;
-							}
-						}
-					}
-				}
-			}
-			for( j=blockBounds.hi.y; j>=blockBounds.lo.y; j-- )	{
-				for( i=blockBounds.hi.x; i>=blockBounds.lo.x; i-- )	{
-					PathfindCell *cell = &map[i][j];
-					if (cell->getZone()!=UNINITIALIZED_ZONE) continue;
-					if (i<blockBounds.hi.x) {
-						if (map[i][j].getType() == map[i+1][j].getType()) {
-							cell->setZone(map[i+1][j].getZone());
-							if (cell->getZone()!=UNINITIALIZED_ZONE) continue;
-						}
-					}
-					if (j<blockBounds.hi.y) {
-						if (cell->getType() == map[i][j+1].getType()) {
-							cell->setZone(map[i][j+1].getZone());
-							if (cell->getZone()!=UNINITIALIZED_ZONE) continue;
-						}
-						if (i<blockBounds.hi.x) {
-							if (typesMatch(*cell, map[i+1][j+1]) &&
-									typesMatch(*cell, map[i+1][j])) {
-								cell->setZone(map[i+1][j+1].getZone());
-								if (cell->getZone()!=UNINITIALIZED_ZONE) continue;
-							}
-						}
-					}
-				}
-			}
-		}
-	}
-#ifdef DEBUG_QPF
-#if defined(DEBUG_LOGGING)
-	QueryPerformanceCounter((LARGE_INTEGER *)&endTime64);
-	timeToUpdate = ((double)(endTime64-startTime64) / (double)(freq64));
-#endif
-#endif
-#if defined(RTS_DEBUG)
-	if (TheGlobalData->m_debugAI==AI_DEBUG_ZONES)
-	{
-		extern void addIcon(const Coord3D *pos, Real width, Int numFramesDuration, RGBColor color);
-		RGBColor color;
-		memset(&color, 0, sizeof(Color));
-		addIcon(nullptr, 0, 0, color);
-		Int i, j;
-		for( j=0; j<globalBounds.hi.y; j++ )	{
-			for( i=0; i<globalBounds.hi.x; i++ )	{
-				Int zone = map[i][j].getZone();
-				//zone = m_terrainZones[zone];
-				zone = m_hierarchicalZones[zone];
-
-				color.blue = (zone%3) * 0.5f;
-				zone = zone/3;
-				color.green = (zone%3) * 0.5f;
-				zone = zone/3;
-				color.red = (zone%3) * 0.5;
-				Coord3D pos;
-				pos.x = ((Real)i + 0.5f) * PATHFIND_CELL_SIZE_F;
-				pos.y = ((Real)j + 0.5f) * PATHFIND_CELL_SIZE_F;
-				pos.z = TheTerrainLogic->getLayerHeight( pos.x, pos.y, map[i][j].getLayer() ) + 0.5f;
-				addIcon(&pos, PATHFIND_CELL_SIZE_F*0.8f, 200, color);
-			}
-		}
-	}
-#endif
-
-}
-
-//
-// Clear the passable flags.
-//
-void PathfindZoneManager::clearPassableFlags()
-{	Int blockX;
-	Int blockY;
-	for (blockX = 0; blockX<m_zoneBlockExtent.x; blockX++) {
-		for (blockY = 0; blockY<m_zoneBlockExtent.y; blockY++) {
-			m_zoneBlocks[blockX][blockY].setPassable(false);
-		}
-	}
-}
-
-//
-// Set the passable flags.
-//
-void PathfindZoneManager::setAllPassable()
-{	Int blockX;
-	Int blockY;
-	for (blockX = 0; blockX<m_zoneBlockExtent.x; blockX++) {
-		for (blockY = 0; blockY<m_zoneBlockExtent.y; blockY++) {
-			m_zoneBlocks[blockX][blockY].setPassable(true);
-		}
-	}
-}
-
-//
-// Set the passable flag for the block at this location.
-//
-void PathfindZoneManager::setPassable(Int cellX, Int cellY, Bool passable)
-{
-	Int blockX = cellX/ZONE_BLOCK_SIZE;
-	Int blockY = cellY/ZONE_BLOCK_SIZE;
-
-	if (blockX<0 || blockX>=m_zoneBlockExtent.x) {
-		DEBUG_CRASH(("Invalid block."));
-		return;
-	}
-	if (blockY<0 || blockY>=m_zoneBlockExtent.y) {
-		DEBUG_CRASH(("Invalid block."));
-		return;
-	}
-	m_zoneBlocks[blockX][blockY].setPassable(passable);
-}
-
-//
-// Get the passable flag for the block at this location.
-//
-Bool PathfindZoneManager::isPassable(Int cellX, Int cellY) const
-{
-	Int blockX = cellX/ZONE_BLOCK_SIZE;
-	Int blockY = cellY/ZONE_BLOCK_SIZE;
-
-	if (blockX<0 || blockX>=m_zoneBlockExtent.x) {
-		DEBUG_CRASH(("Invalid block."));
-		return false;
-	}
-	if (blockY<0 || blockY>=m_zoneBlockExtent.y) {
-		DEBUG_CRASH(("Invalid block."));
-		return false;
-	}
-	return m_zoneBlocks[blockX][blockY].isPassable();
-}
-
-//
-// Get the passable flag for the block at this location.
-//
-Bool PathfindZoneManager::clipIsPassable(Int cellX, Int cellY) const
-{
-	Int blockX = cellX/ZONE_BLOCK_SIZE;
-	Int blockY = cellY/ZONE_BLOCK_SIZE;
-
-	if (blockX<0 || blockX>=m_zoneBlockExtent.x) {
-		return false;
-	}
-	if (blockY<0 || blockY>=m_zoneBlockExtent.y) {
-		return false;
-	}
-	return m_zoneBlocks[blockX][blockY].isPassable();
-}
-
-//
-// Set the bridge flag for the block at this location.
-//
-void PathfindZoneManager::setBridge(Int cellX, Int cellY, Bool bridge)
-{
-	Int blockX = cellX/ZONE_BLOCK_SIZE;
-	Int blockY = cellY/ZONE_BLOCK_SIZE;
-
-	if (blockX<0 || blockX>=m_zoneBlockExtent.x) {
-		// DEBUG_CRASH(("Invalid block."));  Bridges can be off the playable grid, so don't crash. jba.
-		return;
-	}
-	if (blockY<0 || blockY>=m_zoneBlockExtent.y) {
-		// DEBUG_CRASH(("Invalid block."));  Bridges can be off the playable grid, so don't crash. jba.
-		return;
-	}
-	m_zoneBlocks[blockX][blockY].setInteractsWithBridge(bridge);
-}
-
-
-//
-// Set the bridge flag for the block at this location.
-//
-Bool PathfindZoneManager::interactsWithBridge(Int cellX, Int cellY) const
-{
-	Int blockX = cellX/ZONE_BLOCK_SIZE;
-	Int blockY = cellY/ZONE_BLOCK_SIZE;
-
-	if (blockX<0 || blockX>=m_zoneBlockExtent.x) {
-		DEBUG_CRASH(("Invalid block."));
-		return false;
-	}
-	if (blockY<0 || blockY>=m_zoneBlockExtent.y) {
-		DEBUG_CRASH(("Invalid block."));
-		return false;
-	}
-	return m_zoneBlocks[blockX][blockY].getInteractsWithBridge();
-}
-
-
-//
-// Return the zone at this location.
-//
-zoneStorageType PathfindZoneManager::getBlockZone(LocomotorSurfaceTypeMask acceptableSurfaces, Bool crusher,Int cellX, Int cellY, PathfindCell **map) const
-{
-	PathfindCell *cell = &(map[cellX][cellY]);
-	Int blockX = cellX/ZONE_BLOCK_SIZE;
-	Int blockY = cellY/ZONE_BLOCK_SIZE;
-
-	if (blockX<0 || blockX>=m_zoneBlockExtent.x) {
-		DEBUG_CRASH(("Invalid block."));
-		return 0;
-	}
-	if (blockY<0 || blockY>=m_zoneBlockExtent.y) {
-		DEBUG_CRASH(("Invalid block."));
-		return 0;
-	}
-	zoneStorageType zone =  m_zoneBlocks[blockX][blockY].getEffectiveZone(acceptableSurfaces, crusher, cell->getZone());
-#if RTS_GENERALS && RETAIL_COMPATIBLE_PATHFINDING
-	if (zone > m_maxZone) {
-#else
-	if (zone >= m_maxZone) {
-#endif
-		DEBUG_CRASH(("Invalid zone."));
-		return UNINITIALIZED_ZONE;
-	}
-	return zone;
-}
-
-//
-// Return the zone at this location.
-//
-zoneStorageType PathfindZoneManager::getEffectiveTerrainZone(zoneStorageType zone) const
-{
-	return m_hierarchicalZones[m_terrainZones[zone]];
-}
-
-//
-// Return the zone at this location.
-//
-zoneStorageType PathfindZoneManager::getEffectiveZone( LocomotorSurfaceTypeMask acceptableSurfaces,
-																										Bool crusher, zoneStorageType zone) const
-{
-	//DEBUG_ASSERTCRASH(zone, ("Zone not set"));
-	if (zone>m_maxZone) {
-		DEBUG_CRASH(("Invalid zone"));
-		return (0);
-	}
-	if (zone>m_maxZone) {
-		DEBUG_CRASH(("Invalid zone"));
-		return (0);
-	}
-	if (acceptableSurfaces&LOCOMOTORSURFACE_AIR) return 1; // air is all zone 1.
-
-	if ( (acceptableSurfaces&LOCOMOTORSURFACE_GROUND) &&
-			(acceptableSurfaces&LOCOMOTORSURFACE_WATER) &&
-			(acceptableSurfaces&LOCOMOTORSURFACE_CLIFF)) {
-		// Locomotors can go on ground, water & cliff, so all is zone 1.
-		return 1;
-	}
-
-	if (crusher) {
-		zone = m_crusherZones[zone];
-	}
-
-	if ( (acceptableSurfaces&LOCOMOTORSURFACE_GROUND) &&
-			(acceptableSurfaces&LOCOMOTORSURFACE_CLIFF)) {
-		// Locomotors can go on ground & cliff, so use the ground cliff combiner.
-		zone = m_groundCliffZones[zone];
-		return zone;
-	}
-
-	if ( (acceptableSurfaces&LOCOMOTORSURFACE_GROUND) &&
-			(acceptableSurfaces&LOCOMOTORSURFACE_WATER)) {
-		// Locomotors can go on ground & water, so use the ground water combiner.
-		zone = m_groundWaterZones[zone];
-		return zone;
-	}
-
-	if ( (acceptableSurfaces&LOCOMOTORSURFACE_GROUND) &&
-			(acceptableSurfaces&LOCOMOTORSURFACE_RUBBLE)) {
-		// Locomotors can go on ground & rubble, so use the ground rubble combiner.
-		zone = m_groundRubbleZones[zone];
-		return zone;
-	}
-
-	if ( (acceptableSurfaces&LOCOMOTORSURFACE_CLIFF) &&
-			(acceptableSurfaces&LOCOMOTORSURFACE_WATER)) {
-		// Locomotors can go on ground & cliff, so use the ground cliff combiner.
-		DEBUG_CRASH(("Cliff water only locomotor sets not supported yet."));
-	}
-	zone = m_hierarchicalZones[zone];
-
-	return zone;
-}
-//-------------------- PathfindLayer ----------------------------------------
-PathfindLayer::PathfindLayer() : m_blockOfMapCells(nullptr), m_layerCells(nullptr), m_bridge(nullptr),
-m_destroyed(FALSE),
-m_height(0),
-m_width(0),
-m_xOrigin(0),
-m_yOrigin(0),
-m_zone(0)
-{
-	m_startCell.x = -1;
-	m_startCell.y = -1;
-	m_endCell.x = -1;
-	m_endCell.y = -1;
-}
-
-PathfindLayer::~PathfindLayer()
-{
-	reset();
-}
-
-/**
- * Returns true if the layer is available for use.
- */
-void PathfindLayer::reset()
-{
-	m_bridge = nullptr;
-	if (m_layerCells) {
-		Int i, j;
-		for (i=0; i<m_width; i++) {
-			for (j=0; j<m_height; j++) {
-				PathfindCell *cell = &m_layerCells[i][j];
-				cell->reset();
-			}
-		}
-		delete [] m_layerCells;
-		m_layerCells = nullptr;
-	}
-
-	delete [] m_blockOfMapCells;
-	m_blockOfMapCells = nullptr;
-
-	m_width = 0;
-	m_height = 0;
-	m_xOrigin = 0;
-	m_yOrigin = 0;
-	m_startCell.x = -1;
-	m_startCell.y = -1;
-	m_endCell.x = -1;
-	m_endCell.y = -1;
-	m_layer = LAYER_GROUND;
-}
-
-/**
- * Returns true if the layer is available for use.
- */
-Bool PathfindLayer::isUnused()
-{
-	// Special case - wall layer is built from not a bridge.  jba.
-	if (m_layer == LAYER_WALL && m_width>0) return false;
-
-	if (m_bridge==nullptr) return true;
-	return false;
-}
-
-
-
-/**
- * Draws debug cell info.
- */
-#if defined(RTS_DEBUG)
-void PathfindLayer::doDebugIcons() {
-	if (isUnused()) return;
-	extern void addIcon(const Coord3D *pos, Real width, Int numFramesDuration, RGBColor color);
-	// render AI debug information
-	{
-		Coord3D topLeftCorner;
-		RGBColor color;
-		color.red = color.green = color.blue = 0;
-		Coord3D center;
-		center.x = (m_xOrigin+m_width/2)*PATHFIND_CELL_SIZE_F;
-		center.y = (m_yOrigin+m_height/2)*PATHFIND_CELL_SIZE_F;
-		center.z = 0;
-		Real bridgeHeight = TheTerrainLogic->getLayerHeight(center.x , center.y, m_layer);
-		if (m_layer == LAYER_WALL) {
-			bridgeHeight = TheAI->pathfinder()->getWallHeight();
-		}
-		static Int flash = 0;
-		flash--;
-		if (flash<1) flash = 20;
-		if (flash < 10) return;
-		Bool showCells = TheGlobalData->m_debugAI==AI_DEBUG_CELLS;
-		// show the pathfind grid
-		for( int j=0; j<m_height; j++ )
-		{
-			topLeftCorner.y = (Real)(j+m_yOrigin) * PATHFIND_CELL_SIZE_F;
-
-			for( int i=0; i<m_width; i++ )
-			{
-				topLeftCorner.x = (Real)(i+m_xOrigin) * PATHFIND_CELL_SIZE_F;
-
-				color.red = color.green = color.blue = 0;
-				Bool empty = false;
-				Real size = 0.4f;
-				const PathfindCell *cell = &m_layerCells[i][j];
-				if (cell)
-				{
-					if (cell->getConnectLayer()==LAYER_GROUND) {
-							color.green = 1;
-							color.blue = 1;
-							empty = false;
-					}	else if (cell->getType() == PathfindCell::CELL_IMPASSABLE) {
-							color.red = color.green = color.blue = 1;
-							size = 0.2f;
-							empty = false;
-					}	else if (cell->getType() == PathfindCell::CELL_BRIDGE_IMPASSABLE) {
-							color.blue = color.red = 1;
-							empty = false;
-					}	else if (cell->getType() == PathfindCell::CELL_CLIFF) {
-							color.red = 1;
-							empty = false;
-					}	else {
-							size = 0.2f;
-					}
-				}
-				if (showCells) {
-					empty = true;
-					color.red = color.green = color.blue = 0;
-					if (empty && cell) {
-						if (cell->getFlags()!=PathfindCell::NO_UNITS) {
-							empty = false;
-							if (cell->getFlags() == PathfindCell::UNIT_GOAL) {
-								color.red = 1;
-							}	else if (cell->getFlags() == PathfindCell::UNIT_PRESENT_FIXED) {
-								color.green = color.blue = color.red = 1;
-							}	else if (cell->getFlags() == PathfindCell::UNIT_PRESENT_MOVING) {
-								color.green = 1;
-							}	else {
-								color.green = color.red = 1;
-							}
-						}
-					}
-				}
-				if (!empty) {
-					Coord3D loc;
-					loc.x = topLeftCorner.x + PATHFIND_CELL_SIZE_F/2.0f;
-					loc.y = topLeftCorner.y + PATHFIND_CELL_SIZE_F/2.0f;
-					loc.z = bridgeHeight;
-					addIcon(&loc, PATHFIND_CELL_SIZE_F*size, 99, color);
-				}
-			}
-		}
-
-	}
-}
-#endif
-
-/**
- * Sets the bridge & layer number for a layer.
- */
-Bool PathfindLayer::init(Bridge *theBridge, PathfindLayerEnum layer)
-{
-	if (m_bridge!=nullptr) return false;
-	m_bridge = theBridge;
-	m_layer = layer;
-	m_destroyed = false;
-	return true;
-}
-
-/**
- * Allocates the pathfind cells for the bridge layer.
- */
-void PathfindLayer::allocateCells(const IRegion2D *extent)
-{
-	if (m_bridge == nullptr) return;
-	Region2D bridgeBounds = *m_bridge->getBounds();
-	Int maxX, maxY;
-	m_xOrigin = REAL_TO_INT_FLOOR((bridgeBounds.lo.x-PATHFIND_CELL_SIZE/100)/PATHFIND_CELL_SIZE);
-	m_yOrigin = REAL_TO_INT_FLOOR((bridgeBounds.lo.y-PATHFIND_CELL_SIZE/100)/PATHFIND_CELL_SIZE);
-	m_width = 0;
-	m_height = 0;
-	maxX = REAL_TO_INT_CEIL((bridgeBounds.hi.x+PATHFIND_CELL_SIZE/100)/PATHFIND_CELL_SIZE);
-	maxY = REAL_TO_INT_CEIL((bridgeBounds.hi.y+PATHFIND_CELL_SIZE/100)/PATHFIND_CELL_SIZE);
-	// Pad with 1 extra;
-	m_xOrigin--;
-	m_yOrigin--;
-	maxX++;
-	maxY++;
-
-	if (m_xOrigin < extent->lo.x) m_xOrigin = extent->lo.x;
-	if (m_yOrigin < extent->lo.y) m_yOrigin = extent->lo.y;
-	if (maxX > extent->hi.x) maxX = extent->hi.x;
-	if (maxY > extent->hi.y) maxY = extent->hi.y;
-	if (maxX <= m_xOrigin) return;
-	if (maxY <= m_yOrigin) return;
-	m_width = maxX - m_xOrigin;
-	m_height = maxY - m_yOrigin;
-
-	// Allocate cells.
-	// pool[]ify
-	m_blockOfMapCells = MSGNEW("PathfindMapCells") PathfindCell[m_width*m_height];
-	m_layerCells = MSGNEW("PathfindMapCells") PathfindCellP[m_width];
-	Int i;
-	for (i=0; i<m_width; i++) {
-		m_layerCells[i] = &m_blockOfMapCells[i*m_height];
-	}
-}
-
-/**
- * Allocates the pathfind cells for the wall bridge layer.
- */
-void PathfindLayer::allocateCellsForWallLayer(const IRegion2D *extent, ObjectID *wallPieces, Int numPieces)
-{
-	DEBUG_ASSERTCRASH(m_layer==LAYER_WALL, ("Wrong layer for wall."));
-	if (m_layer != LAYER_WALL) return;
-	Region2D bridgeBounds;
-
-	Int i;
-	Bool first = true;
-	for (i=0; i<numPieces; i++) {
-		Object *obj = TheGameLogic->findObjectByID(wallPieces[i]);
-		Region2D objBounds;
-		if (obj==nullptr) continue;
-		obj->getGeometryInfo().get2DBounds(*obj->getPosition(), obj->getOrientation(), objBounds);
-		if (first) {
-			bridgeBounds = objBounds;
-			first = false;
-		} else {
-			if (bridgeBounds.lo.x>objBounds.lo.x) bridgeBounds.lo.x = objBounds.lo.x;
-			if (bridgeBounds.lo.y>objBounds.lo.y) bridgeBounds.lo.y = objBounds.lo.y;
-			if (bridgeBounds.hi.x<objBounds.hi.x) bridgeBounds.hi.x = objBounds.hi.x;
-			if (bridgeBounds.hi.y<objBounds.hi.y) bridgeBounds.hi.y = objBounds.hi.y;
-		}
-	}
-
-	Int maxX, maxY;
-	m_xOrigin = REAL_TO_INT_FLOOR((bridgeBounds.lo.x-PATHFIND_CELL_SIZE/100)/PATHFIND_CELL_SIZE);
-	m_yOrigin = REAL_TO_INT_FLOOR((bridgeBounds.lo.y-PATHFIND_CELL_SIZE/100)/PATHFIND_CELL_SIZE);
-	m_width = 0;
-	m_height = 0;
-	maxX = REAL_TO_INT_CEIL((bridgeBounds.hi.x+PATHFIND_CELL_SIZE/100)/PATHFIND_CELL_SIZE);
-	maxY = REAL_TO_INT_CEIL((bridgeBounds.hi.y+PATHFIND_CELL_SIZE/100)/PATHFIND_CELL_SIZE);
-	// Pad with 1 extra;
-	m_xOrigin--;
-	m_yOrigin--;
-	maxX++;
-	maxY++;
-
-	if (m_xOrigin < extent->lo.x) m_xOrigin = extent->lo.x;
-	if (m_yOrigin < extent->lo.y) m_yOrigin = extent->lo.y;
-	if (maxX > extent->hi.x) maxX = extent->hi.x;
-	if (maxY > extent->hi.y) maxY = extent->hi.y;
-	if (maxX <= m_xOrigin) return;
-	if (maxY <= m_yOrigin) return;
-	m_width = maxX - m_xOrigin;
-	m_height = maxY - m_yOrigin;
-
-	// Allocate cells.
-	m_blockOfMapCells = MSGNEW("PathfindMapCells") PathfindCell[m_width*m_height];
-	m_layerCells = MSGNEW("PathfindMapCells") PathfindCellP[m_width];
-
-	for (i=0; i<m_width; i++) {
-		m_layerCells[i] = &m_blockOfMapCells[i*m_height];
-	}
-}
-
-/**
- * Checks to see if a broken bridge connects 2 zones.
- */
-Bool PathfindLayer::connectsZones(PathfindZoneManager *zm, const LocomotorSet& locoSet,
-																	Int zone1, Int zone2)
-{
-	if (!m_destroyed) {
-		return false;
-	}
-	Bool found1 = false;
-	Bool found2 = false;
-	Int i, j;
-	for (i=0; i<m_width; i++) {
-		for (j=0; j<m_height; j++) {
-			PathfindCell *cell = &m_layerCells[i][j];
-			if (cell->getConnectLayer()==LAYER_GROUND) {
-					PathfindCell *groundCell = TheAI->pathfinder()->getCell(LAYER_GROUND, i+m_xOrigin, j+m_yOrigin);
-					DEBUG_ASSERTCRASH(groundCell, ("Should have cell."));
-					if (groundCell) {
-						zoneStorageType zone = zm->getEffectiveZone(locoSet.getValidSurfaces(),
-							true, groundCell->getZone());
-						zone = zm->getEffectiveTerrainZone(zone);
-						if (zone == zone1) found1 = true;
-						if (zone == zone2) found2 = true;
-					}
-			}
-		}
-	}
-	return found1 && found2;
-}
-
-/**
- * Classifies the pathfind cells for the bridge layer.
- */
-void PathfindLayer::classifyCells()
-{
-	m_startCell.x = -1;
-	m_startCell.y = -1;
-	m_endCell.x = -1;
-	m_endCell.y = -1;
-	Int i, j;
-	for (i=0; i<m_width; i++) {
-		for (j=0; j<m_height; j++) {
-			PathfindCell *cell = &m_layerCells[i][j];
-			cell->setConnectLayer(LAYER_INVALID);
-			cell->setLayer(m_layer);
-			classifyLayerMapCell(i+m_xOrigin, j+m_yOrigin, cell, m_bridge);
-		}
-		BridgeInfo info;
-		m_bridge->getBridgeInfo(&info);
-		Coord3D bridgeDir = info.to;
-		bridgeDir.x -= info.from.x;
-		bridgeDir.y -= info.from.y;
-		bridgeDir.z -= info.from.z;
-		bridgeDir.normalize();
-		bridgeDir.x *= PATHFIND_CELL_SIZE_F*0.7f;
-		bridgeDir.y *= PATHFIND_CELL_SIZE_F*0.7f;
-
-		m_startCell.x = REAL_TO_INT_FLOOR((info.from.x-bridgeDir.x) / PATHFIND_CELL_SIZE_F);
-		m_startCell.y = REAL_TO_INT_FLOOR((info.from.y-bridgeDir.y) / PATHFIND_CELL_SIZE_F);
-		m_endCell.x = REAL_TO_INT_FLOOR((info.to.x+bridgeDir.x) / PATHFIND_CELL_SIZE_F);
-		m_endCell.y = REAL_TO_INT_FLOOR((info.to.y+bridgeDir.y) / PATHFIND_CELL_SIZE_F);
-	}
-	if (m_destroyed) {
-		Int i, j;
-		for (i=0; i<m_width; i++) {
-			for (j=0; j<m_height; j++) {
-				PathfindCell *cell = &m_layerCells[i][j];
-				if (cell->getConnectLayer() == LAYER_GROUND) {
-					PathfindCell *groundCell = TheAI->pathfinder()->getCell(LAYER_GROUND, i+m_xOrigin, j+m_yOrigin);
-					DEBUG_ASSERTCRASH(groundCell, ("Should have cell."));
-					if (groundCell) {
-						DEBUG_ASSERTCRASH(groundCell->getConnectLayer()==m_layer, ("Should connect to this layer.jba."));
-						groundCell->setConnectLayer(LAYER_INVALID); // disconnect it.
-					}
-				}
-#if RTS_GENERALS && RETAIL_COMPATIBLE_PATHFINDING
-				cell->setType(PathfindCell::CELL_IMPASSABLE);
-#else
-				cell->setType(PathfindCell::CELL_BRIDGE_IMPASSABLE);
-#endif
-			}
-		}
-	}
-}
-
-/**
- * Classifies the pathfind cells for the wall bridge layer.
- */
-void PathfindLayer::classifyWallCells(ObjectID *wallPieces, Int numPieces)
-{
-	DEBUG_ASSERTCRASH(m_layer==LAYER_WALL, ("Wrong layer for wall."));
-	if (m_layer != LAYER_WALL) return;
-	if (m_layerCells == nullptr) return;
-
-	Int i, j;
-	for (i=0; i<m_width; i++) {
-		for (j=0; j<m_height; j++) {
-			PathfindCell *cell = &m_layerCells[i][j];
-			cell->setConnectLayer(LAYER_INVALID);
-			cell->setLayer(m_layer);
-			classifyWallMapCell(i+m_xOrigin, j+m_yOrigin, cell, wallPieces, numPieces);
-			cell->setPinched(false);
-		}
-	}
-	if (m_destroyed) {
-		Int i, j;
-		for (i=0; i<m_width; i++) {
-			for (j=0; j<m_height; j++) {
-				PathfindCell *cell = &m_layerCells[i][j];
-				if (cell->getConnectLayer() == LAYER_GROUND) {
-					PathfindCell *groundCell = TheAI->pathfinder()->getCell(LAYER_GROUND, i+m_xOrigin, j+m_yOrigin);
-					DEBUG_ASSERTCRASH(groundCell, ("Should have cell."));
-					if (groundCell) {
-						DEBUG_ASSERTCRASH(groundCell->getConnectLayer()==m_layer, ("Should connect to this layer.jba."));
-						groundCell->setConnectLayer(LAYER_INVALID); // disconnect it.
-					}
-				}
-				cell->setType(PathfindCell::CELL_IMPASSABLE);
-			}
-		}
-	}
-
-	// Tighten up 1 cell.
-	for (i=1; i<m_width-1; i++) {
-		for (j=1; j<m_height-1; j++) {
-			PathfindCell *cell = &m_layerCells[i][j];
-			Int k, l;
-			for (k=i-1; k<i+2; k++) {
-				for (l=j-1; l<j+2; l++) {
-					PathfindCell *adjacentCell = &m_layerCells[k][l];
-					if (adjacentCell->getType() != PathfindCell::CELL_CLEAR) {
-						cell->setPinched(true);
-					}
-				}
-			}
-		}
-	}
-	for (i=0; i<m_width; i++) {
-		for (j=0; j<m_height; j++) {
-			PathfindCell *cell = &m_layerCells[i][j];
-			if (cell->getPinched() && cell->getType() == PathfindCell::CELL_CLEAR) {
-				cell->setType(PathfindCell::CELL_CLIFF);
-			}
-			cell->setPinched(false);
-		}
-	}
-}
-
-/**
- * Relassifies the pathfind cells for the destroyed bridge layer.
- */
-Bool PathfindLayer::setDestroyed(Bool destroyed)
-{
-	if (destroyed == m_destroyed) return false;
-
-	m_destroyed = destroyed;
-	classifyCells();
-
-	return true;
-}
-
-/**
- * Copies m_zone into the zone for all the member cells.
- */
-void PathfindLayer::applyZone()
-{
-	Int i, j;
-	for (i=0; i<m_width; i++) {
-		for (j=0; j<m_height; j++) {
-			PathfindCell *cell = &m_layerCells[i][j];
-			cell->setZone(m_zone);
-		}
-	}
-}
-
-
-/**
- * Return the bridge's object id.
- */
-ObjectID PathfindLayer::getBridgeID()
-{
-	return m_bridge->peekBridgeInfo()->bridgeObjectID;
-}
-
-/**
- * Return the cell at the index location.
- */
-PathfindCell *PathfindLayer::getCell(Int x, Int y)
-{
-	DEBUG_ASSERTCRASH(m_layerCells, ("no data in layer, why get cells?"));
-	if (m_layerCells==nullptr) {
-		return nullptr;
-	}
-	x -= m_xOrigin;
-	y -= m_yOrigin;
-	if (x<0 || x>=m_width) return nullptr;
-	if (y<0 || y>=m_height) return nullptr;
-	PathfindCell *cell = &m_layerCells[x][y];
-	if (cell->getType() == PathfindCell::CELL_IMPASSABLE) {
-		return nullptr; // Impassable cells are ignored.
-	}
-	return cell;
-}
-
-
-/**
- * Classify the given map cell as clear, or not, etc.
- */
-void PathfindLayer::classifyLayerMapCell( Int i, Int j , PathfindCell *cell, Bridge *theBridge)
-{
-	Coord3D topLeftCorner, bottomRightCorner;
-
-	topLeftCorner.y = (Real)j * PATHFIND_CELL_SIZE_F;
-	bottomRightCorner.y = topLeftCorner.y + PATHFIND_CELL_SIZE_F;
-
-	topLeftCorner.x = (Real)i * PATHFIND_CELL_SIZE_F;
-	bottomRightCorner.x = topLeftCorner.x + PATHFIND_CELL_SIZE_F;
-
-
-	Int bridgeCount = 0;
-	Coord3D pt;
-	if (theBridge->isPointOnBridge(&topLeftCorner) ) {
-		bridgeCount++;
-	}
-	pt = topLeftCorner;
-	pt.y = bottomRightCorner.y;
-	if (theBridge->isPointOnBridge(&pt) ) {
-		bridgeCount++;
-	}
-	if (theBridge->isPointOnBridge(&bottomRightCorner) ) {
-		bridgeCount++;
-	}
-	pt = topLeftCorner;
-	pt.x = bottomRightCorner.x;
-	if (theBridge->isPointOnBridge(&pt) ) {
-		bridgeCount++;
-	}
-	cell->reset();
-	cell->setLayer(m_layer);
-	cell->setType(PathfindCell::CELL_IMPASSABLE);
-	if (bridgeCount == 4) {
-		cell->setType(PathfindCell::CELL_CLEAR);
-	} else {
-		if (bridgeCount!=0) {
-#if RTS_GENERALS && RETAIL_COMPATIBLE_PATHFINDING
-			cell->setType(PathfindCell::CELL_CLIFF); // it's off the bridge.
-#else
-			cell->setType(PathfindCell::CELL_BRIDGE_IMPASSABLE); // it's off the bridge.
-#endif
-		}
-
-		// check against the end lines.
-
-		Region2D cellBounds;
-		cellBounds.lo.x = topLeftCorner.x;
-		cellBounds.lo.y = topLeftCorner.y;
-		cellBounds.hi.x = bottomRightCorner.x;
-		cellBounds.hi.y = bottomRightCorner.y;
-
-#if RTS_GENERALS && RETAIL_COMPATIBLE_PATHFINDING
-		if (m_bridge->isCellOnEnd(&cellBounds)) {
-			cell->setType(PathfindCell::CELL_CLEAR);
-		}
-		if (m_bridge->isCellOnSide(&cellBounds)) {
-			cell->setType(PathfindCell::CELL_CLIFF);
-		} else {
-			if (m_bridge->isCellEntryPoint(&cellBounds)) {
-				cell->setType(PathfindCell::CELL_CLEAR);
-				cell->setConnectLayer(LAYER_GROUND);
-				PathfindCell *groundCell = TheAI->pathfinder()->getCell(LAYER_GROUND, i, j );
-				groundCell->setConnectLayer(cell->getLayer());
-			}
-		}
-#else
-		if (m_bridge->isCellOnSide(&cellBounds)) {
-			cell->setType(PathfindCell::CELL_BRIDGE_IMPASSABLE);
-		} else {
-			if (m_bridge->isCellOnEnd(&cellBounds)) {
-				cell->setType(PathfindCell::CELL_CLEAR);
-			}
-			if (m_bridge->isCellEntryPoint(&cellBounds)) {
-				cell->setType(PathfindCell::CELL_CLEAR);
-				cell->setConnectLayer(LAYER_GROUND);
-				PathfindCell *groundCell = TheAI->pathfinder()->getCell(LAYER_GROUND, i, j );
-				groundCell->setConnectLayer(cell->getLayer());
-			}
-		}
-#endif
-	}
-	Coord3D center = topLeftCorner;
-	center.x += PATHFIND_CELL_SIZE/2;
-	center.y += PATHFIND_CELL_SIZE/2;
-	if (cell->getType()!=PathfindCell::CELL_IMPASSABLE) {
-		if (!(cell->getConnectLayer()==LAYER_GROUND) ) {
-			// Check for bridge clearance.  If the ground isn't 1 pathfind cells below, mark impassable.
-			Real groundHeight = TheTerrainLogic->getLayerHeight( center.x, center.y, LAYER_GROUND );
-			Real bridgeHeight = theBridge->getBridgeHeight( &center, nullptr );
-			if (groundHeight+LAYER_Z_CLOSE_ENOUGH_F > bridgeHeight) {
-				PathfindCell *groundCell = TheAI->pathfinder()->getCell(LAYER_GROUND,i, j);
-				if (!(groundCell->getType()==PathfindCell::CELL_OBSTACLE)) {
-#if RTS_GENERALS && RETAIL_COMPATIBLE_PATHFINDING
-					groundCell->setType(PathfindCell::CELL_IMPASSABLE);
-#else
-					groundCell->setType(PathfindCell::CELL_BRIDGE_IMPASSABLE);
-#endif
-				}
-			}
-		}
-	}
-}
-
-
-Bool PathfindLayer::isPointOnWall(ObjectID *wallPieces, Int numPieces, const Coord3D *pt)
-{
-	Int i;
-	for (i=0; i<numPieces; i++) {
-		Object *obj = TheGameLogic->findObjectByID(wallPieces[i]);
-		if (obj==nullptr) continue;
-		Real major = obj->getGeometryInfo().getMajorRadius();
-		Real minor = (obj->getGeometryInfo().getGeomType() == GEOMETRY_SPHERE) ? obj->getGeometryInfo().getMajorRadius() : obj->getGeometryInfo().getMinorRadius();
-
-		Real c = (Real)Cos(-obj->getOrientation());
-		Real s = (Real)Sin(-obj->getOrientation());
-
-		// convert to a delta relative to rect ctr
-		Real ptx = pt->x - obj->getPosition()->x;
-		Real pty = pt->y - obj->getPosition()->y;
-
-		// inverse-rotate it to the right coord system
-		Real ptx_new = (Real)fabs(ptx*c - pty*s);
-		Real pty_new = (Real)fabs(ptx*s + pty*c);
-
-		if (ptx_new <= major && pty_new <= minor)
-		{
-			return true;
-		}
-	}
-	return false;
-}
-
-
-/**
- * Classify the given map cell as clear, or not, etc.
- */
-void PathfindLayer::classifyWallMapCell( Int i, Int j , PathfindCell *cell, ObjectID *wallPieces, Int numPieces)
-{
-	Coord3D topLeftCorner, bottomRightCorner;
-
-	topLeftCorner.y = (Real)j * PATHFIND_CELL_SIZE_F;
-	bottomRightCorner.y = topLeftCorner.y + PATHFIND_CELL_SIZE_F;
-
-	topLeftCorner.x = (Real)i * PATHFIND_CELL_SIZE_F;
-	bottomRightCorner.x = topLeftCorner.x + PATHFIND_CELL_SIZE_F;
-
-
-	Int bridgeCount = 0;
-	Coord3D pt;
-	if (isPointOnWall(wallPieces, numPieces, &topLeftCorner) ) {
-		bridgeCount++;
-	}
-	pt = topLeftCorner;
-	pt.y = bottomRightCorner.y;
-	if (isPointOnWall(wallPieces, numPieces, &pt) ) {
-		bridgeCount++;
-	}
-	if (isPointOnWall(wallPieces, numPieces, &bottomRightCorner) ) {
-		bridgeCount++;
-	}
-	pt = topLeftCorner;
-	pt.x = bottomRightCorner.x;
-	if (isPointOnWall(wallPieces, numPieces, &pt) ) {
-		bridgeCount++;
-	}
-	cell->reset();
-	cell->setLayer(m_layer);
-	cell->setType(PathfindCell::CELL_IMPASSABLE);
-	if (bridgeCount == 4) {
-		cell->setType(PathfindCell::CELL_CLEAR);
-	} else {
-		if (bridgeCount!=0) {
-#if RTS_GENERALS && RETAIL_COMPATIBLE_PATHFINDING
-			cell->setType(PathfindCell::CELL_CLIFF); // it's off the bridge.
-#else
-			cell->setType(PathfindCell::CELL_BRIDGE_IMPASSABLE); // it's off the bridge.
-#endif
-		}
-
-	}
-}
-
 //----------------------- Pathfinder ---------------------------------------
 
 // GeneralsX @android FadiLabib 07/07/2026 - Initialize m_blockOfMapCells to nullptr.
 // reset() (called from this ctor) does `delete [] m_blockOfMapCells` before nulling it,
-// so the member must be null on first construction. On desktop/iOS the freshly-allocated
-// heap block happened to be zero; on Android the Pathfinder object reuses heap memory that
-// still holds INI-string bytes, making the uninitialized pointer a garbage address and the
-// delete[] a SIGSEGV in Pathfinder::reset() during AI::AI() / GameEngine::init().
-Pathfinder::Pathfinder() :m_blockOfMapCells(nullptr), m_map(nullptr)
+// so the member must be null on first construction. On Android the Pathfinder object can
+// reuse heap memory that holds non-zero bytes, making delete[] SIGSEGV in Pathfinder::reset().
+Pathfinder::Pathfinder()
+	: m_blockOfMapCells(nullptr)
+	, m_map(nullptr)
+	, m_mapStrideY(0)
+	, m_currentSearchGen(0u)
+	, m_searchCheckCacheActive(false)
+	, m_cachedSearchObj(nullptr)
+	, m_cachedSearchObjId(INVALID_ID)
+	, m_cachedSearchIgnoreId(INVALID_ID)
+	, m_cachedSearchObjIsInfantry(false)
+	, m_cachedSearchRadius(0)
+	, m_cachedSearchCenterInCell(true)
 {
 	debugPath = nullptr;
+	std::memset(m_unitCheckCache, 0, sizeof(m_unitCheckCache));
 	PathfindCellInfo::allocateCellInfos();
 	reset();
 }
@@ -4063,6 +196,18 @@ void Pathfinder::reset()
 	// reset the pathfind grid
 	m_extent.lo.x=m_extent.lo.y=m_extent.hi.x=m_extent.hi.y=0;
 	m_logicalExtent.lo.x=m_logicalExtent.lo.y=m_logicalExtent.hi.x=m_logicalExtent.hi.y=0;
+	m_mapStrideY = 0;
+	m_searchCheckGen.clear();
+	m_searchCheckFlags.clear();
+	std::memset(m_unitCheckCache, 0, sizeof(m_unitCheckCache));
+	m_currentSearchGen = 0u;
+	m_searchCheckCacheActive = false;
+	m_cachedSearchObj = nullptr;
+	m_cachedSearchObjId = INVALID_ID;
+	m_cachedSearchIgnoreId = INVALID_ID;
+	m_cachedSearchObjIsInfantry = false;
+	m_cachedSearchRadius = 0;
+	m_cachedSearchCenterInCell = true;
 	m_openList.reset();
 	m_closedList.reset();
 
@@ -4070,6 +215,9 @@ void Pathfinder::reset()
 	m_isTunneling = false;
 
 	m_moveAlliesDepth = 0;
+#if !RETAIL_COMPATIBLE_PATHFINDING
+	std::fill(m_moveAlliesObjects, m_moveAlliesObjects + ARRAY_SIZE(m_moveAlliesObjects), INVALID_ID);
+#endif
 
 	// pathfind grid cells have not been classified yet
 	m_isMapReady = false;
@@ -4110,8 +258,10 @@ void Pathfinder::reset()
 	s_forceCleanCells = false;
 #endif
 
-#if RTS_ZEROHOUR && RETAIL_COMPATIBLE_CRC
+#if RTS_ZEROHOUR && RETAIL_COMPATIBLE_PATHFINDING
 	m_classifyFenceZeroInit = false;
+	m_tightenPathInitMode = TightenPathInitMode_None;
+	m_tightenPathCoords.zero();
 #endif
 }
 
@@ -4249,7 +399,7 @@ void Pathfinder::classifyFence( Object *obj, Bool insert )
 	cellBounds.lo.x = REAL_TO_INT_FLOOR((pos->x + 0.5f)/PATHFIND_CELL_SIZE_F);
 	cellBounds.lo.y = REAL_TO_INT_FLOOR((pos->y + 0.5f)/PATHFIND_CELL_SIZE_F);
 	// TheSuperHackers @fix Mauller 16/06/2025 Fixes uninitialized variables.
-#if RETAIL_COMPATIBLE_CRC
+#if RETAIL_COMPATIBLE_PATHFINDING
 	//CRCDEBUG_LOG(("Pathfinder::classifyFence - (%d,%d)", cellBounds.hi.x, cellBounds.hi.y));
 
 	// For retail the values on the stack are often either 0 or larger than the map size.
@@ -4592,21 +742,7 @@ void Pathfinder::internal_classifyObjectFootprint( Object *obj, Bool insert )
 
 	Int i, j;
 
-	if (cellBounds.lo.x < m_extent.lo.x) {
-		cellBounds.lo.x = m_extent.lo.x;
-	}
-	if (cellBounds.lo.y < m_extent.lo.y) {
-		cellBounds.lo.y = m_extent.lo.y;
-	}
-	if (cellBounds.lo.y < m_extent.lo.y) {
-		cellBounds.lo.y = m_extent.lo.y;
-	}
-	if (cellBounds.hi.x > m_extent.hi.x) {
-		cellBounds.hi.x = m_extent.hi.x;
-	}
-	if (cellBounds.hi.y > m_extent.hi.y) {
-		cellBounds.hi.y = m_extent.hi.y;
-	}
+	cellBounds.intersectWith(m_extent);
 
 	if (!insert) {
 		for( j=cellBounds.lo.y; j<=cellBounds.hi.y; j++ )
@@ -4764,12 +900,19 @@ void Pathfinder::newMap()
 		DEBUG_ASSERTCRASH(m_map == nullptr, ("Can't reallocate pathfind cells."));
  		m_zoneManager.allocateBlocks(m_extent);
 		// Allocate cells.
-		m_blockOfMapCells = MSGNEW("PathfindMapCells") PathfindCell[(bounds.hi.x+1)*(bounds.hi.y+1)];
+		const Int strideY = bounds.hi.y + 1;
+		const size_t totalCells = static_cast<size_t>(bounds.hi.x + 1) * static_cast<size_t>(strideY);
+		m_blockOfMapCells = MSGNEW("PathfindMapCells") PathfindCell[totalCells];
 		m_map = MSGNEW("PathfindMapCells") PathfindCellP[bounds.hi.x+1];
 		Int i;
 		for (i=0; i<=bounds.hi.x; i++) {
-			m_map[i] = &m_blockOfMapCells[i*(bounds.hi.y+1)];
+			m_map[i] = &m_blockOfMapCells[i*strideY];
 		}
+		m_mapStrideY = strideY;
+		m_searchCheckGen.assign(totalCells, 0u);
+		m_searchCheckFlags.assign(totalCells, 0u);
+		m_currentSearchGen = 0u;
+		std::memset(m_unitCheckCache, 0, sizeof(m_unitCheckCache));
 		for (i=0; i<LAYER_LAST; i++) {
 			if (!m_layers[i].isUnused()) {
 				m_layers[i].allocateCells(&m_extent);
@@ -4899,8 +1042,9 @@ void Pathfinder::debugShowSearch(  Bool pathFound  )
 		addIcon(nullptr, 0, 0, color);	 // erase.
 	}
 
-	for( s = m_openList.getHead(); s; s=s->getNextOpen() )
+	for( size_t i = 0; i < m_openList.size(); ++i )
 	{
+		s = m_openList.at(i);
 		// create objects to show path - they decay
 		RGBColor color;
 		color.red = color.green = 0;
@@ -5155,6 +1299,37 @@ Bool Pathfinder::checkDestination(const Object *obj, Int cellX, Int cellY, Pathf
  * Returns false if there are other units already there.
  * Assumes your locomotor already said you can go there.
  */
+// GeneralsX @performance Mr. Meeseeks 26/12/2026 Wave 7.2 per-search generation-stamped checkForMovement & unit caches
+Bool Pathfinder::beginSearchCheckCache(const Object *obj, Int radius, Bool centerInCell)
+{
+	if (m_searchCheckCacheActive || !obj || m_mapStrideY <= 0 || m_searchCheckGen.empty())
+	{
+		return false;
+	}
+	++m_currentSearchGen;
+	if (m_currentSearchGen == 0u)
+	{
+		std::fill(m_searchCheckGen.begin(), m_searchCheckGen.end(), 0u);
+		std::memset(m_unitCheckCache, 0, sizeof(m_unitCheckCache));
+		m_currentSearchGen = 1u;
+	}
+	m_cachedSearchObj = obj;
+	m_cachedSearchObjId = obj->getID();
+	const AIUpdateInterface *ai = obj->getAIUpdateInterface();
+	m_cachedSearchIgnoreId = ai ? ai->getIgnoredObstacleID() : INVALID_ID;
+	m_cachedSearchObjIsInfantry = obj->isKindOf(KINDOF_INFANTRY);
+	m_cachedSearchRadius = radius;
+	m_cachedSearchCenterInCell = centerInCell;
+	m_searchCheckCacheActive = true;
+	return true;
+}
+
+void Pathfinder::endSearchCheckCache()
+{
+	m_searchCheckCacheActive = false;
+	m_cachedSearchObj = nullptr;
+}
+
 Bool Pathfinder::checkForMovement(const Object *obj, TCheckMovementInfo &info)
 {
 	info.allyFixedCount = 0;
@@ -5162,28 +1337,65 @@ Bool Pathfinder::checkForMovement(const Object *obj, TCheckMovementInfo &info)
 	info.allyGoal = false;
 	info.enemyFixed = false;
 
-	const Int		maxAlly = 5;
-	ObjectID		allies[maxAlly];
-	Int					numAlly = 0;
-
 	if (!obj) {
 		return true; // not object can move there.
 	}
 
-	ObjectID ignoreId = INVALID_ID;
-	if (obj->getAIUpdateInterface()) {
-		ignoreId =  obj->getAIUpdateInterface()->getIgnoredObstacleID();
+	const Bool cacheEligible = m_searchCheckCacheActive
+		&& !info.considerTransient
+		&& info.layer == LAYER_GROUND
+		&& obj == m_cachedSearchObj
+		&& info.radius == m_cachedSearchRadius
+		&& info.centerInCell == m_cachedSearchCenterInCell
+		&& info.cell.x >= m_extent.lo.x && info.cell.x <= m_extent.hi.x
+		&& info.cell.y >= m_extent.lo.y && info.cell.y <= m_extent.hi.y
+		&& m_mapStrideY > 0;
+
+	size_t cellCacheIdx = 0u;
+	if (cacheEligible)
+	{
+		cellCacheIdx = static_cast<size_t>(info.cell.x) * static_cast<size_t>(m_mapStrideY)
+			+ static_cast<size_t>(info.cell.y);
+		if (m_searchCheckGen[cellCacheIdx] == m_currentSearchGen)
+		{
+			const uint8_t packed = m_searchCheckFlags[cellCacheIdx];
+			info.allyMoving = (packed & 0x02u) != 0u;
+			info.allyGoal = (packed & 0x04u) != 0u;
+			info.enemyFixed = (packed & 0x08u) != 0u;
+			info.allyFixedCount = static_cast<Int>(packed >> 4);
+			return (packed & 0x01u) != 0u;
+		}
 	}
 
-	Int numCellsAbove = info.radius;
-	if (info.centerInCell) numCellsAbove++;
-	Int i, j;
-//	Bool isInfantry = obj->isKindOf(KINDOF_INFANTRY);
-	for (i=info.cell.x-info.radius; i<info.cell.x+numCellsAbove; i++) {
-		for (j=info.cell.y-info.radius; j<info.cell.y+numCellsAbove; j++) {
-			PathfindCell	*cell = getCell(info.layer,i, j);
+	const Int		maxAlly = 5;
+	ObjectID		allies[maxAlly];
+	Int					numAlly = 0;
+
+	const ObjectID objId = cacheEligible ? m_cachedSearchObjId : obj->getID();
+	const ObjectID ignoreId = cacheEligible
+		? m_cachedSearchIgnoreId
+		: (obj->getAIUpdateInterface() ? obj->getAIUpdateInterface()->getIgnoredObstacleID() : INVALID_ID);
+#ifdef INFANTRY_MOVES_THROUGH_INFANTRY
+	const Bool objIsInfantry = cacheEligible ? m_cachedSearchObjIsInfantry : obj->isKindOf(KINDOF_INFANTRY);
+#endif
+
+	const Int minI = info.cell.x - info.radius;
+	const Int minJ = info.cell.y - info.radius;
+	const Int numCellsAbove = info.radius + (info.centerInCell ? 1 : 0);
+	const Int maxI = info.cell.x + numCellsAbove;
+	const Int maxJ = info.cell.y + numCellsAbove;
+	const Bool groundInBounds = (info.layer == LAYER_GROUND)
+		&& minI >= m_extent.lo.x && (maxI - 1) <= m_extent.hi.x
+		&& minJ >= m_extent.lo.y && (maxJ - 1) <= m_extent.hi.y;
+
+	Bool result = true;
+	for (Int i = minI; i < maxI; i++) {
+		PathfindCell *colPtr = groundInBounds ? m_map[i] : nullptr;
+		for (Int j = minJ; j < maxJ; j++) {
+			PathfindCell *cell = groundInBounds ? &colPtr[j] : getCell(info.layer, i, j);
 			if (!cell) {
-				return false; // off the map, so can't move here.
+				result = false; // off the map, so can't move here.
+				goto store_and_return;
 			}
 
 			PathfindCell::CellFlags flags = cell->getFlags();
@@ -5194,20 +1406,52 @@ Bool Pathfinder::checkForMovement(const Object *obj, TCheckMovementInfo &info)
 			}
 
 			ObjectID posUnit = cell->getPosUnit();
-			if (posUnit == obj->getID()) {
+			if (posUnit == objId) {
 				continue; // we got it.
 			}
 
 			if (posUnit == ignoreId) {
-				continue; // we are ignoring this one.
+				continue; // we are ignoring it.
 			}
+
+			CachedUnitCheck *cachedUnit = nullptr;
+			auto getUnit = [&]() -> Object * {
+				if (cacheEligible) {
+					CachedUnitCheck &entry = m_unitCheckCache[static_cast<size_t>(posUnit) & kUnitCheckCacheMask];
+					if (entry.gen == m_currentSearchGen && entry.id == posUnit) {
+						cachedUnit = &entry;
+						return entry.unit;
+					}
+					Object *found = TheGameLogic->findObjectByID(posUnit);
+					entry.id = posUnit;
+					entry.gen = m_currentSearchGen;
+					entry.unit = found;
+					entry.flags = 0u;
+					entry.canCrushState = 0u;
+					cachedUnit = &entry;
+					return found;
+				}
+				return TheGameLogic->findObjectByID(posUnit);
+			};
+
+			auto isUnitAlly = [&](Object *unit) -> Bool {
+				if (cachedUnit) {
+					if ((cachedUnit->flags & 0x01u) == 0u) {
+						cachedUnit->flags |= 0x01u;
+						if (obj->getRelationship(unit) == ALLIES)
+							cachedUnit->flags |= 0x02u;
+					}
+					return (cachedUnit->flags & 0x02u) != 0u;
+				}
+				return obj->getRelationship(unit) == ALLIES;
+			};
 
 			Bool check = false;
 			Object *unit = nullptr;
 			if (flags == PathfindCell::UNIT_PRESENT_MOVING || flags == PathfindCell::UNIT_GOAL_OTHER_MOVING) {
-				unit = TheGameLogic->findObjectByID(posUnit);
+				unit = getUnit();
 				// order matters: we want to know if I consider it to be an ally, not vice versa
-				if (unit && obj->getRelationship(unit) == ALLIES) {
+				if (unit && isUnitAlly(unit)) {
 					info.allyMoving = true;
 				}
 				if (info.considerTransient) {
@@ -5216,58 +1460,113 @@ Bool Pathfinder::checkForMovement(const Object *obj, TCheckMovementInfo &info)
 			}
 			if (flags == PathfindCell::UNIT_PRESENT_FIXED) {
 				check = true;
-				unit = TheGameLogic->findObjectByID(posUnit);
-			}
-			if (check && unit!=nullptr) {
-				if (obj->getAIUpdateInterface() && obj->getAIUpdateInterface()->getIgnoredObstacleID()==unit->getID()) {
-					// Don't check if it's the ignored obstacle.
-					check = false;
-				}
+				unit = getUnit();
 			}
 			if (!check || !unit) {
 				continue;
 			}
 
 #ifdef INFANTRY_MOVES_THROUGH_INFANTRY
-			if (obj->isKindOf(KINDOF_INFANTRY) && unit->isKindOf(KINDOF_INFANTRY)) {
-				// Infantry can run through infantry.
-				continue; //
+			if (objIsInfantry) {
+				Bool unitIsInfantry;
+				if (cachedUnit) {
+					if ((cachedUnit->flags & 0x04u) == 0u) {
+						cachedUnit->flags |= 0x04u;
+						if (unit->isKindOf(KINDOF_INFANTRY))
+							cachedUnit->flags |= 0x08u;
+					}
+					unitIsInfantry = (cachedUnit->flags & 0x08u) != 0u;
+				} else {
+					unitIsInfantry = unit->isKindOf(KINDOF_INFANTRY);
+				}
+				if (unitIsInfantry) {
+					// Infantry can run through infantry.
+					continue;
+				}
 			}
 #endif
 			// See if it is an ally.
 			// order matters: we want to know if I consider it to be an ally, not vice versa
-			if (obj->getRelationship(unit) == ALLIES) {
-				if (!unit->getAIUpdateInterface()) {
-					return false; // can't path through not-idle units.
+			if (isUnitAlly(unit)) {
+				Bool hasAI;
+#if RTS_GENERALS && RETAIL_COMPATIBLE_PATHFINDING
+				Bool isIdle = false;
+#endif
+				if (cachedUnit) {
+					if ((cachedUnit->flags & 0x10u) == 0u) {
+						cachedUnit->flags |= 0x10u;
+						const AIUpdateInterface *unitAI = unit->getAIUpdateInterface();
+						if (unitAI) {
+							cachedUnit->flags |= 0x20u;
+#if RTS_GENERALS && RETAIL_COMPATIBLE_PATHFINDING
+							if (unitAI->isIdle())
+								cachedUnit->flags |= 0x40u;
+#endif
+						}
+					}
+					hasAI = (cachedUnit->flags & 0x20u) != 0u;
+#if RTS_GENERALS && RETAIL_COMPATIBLE_PATHFINDING
+					isIdle = (cachedUnit->flags & 0x40u) != 0u;
+#endif
+				} else {
+					const AIUpdateInterface *unitAI = unit->getAIUpdateInterface();
+					hasAI = (unitAI != nullptr);
+#if RTS_GENERALS && RETAIL_COMPATIBLE_PATHFINDING
+					isIdle = hasAI && unitAI->isIdle();
+#endif
+				}
+				if (!hasAI) {
+					result = false; // can't path through not-idle units.
+					goto store_and_return;
 				}
 #if RTS_GENERALS && RETAIL_COMPATIBLE_PATHFINDING
-				if (!unit->getAIUpdateInterface()->isIdle()) {
-					return false; // can't path through not-idle units.
+				if (!isIdle) {
+					result = false; // can't path through not-idle units.
+					goto store_and_return;
 				}
 #endif
 				Bool found = false;
-				Int k;
-				for (k=0; k<numAlly; k++) {
-					if (allies[k] == unit->getID()) {
+				for (Int k = 0; k < numAlly; k++) {
+					if (allies[k] == posUnit) {
 						found = true;
 					}
 				}
 				if (!found) {
 					info.allyFixedCount++;
 					if (numAlly < maxAlly) {
-						allies[numAlly] = unit->getID();
+						allies[numAlly] = posUnit;
 						numAlly++;
 					}
 				}
 			} else {
-				Bool canCrush = obj->canCrushOrSquish( unit, TEST_CRUSH_OR_SQUISH );
+				Bool canCrush;
+				if (cachedUnit) {
+					if (cachedUnit->canCrushState == 0u) {
+						cachedUnit->canCrushState = obj->canCrushOrSquish(unit, TEST_CRUSH_OR_SQUISH) ? 2u : 1u;
+					}
+					canCrush = (cachedUnit->canCrushState == 2u);
+				} else {
+					canCrush = obj->canCrushOrSquish(unit, TEST_CRUSH_OR_SQUISH);
+				}
 				if (!canCrush) {
 					info.enemyFixed = true;
 				}
 			}
 		}
 	}
-	return true;
+
+store_and_return:
+	if (cacheEligible && info.allyFixedCount <= 14)
+	{
+		const uint8_t packed = (result ? 0x01u : 0x00u)
+			| (info.allyMoving ? 0x02u : 0x00u)
+			| (info.allyGoal ? 0x04u : 0x00u)
+			| (info.enemyFixed ? 0x08u : 0x00u)
+			| static_cast<uint8_t>(info.allyFixedCount << 4);
+		m_searchCheckFlags[cellCacheIdx] = packed;
+		m_searchCheckGen[cellCacheIdx] = m_currentSearchGen;
+	}
+	return result;
 }
 
 /**
@@ -5391,19 +1690,26 @@ Bool Pathfinder::checkForAdjust(Object *obj, const LocomotorSet& locomotorSet, B
 	}
 	if (checkDestination(obj, cellX, cellY, layer, iRadius, center)) {
 		adjustCoordToCell(cellX, cellY,  center, adjustDest, cellP->getLayer());
-		Bool pathExists;
 		Bool adjustedPathExists;
 		if (obj->isKindOf(KINDOF_AIRCRAFT)) {
-			pathExists = true;
 			adjustedPathExists = true;
 		}	else {
-			pathExists = clientSafeQuickDoesPathExist( locomotorSet, obj->getPosition(), dest);
-			adjustedPathExists = clientSafeQuickDoesPathExist( locomotorSet, obj->getPosition(), &adjustDest);
-			if (!pathExists) {
-				if (clientSafeQuickDoesPathExist( locomotorSet, dest, &adjustDest))	{
- 					adjustedPathExists = true;
-				}
+#if RTS_ZEROHOUR && RETAIL_COMPATIBLE_PATHFINDING
+			// TheSuperHackers @info Caball009 11/11/2026 Set the mode before and after the calls to
+			// Pathfinder::clientSafeQuickDoesPathExist, so that m_tightenPathCoords can be updated appropriately.
+			m_tightenPathInitMode = groupDest ? TightenPathInitMode_BridgeHeight : TightenPathInitMode_None;
+#endif
+
+			Bool pathExists = clientSafeQuickDoesPathExist( locomotorSet, obj->getPosition(), dest);
+			if (!pathExists && clientSafeQuickDoesPathExist( locomotorSet, dest, &adjustDest)) {
+				adjustedPathExists = true;
+			} else {
+				adjustedPathExists = clientSafeQuickDoesPathExist( locomotorSet, obj->getPosition(), &adjustDest);
 			}
+
+#if RTS_ZEROHOUR && RETAIL_COMPATIBLE_PATHFINDING
+			m_tightenPathInitMode = TightenPathInitMode_None;
+#endif
 		}
 		if ( adjustedPathExists	) {
 			if (groupDest) {
@@ -5460,8 +1766,8 @@ Bool Pathfinder::adjustToLandingDestination(Object *obj, Coord3D *dest)
 	TheTerrainLogic->getMaximumPathfindExtent(&extent);
 	// If the object is off the map & the goal is off the map, it is a scripted setup, so just
 	// go to the dest.
-	if (!extent.isInRegionNoZ(dest)) {
-		if (!extent.isInRegionNoZ(obj->getPosition())) {
+	if (!extent.containsWithin(dest->asCoord2D())) {
+		if (!extent.containsWithin(obj->getPosition()->asCoord2D())) {
 			return true;
 		}
 	}
@@ -5538,59 +1844,75 @@ Bool Pathfinder::adjustDestination(Object *obj, const LocomotorSet& locomotorSet
 	Bool center;
 	getRadiusAndCenter(obj, iRadius, center);
 	ICoord2D cell;
-	Coord3D adjustDest = *dest;
+	Coord3D cellDest = *dest;
 	if (!center) {
-		adjustDest.x += PATHFIND_CELL_SIZE_F/2;
-		adjustDest.y += PATHFIND_CELL_SIZE_F/2;
+		cellDest.x += PATHFIND_CELL_SIZE_F/2;
+		cellDest.y += PATHFIND_CELL_SIZE_F/2;
 	}
-	worldToCell( &adjustDest, &cell );
+	worldToCell( &cellDest, &cell );
 	PathfindLayerEnum layer = TheTerrainLogic->getLayerForDestination(dest);
 	if (groupDest) {
 		layer = TheTerrainLogic->getLayerForDestination(groupDest);
 	}
 
-	Int limit = MAX_ADJUSTMENT_CELL_COUNT;
-	Int i, j;
-	i = cell.x;
-	j = cell.y;
-	if (checkForAdjust(obj, locomotorSet, isHuman, i,j, layer, iRadius, center, dest, groupDest)) {
+#if RTS_ZEROHOUR && RETAIL_COMPATIBLE_PATHFINDING
+	m_tightenPathCoords.zero();
+#endif
+
+	Int i = cell.x;
+	Int j = cell.y;
+	// Check the center cell
+#if RETAIL_COMPATIBLE_PATHFINDING
+	if (checkForAdjust(obj, locomotorSet, isHuman, i, j, layer, iRadius, center, dest, groupDest)) {
 		return true;
 	}
-
-	Int delta=1;
-	Int count;
-	while (limit>0) {
-		for (count = delta; count>0; count--) {
-			i++;
-			limit--;
-			if (checkForAdjust(obj, locomotorSet, isHuman, i,j, layer, iRadius, center, dest, groupDest)) {
-				return true;
-			}
+#else
+	Coord3D adjustDest = *dest;
+	if (checkForAdjust(obj, locomotorSet, isHuman, i, j, layer, iRadius, center, &adjustDest, groupDest)) {
+		// TheSuperHackers @bugfix stephanmeesters 15/06/2026 Destination adjustment always snaps to the nearest grid cell
+		// even when no adjustment is necessary because there are no obstructions. For single units this adjustment
+		// can be skipped in order to provide more accurate movement, which is especially noticeable for chinooks.
+		const Bool singleUnit = obj && obj->getGroup() && obj->getGroup()->getCount() == 1;
+		const Bool useExactDestination = isHuman && singleUnit;
+		if (!useExactDestination) {
+			*dest = adjustDest;
 		}
-		for (count = delta; count>0; count--) {
-			j++;
-			limit--;
-			if (checkForAdjust(obj, locomotorSet, isHuman, i,j, layer, iRadius, center, dest, groupDest)) {
-				return true;
-			}
-		}
-		delta++;
-		for (count = delta; count>0; count--) {
-			i--;
-			limit--;
-			if (checkForAdjust(obj, locomotorSet, isHuman, i,j, layer, iRadius, center, dest, groupDest)) {
-				return true;
-			}
-		}
-		for (count = delta; count>0; count--) {
-			j--;
-			limit--;
-			if (checkForAdjust(obj, locomotorSet, isHuman, i,j, layer, iRadius, center, dest, groupDest)) {
-				return true;
-			}
-		}
-		delta++;
+		return true;
 	}
+#endif
+
+	// TheSuperHackers @info Expanding counter-clockwise spiral search around center cell C. Each full lap walks right->up->left->down.
+	// After every pair of directions (right+up, then left+down) length of the segment grows by 1.
+	//
+	//    <------  12
+	//    4  3  2  11
+	//    5  C  1  10
+	//    6  7  8  9
+	//
+	Int limit = MAX_ADJUSTMENT_CELL_COUNT;
+	Int segmentLength = 1;
+	const ICoord2D directions[4] = {
+		{1, 0},
+		{0, 1},
+		{-1, 0},
+		{0, -1}
+	};
+	while (limit>0) {
+		for (Int dir = 0; dir < 4; dir++) {
+			for (Int count = segmentLength; count>0; count--) {
+				i+=directions[dir].x;
+				j+=directions[dir].y;
+				limit--;
+				if (checkForAdjust(obj, locomotorSet, isHuman, i, j, layer, iRadius, center, dest, groupDest)) {
+					return true;
+				}
+			}
+			if (dir & 1) {
+				segmentLength++;
+			}
+		}
+	}
+
 	if (groupDest) {
 		// Didn't work, so just do simple adjust.
 		return(adjustDestination(obj, locomotorSet, dest, nullptr));
@@ -5890,7 +2212,7 @@ void Pathfinder::doDebugIcons() {
 				color.red = color.green = color.blue = 0;
 				Bool empty = true;
 
-				const PathfindCell *cell = TheAI->pathfinder()->getCell( LAYER_GROUND, i, j );
+				const PathfindCell *cell = getCell( LAYER_GROUND, i, j );
 				if (cell)
 				{
 					switch (cell->getType())
@@ -6032,7 +2354,7 @@ Path *Pathfinder::getAircraftPath( const Object *obj, const Coord3D *to )
 	}
 	thePath->markOptimized();
 	if (TheGlobalData->m_debugAI==AI_DEBUG_PATHS) {
-		TheAI->pathfinder()->setDebugPath(thePath);
+		setDebugPath(thePath);
 	}
 
 	return thePath;
@@ -6161,10 +2483,10 @@ bool Pathfinder::checkCellOutsideExtents(ICoord2D& cell) {
 
 struct ExamineCellsStruct
 {
-	Pathfinder					*thePathfinder;
 	const LocomotorSet	*theLoco;
 	Bool								centerInCell;
 	Bool								isHuman;
+	Bool								isCrusher;
 	Int									radius;
 	const Object				*obj;
 	PathfindCell				*goalCell;
@@ -6173,13 +2495,12 @@ struct ExamineCellsStruct
 /*static*/ Int Pathfinder::examineCellsCallback(Pathfinder* pathfinder, PathfindCell* from, PathfindCell* to, Int to_x, Int to_y, void* userData)
 {
 	ExamineCellsStruct* d = (ExamineCellsStruct*)userData;
-	Bool isCrusher = d->obj ? d->obj->getCrusherLevel() > 0 : false;
-	if (d->thePathfinder->m_isTunneling) return 1; // abort.
+	DEBUG_ASSERTCRASH(!pathfinder->m_isTunneling, ("Line-of-sight expansion must not run while tunneling."));
 	if (from && to) {
-			if (!d->thePathfinder->validMovementPosition( isCrusher, d->theLoco->getValidSurfaces(), to, from )) {
+			if (!pathfinder->validMovementPosition( d->isCrusher, d->theLoco->getValidSurfaces(), to, from )) {
 				return 1;
 			}
-			if ( (to->getLayer() == LAYER_GROUND) && !d->thePathfinder->m_zoneManager.isPassable(to_x, to_y) ) {
+			if ( (to->getLayer() == LAYER_GROUND) && !pathfinder->m_zoneManager.isPassable(to_x, to_y) ) {
 				return 1;
 			}
 
@@ -6188,10 +2509,13 @@ struct ExamineCellsStruct
 			}
 			if (d->isHuman) {
 				// check if new cell is in logical map.	(computer can move off logical map)
-				if (to_x < d->thePathfinder->m_logicalExtent.lo.x) return 1; // abort
-				if (to_y < d->thePathfinder->m_logicalExtent.lo.y) return 1; // abort
-				if (to_x > d->thePathfinder->m_logicalExtent.hi.x) return 1; // abort
-				if (to_y > d->thePathfinder->m_logicalExtent.hi.y) return 1; // abort
+				if (to_x < pathfinder->m_logicalExtent.lo.x) return 1; // abort
+				if (to_y < pathfinder->m_logicalExtent.lo.y) return 1; // abort
+				if (to_x > pathfinder->m_logicalExtent.hi.x) return 1; // abort
+				if (to_y > pathfinder->m_logicalExtent.hi.y) return 1; // abort
+			}
+			if (to->getType() == PathfindCell::CELL_CLIFF ) {
+				return 1;
 			}
 			TCheckMovementInfo info;
 			info.cell.x = to_x;
@@ -6201,7 +2525,7 @@ struct ExamineCellsStruct
 			info.radius = d->radius;
 			info.considerTransient = false;
 			info.acceptableSurfaces = d->theLoco->getValidSurfaces();
-			if (!d->thePathfinder->checkForMovement(d->obj, info)) {
+			if (!pathfinder->checkForMovement(d->obj, info)) {
 				return 1; //abort.
 			}
 
@@ -6213,11 +2537,6 @@ struct ExamineCellsStruct
 				return 1; //abort.
 			}
 
-			UnsignedInt newCostSoFar = from->getCostSoFar() + 0.5f*COST_ORTHOGONAL;
-			if (to->getType() == PathfindCell::CELL_CLIFF ) {
-				return 1;
-			}
-
 			ICoord2D newCellCoord;
 			newCellCoord.x = to_x;
 			newCellCoord.y = to_y;
@@ -6227,9 +2546,8 @@ struct ExamineCellsStruct
  				return 1;
 			}
 			to->setBlockedByAlly(false);
-			Int costRemaining = 0;
-			costRemaining = to->costToGoal( d->goalCell );
 
+			UnsignedInt newCostSoFar = from->getCostSoFar() + (COST_ORTHOGONAL / 2);
 			// check if this neighbor cell is already on the open (waiting to be tried)
 			// or closed (already tried) lists
 			if ( to->hasInfo() && (to->getOpen() || to->getClosed()) )
@@ -6243,18 +2561,19 @@ struct ExamineCellsStruct
 			to->setCostSoFar(newCostSoFar);
 			// keep track of path we're building - point back to cell we moved here from
 			to->setParentCell(from) ;
+			const UnsignedInt costRemaining = to->costToGoal(d->goalCell);
 			to->setTotalCost(to->getCostSoFar() + costRemaining) ;
 
 			// if to was on closed list, remove it from the list
 			if (to->getClosed())
-				to->removeFromClosedList( d->thePathfinder->m_closedList );
+				to->removeFromClosedList( pathfinder->m_closedList );
 
 			// if the to was already on the open list, remove it so it can be re-inserted in order
 			if (to->getOpen())
-				to->removeFromOpenList( d->thePathfinder->m_openList );
+				to->removeFromOpenList( pathfinder->m_openList );
 
 			// insert to in open list such that open list is sorted, smallest total path cost first
-			to->putOnSortedOpenList( d->thePathfinder->m_openList );
+			to->putOnSortedOpenList( pathfinder->m_openList );
 	}
 
 	return 0;	// keep going
@@ -6272,12 +2591,12 @@ Int Pathfinder::examineNeighboringCells(PathfindCell *parentCell, PathfindCell *
 		Bool isCrusher = obj ? obj->getCrusherLevel() > 0 : false;
 		if (attackDistance==NO_ATTACK && !m_isTunneling && !locomotorSet.isDownhillOnly() && goalCell) {
 			ExamineCellsStruct info;
-			info.thePathfinder = this;
 			info.theLoco = &locomotorSet;
 			info.centerInCell = centerInCell;
 			info.radius = radius;
 			info.obj = obj;
 			info.isHuman = isHuman;
+			info.isCrusher = isCrusher;
 			info.goalCell = goalCell;
 			ICoord2D start, end;
 			start.x = parentCell->getXIndex();
@@ -6291,8 +2610,14 @@ Int Pathfinder::examineNeighboringCells(PathfindCell *parentCell, PathfindCell *
 		// expand search to neighboring orthogonal cells
 		static ICoord2D delta[] =
 		{
-			{ 1, 0 }, { 0, 1 }, { -1, 0 }, { 0, -1 },
-			{ 1, 1 }, { -1, 1 }, { -1, -1 }, { 1, -1 }
+			{ 1, 0 },
+			{ 0, 1 },
+			{ -1, 0 },
+			{ 0, -1 },
+			{ 1, 1 },
+			{ -1, 1 },
+			{ -1, -1 },
+			{ 1, -1 }
 		};
 		const Int numNeighbors = 8;
 		const Int firstDiagonal = 4;
@@ -6303,9 +2628,24 @@ Int Pathfinder::examineNeighboringCells(PathfindCell *parentCell, PathfindCell *
 
 		UnsignedInt newCostSoFar = 0;
 
+		Coord3D fromPos;
+		fromPos.x = parentCell->getXIndex() * PATHFIND_CELL_SIZE_F ;
+		fromPos.y = parentCell->getYIndex() * PATHFIND_CELL_SIZE_F ;
+		// TheSuperHackers @performance Mauller 21/11/2026 Sample the parent height only when needed for downhill or cliff checks, and reuse it.
+		Bool fromHeightValid = false;
+
 		for( int i=0; i<numNeighbors; i++ )
 		{
 			neighborFlags[i] = false;
+
+			// TheSuperHackers @performance Mauller/Caball009 21/11/2026 Reject blocked diagonal steps before looking up the neighboring cell.
+			if (i>=firstDiagonal) {
+				// make sure one of the adjacent sides is open.
+				if (!neighborFlags[adjacent[i-4]] && !neighborFlags[adjacent[i-3]]) {
+					continue;
+				}
+			}
+
 			// determine neighbor cell to try
 			newCellCoord.x = parentCell->getXIndex() + delta[i].x;
 			newCellCoord.y = parentCell->getYIndex() + delta[i].y;
@@ -6317,11 +2657,6 @@ Int Pathfinder::examineNeighboringCells(PathfindCell *parentCell, PathfindCell *
 			if (!newCell)
 				continue;
 
-			Bool notZonePassable = false;
-			if ((newCell->getLayer()==LAYER_GROUND) && !m_zoneManager.isPassable(newCellCoord.x, newCellCoord.y)) {
-				notZonePassable = true;
-			}
-
 			// check if new cell is in logical map.	(computer can move off logical map)
 			if (isHuman && checkCellOutsideExtents(newCellCoord))
 				continue;
@@ -6331,21 +2666,13 @@ Int Pathfinder::examineNeighboringCells(PathfindCell *parentCell, PathfindCell *
 			if ( newCell->hasInfo() && (newCell->getOpen() || newCell->getClosed()) )
 				continue;
 
-			if (i>=firstDiagonal) {
-				// make sure one of the adjacent sides is open.
-				if (!neighborFlags[adjacent[i-4]] && !neighborFlags[adjacent[i-3]]) {
-					continue;
-				}
-			}
-
 			// do the gravity check here
 			if ( locomotorSet.isDownhillOnly() )
 			{
-				Coord3D fromPos;
-				fromPos.x = parentCell->getXIndex() * PATHFIND_CELL_SIZE_F ;
-				fromPos.y = parentCell->getYIndex() * PATHFIND_CELL_SIZE_F ;
-				fromPos.z = TheTerrainLogic->getGroundHeight(fromPos.x , fromPos.y);
-
+				if (!fromHeightValid) {
+					fromPos.z = TheTerrainLogic->getGroundHeight(fromPos.x, fromPos.y);
+					fromHeightValid = true;
+				}
 				Coord3D toPos;
 				toPos.x = newCellCoord.x * PATHFIND_CELL_SIZE_F ;
 				toPos.y = newCellCoord.y * PATHFIND_CELL_SIZE_F ;
@@ -6411,17 +2738,16 @@ Int Pathfinder::examineNeighboringCells(PathfindCell *parentCell, PathfindCell *
 			}
 
 			if (newCell->getType() == PathfindCell::CELL_CLIFF && !newCell->getPinched() ) {
-				Coord3D fromPos;
-				fromPos.x = parentCell->getXIndex() * PATHFIND_CELL_SIZE_F ;
-				fromPos.y = parentCell->getYIndex() * PATHFIND_CELL_SIZE_F ;
-				fromPos.z = TheTerrainLogic->getGroundHeight(fromPos.x , fromPos.y);
-
+				if (!fromHeightValid) {
+					fromPos.z = TheTerrainLogic->getGroundHeight(fromPos.x, fromPos.y);
+					fromHeightValid = true;
+				}
 				Coord3D toPos;
 				toPos.x = newCellCoord.x * PATHFIND_CELL_SIZE_F ;
 				toPos.y = newCellCoord.y * PATHFIND_CELL_SIZE_F ;
 				toPos.z = TheTerrainLogic->getGroundHeight(toPos.x , toPos.y);
 
-				if ( fabs(fromPos.z - toPos.z)<PATHFIND_CELL_SIZE_F) {
+				if ( WWMath::Fabs(fromPos.z - toPos.z)<PATHFIND_CELL_SIZE_F) {
 					newCostSoFar += 7*COST_DIAGONAL;
 				}
 			} else if (newCell->getPinched()) {
@@ -6446,7 +2772,7 @@ Int Pathfinder::examineNeighboringCells(PathfindCell *parentCell, PathfindCell *
 				}	else {
 					dx = newCellCoord.x - goalCell->getXIndex();
 					dy = newCellCoord.y - goalCell->getYIndex();
-					costRemaining = COST_ORTHOGONAL*sqrt(dx*dx + dy*dy);
+					costRemaining = COST_ORTHOGONAL*WWMath::Sqrt((float)(dx*dx + dy*dy));
 					costRemaining -= attackDistance/2;
 					if (costRemaining<0)
 						costRemaining=0;
@@ -6461,7 +2787,8 @@ Int Pathfinder::examineNeighboringCells(PathfindCell *parentCell, PathfindCell *
 				}
 			}
 
-			if (notZonePassable) {
+			// TheSuperHackers @performance Mauller 21/11/2026 Defer the corridor lookup until the neighbor reaches path-cost calculation.
+			if (newCell->getLayer() == LAYER_GROUND && !m_zoneManager.isPassable(newCellCoord.x, newCellCoord.y)) {
 				newCostSoFar += 100*COST_ORTHOGONAL;
 			}
 
@@ -6535,6 +2862,10 @@ Path *Pathfinder::findPath( Object *obj, const LocomotorSet& locomotorSet, const
 Path *Pathfinder::internalFindPath( Object *obj, const LocomotorSet& locomotorSet, const Coord3D *from,
 													 const Coord3D *rawTo)
 {
+	// GeneralsX @performance Mr. Meeseeks 26/12/2026 Wave 7 pathfinding timer
+	GeneralsX::Diagnostics::PerfStats::incPathfindCall();
+	GeneralsX::Diagnostics::PerfStats::ScopedNsTimer perfTimer(&GeneralsX::Diagnostics::PerfStats::addPathfindNs);
+
 	//CRCDEBUG_LOG(("Pathfinder::findPath()"));
 #ifdef INTENSE_DEBUG
 	DEBUG_LOG(("internal find path..."));
@@ -6690,6 +3021,7 @@ Path *Pathfinder::internalFindPath( Object *obj, const LocomotorSet& locomotorSe
 	// Continue search until "open" list is empty, or
 	// until goal is found.
 	//
+	ScopedSearchCache searchCache(this, obj, radius, centerInCell);
 	while( !m_openList.empty() )
 	{
 		// take head cell off of open list - it has lowest estimated total path cost
@@ -6770,7 +3102,7 @@ Path *Pathfinder::internalFindPath( Object *obj, const LocomotorSet& locomotorSe
 		dx = from->x - to->x;
 		dy = from->y - to->y;
 
-		Int count = sqrt(dx*dx+dy*dy)/(PATHFIND_CELL_SIZE_F/2);
+		Int count = WWMath::Sqrt(dx*dx+dy*dy)/(PATHFIND_CELL_SIZE_F/2);
 		if (count<2) count = 2;
 		Int i;
 		color.green = 0;
@@ -6955,11 +3287,11 @@ Path *Pathfinder::buildHierarchicalPath( const Coord3D *fromPos, PathfindCell *g
 	// This allows the unit to get around friendly units that may be near it.
 	Coord3D pos = *path->getFirstNode()->getPosition();
 	Coord3D minPos = pos;
-	minPos.x -= static_cast<float>(PathfindZoneManager::ZONE_BLOCK_SIZE)*PATHFIND_CELL_SIZE_F;
-	minPos.y -= static_cast<float>(PathfindZoneManager::ZONE_BLOCK_SIZE)*PATHFIND_CELL_SIZE_F;
+	minPos.x -= PathfindZoneManager::ZONE_BLOCK_SIZE*PATHFIND_CELL_SIZE_F;
+	minPos.y -= PathfindZoneManager::ZONE_BLOCK_SIZE*PATHFIND_CELL_SIZE_F;
 	Coord3D maxPos = pos;
-	maxPos.x += static_cast<float>(PathfindZoneManager::ZONE_BLOCK_SIZE)*PATHFIND_CELL_SIZE_F;
-	maxPos.y += static_cast<float>(PathfindZoneManager::ZONE_BLOCK_SIZE)*PATHFIND_CELL_SIZE_F;
+	maxPos.x += PathfindZoneManager::ZONE_BLOCK_SIZE*PATHFIND_CELL_SIZE_F;
+	maxPos.y += PathfindZoneManager::ZONE_BLOCK_SIZE*PATHFIND_CELL_SIZE_F;
 	ICoord2D cellNdxMin, cellNdxMax;
 	worldToCell(&minPos, &cellNdxMin);
 	worldToCell(&maxPos, &cellNdxMax);
@@ -7003,7 +3335,6 @@ Path *Pathfinder::buildHierarchicalPath( const Coord3D *fromPos, PathfindCell *g
 
 struct MADStruct
 {
-	Pathfinder					*thePathfinder;
 	Object							*obj;
 	ObjectID						ignoreID;
 };
@@ -7048,7 +3379,6 @@ void Pathfinder::moveAlliesAwayFromDestination(Object *obj,const Coord3D& destin
 	MADStruct info;
 	info.obj = obj;
 	info.ignoreID = obj->getAI()->getIgnoredObstacleID();
-	info.thePathfinder = this;
 	PathfindLayerEnum layer = obj->getLayer();
 	if (layer==LAYER_GROUND) {
 		layer = TheTerrainLogic->getLayerForDestination(&destination);
@@ -7060,7 +3390,6 @@ void Pathfinder::moveAlliesAwayFromDestination(Object *obj,const Coord3D& destin
 
 struct GroundCellsStruct
 {
-	Pathfinder					*thePathfinder;
 	Bool								centerInCell;
 	Int									pathDiameter;
 	PathfindCell				*goalCell;
@@ -7079,7 +3408,7 @@ struct GroundCellsStruct
 				}
 			}
 			// See how wide the cell is.
-			Int clearDiameter = d->thePathfinder->clearCellForDiameter(d->crusher, to_x, to_y, to->getLayer(), d->pathDiameter);
+			Int clearDiameter = pathfinder->clearCellForDiameter(d->crusher, to_x, to_y, to->getLayer(), d->pathDiameter);
 			if (clearDiameter != d->pathDiameter) {
 				return 1;
 			}
@@ -7102,7 +3431,7 @@ struct GroundCellsStruct
 			to->setTotalCost(to->getCostSoFar() + costRemaining) ;
 
 			// insert to in open list such that open list is sorted, smallest total path cost first
-			to->putOnSortedOpenList( d->thePathfinder->m_openList );
+			to->putOnSortedOpenList( pathfinder->m_openList );
 	}
 
 	return 0;	// keep going
@@ -7298,7 +3627,6 @@ Path *Pathfinder::findGroundPath( const Coord3D *from,
 		checkChangeLayers(parentCell);
 
 		GroundCellsStruct info;
-		info.thePathfinder = this;
 		info.centerInCell = centerInCell;
 		info.pathDiameter = pathDiameter;
 		info.goalCell = goalCell;
@@ -7313,8 +3641,14 @@ Path *Pathfinder::findGroundPath( const Coord3D *from,
 		// expand search to neighboring orthogonal cells
 		static ICoord2D delta[] =
 		{
-			{ 1, 0 }, { 0, 1 }, { -1, 0 }, { 0, -1 },
-			{ 1, 1 }, { -1, 1 }, { -1, -1 }, { 1, -1 }
+			{ 1, 0 },
+			{ 0, 1 },
+			{ -1, 0 },
+			{ 0, -1 },
+			{ 1, 1 },
+			{ -1, 1 },
+			{ -1, -1 },
+			{ 1, -1 }
 		};
 		const Int numNeighbors = 8;
 		const Int firstDiagonal = 4;
@@ -7461,7 +3795,7 @@ Path *Pathfinder::findGroundPath( const Coord3D *from,
 		dx = from->x - to->x;
 		dy = from->y - to->y;
 
-		Int count = sqrt(dx*dx+dy*dy)/(PATHFIND_CELL_SIZE_F/2);
+		Int count = WWMath::Sqrt(dx*dx+dy*dy)/(PATHFIND_CELL_SIZE_F/2);
 		if (count<2) count = 2;
 		Int i;
 		color.green = 0;
@@ -7563,24 +3897,16 @@ void Pathfinder::processHierarchicalCell( const ICoord2D &scanCell, const ICoord
 			return;
 		}
 
-		newCell->allocateInfo(scanCell);
-#if RETAIL_COMPATIBLE_PATHFINDING
-		if (!s_useFixedPathfinding)
-		{
-			if (!newCell->getClosed() && !newCell->getOpen()) {
-				newCell->putOnClosedList(m_closedList);
-			}
-		}
-		else
+#if RTS_GENERALS && RETAIL_COMPATIBLE_PATHFINDING
+		// TheSuperHackers @bugfix Caball009 14/09/2026 Check newCell->m_info before accessing it to prevent a possible crash.
+		// The Zero Hour / non-retail compatible pathfinding code performs this check earlier in the function.
+		if (newCell->allocateInfo(scanCell) && !newCell->getOpen() && !newCell->getClosed())
 #endif
 		{
-			if (newCell->hasInfo() && !newCell->getClosed() && !newCell->getOpen()) {
-				newCell->putOnClosedList(m_closedList);
-			}
+			newCell->putOnClosedList(m_closedList);
 		}
 
-		adjNewCell->allocateInfo(adjacentCell);
-		if( adjNewCell->hasInfo() )
+		if (adjNewCell->allocateInfo(adjacentCell))
 		{
 
 			cellCount++;
@@ -7675,6 +4001,12 @@ Path *Pathfinder::internal_findHierarchicalPath( Bool isHuman, const LocomotorSu
 	PathfindLayerEnum layer = TheTerrainLogic->getLayerForDestination(from);
 	PathfindCell *parentCell = getClippedCell( layer,&clipFrom );
 	if (!parentCell) {
+#if RETAIL_COMPATIBLE_PATHFINDING
+		if (s_useFixedPathfinding)
+#endif
+		{
+			goalCell->releaseInfo();
+		}
 		return nullptr;
 	}
 
@@ -8165,7 +4497,7 @@ Path *Pathfinder::internal_findHierarchicalPath( Bool isHuman, const LocomotorSu
 		dx = from->x - to->x;
 		dy = from->y - to->y;
 
-		Int count = sqrt(dx*dx+dy*dy)/(PATHFIND_CELL_SIZE_F/2);
+		Int count = WWMath::Sqrt(dx*dx+dy*dy)/(PATHFIND_CELL_SIZE_F/2);
 		if (count<2) count = 2;
 		Int i;
 		color.green = 0;
@@ -8433,16 +4765,16 @@ struct TightenPathStruct
 		return 0; // failure
 	}
 
-#if RETAIL_COMPATIBLE_CRC
+#if RETAIL_COMPATIBLE_PATHFINDING
 	// TheSuperHackers @bugfix Caball009 27/02/2026 This was originally uninitialized.
 	// The uninitialized values that retail uses here are usually close to zero as long as foundNewDest == false, otherwise it uses the new values of newDestPos.
-	// newDestPos is zero initialized by the caller, so there is no need to check foundNewDest here.
+	// newDestPos is initialized by the caller, so there is no need to check foundNewDest here.
 	Coord3D pos = d->newDestPos;
 #else
 	Coord3D pos = d->orgDestPos;
 #endif
 
-	if (!TheAI->pathfinder()->checkForAdjust(d->obj, *d->locomotorSet, true, to_x, to_y, to->getLayer(), d->radius, d->center, &pos, nullptr))
+	if (!pathfinder->checkForAdjust(d->obj, *d->locomotorSet, true, to_x, to_y, to->getLayer(), d->radius, d->center, &pos, nullptr))
 	{
 		return 0; // failure
 	}
@@ -8459,13 +4791,27 @@ void Pathfinder::tightenPath(Object *obj, const LocomotorSet& locomotorSet, Coor
 	TightenPathStruct info;
 
 	getRadiusAndCenter(obj, info.radius, info.center);
+#if RTS_ZEROHOUR && RETAIL_COMPATIBLE_PATHFINDING
+	// TheSuperHackers @info Caball009 11/11/2026 Set the mode before and after the call to
+	// TerrainLogic::getLayerForDestination, so that m_tightenPathCoords can be updated appropriately.
+	m_tightenPathInitMode = TightenPathInitMode_CalcCoordinates;
+#endif
 	info.layer = TheTerrainLogic->getLayerForDestination(from);
+#if RTS_ZEROHOUR && RETAIL_COMPATIBLE_PATHFINDING
+	m_tightenPathInitMode = TightenPathInitMode_None;
+#endif
 	info.obj = obj;
 	info.locomotorSet = &locomotorSet;
 	info.foundNewDest = false;
 	info.orgDestPos = *to;
-#if RETAIL_COMPATIBLE_CRC
+#if RETAIL_COMPATIBLE_PATHFINDING
+#if RTS_ZEROHOUR
+	// TheSuperHackers @info Caball009 11/11/2026 m_tightenPathCoords may get updated by the
+	// call to TerrainLogic::getLayerForDestination, so this assignment has to happen afterwards.
+	info.newDestPos = m_tightenPathCoords;
+#else
 	info.newDestPos.zero();
+#endif
 #endif
 	iterateCellsAlongLine(*from, *to, info.layer, tightenPathCallback, &info);
 	if (info.foundNewDest) {
@@ -8593,8 +4939,14 @@ Int Pathfinder::checkPathCost(Object *obj, const LocomotorSet& locomotorSet, con
 		// expand search to neighboring orthogonal cells
 		static ICoord2D delta[] =
 		{
-			{ 1, 0 }, { 0, 1 }, { -1, 0 }, { 0, -1 },
-			{ 1, 1 }, { -1, 1 }, { -1, -1 }, { 1, -1 }
+			{ 1, 0 },
+			{ 0, 1 },
+			{ -1, 0 },
+			{ 0, -1 },
+			{ 1, 1 },
+			{ -1, 1 },
+			{ -1, -1 },
+			{ 1, -1 }
 		};
 		const Int numNeighbors = 8;
 		const Int firstDiagonal = 4;
@@ -8651,8 +5003,11 @@ Int Pathfinder::checkPathCost(Object *obj, const LocomotorSet& locomotorSet, con
 					cleanOpenAndClosedLists();
 					parentCell->releaseInfo();
 					goalCell->releaseInfo();
+					return MAX_COST;
 				}
+#if RETAIL_COMPATIBLE_PATHFINDING
  				return cellCount;
+#endif
 			}
 			cellCount++;
 
@@ -8795,11 +5150,7 @@ Path *Pathfinder::findClosestPath( Object *obj, const LocomotorSet& locomotorSet
 			PathfindCell *ignoreCell = getClippedCell(goalObj->getLayer(), goalObj->getPosition());
 			if ( (goalCell->getObstacleID()==ignoreCell->getObstacleID()) && (goalCell->getObstacleID() != INVALID_ID) ) {
 				Object* newObstacle = TheGameLogic->findObjectByID(goalCell->getObstacleID());
-#if RTS_GENERALS
-				if (newObstacle != nullptr && newObstacle->isKindOf(KINDOF_AIRFIELD))
-#else
 				if (newObstacle != nullptr && newObstacle->isKindOf(KINDOF_FS_AIRFIELD))
-#endif
 				{
 					m_ignoreObstacleID = goalCell->getObstacleID();
 					goalOnObstacle = true;
@@ -8893,6 +5244,7 @@ Path *Pathfinder::findClosestPath( Object *obj, const LocomotorSet& locomotorSet
 	// until goal is found.
 	//
 	Bool foundGoal = false;
+	ScopedSearchCache searchCache(this, obj, radius, centerInCell);
 	while( !m_openList.empty() )
 	{
 		Real dx;
@@ -9320,10 +5672,16 @@ Int Pathfinder::iterateCellsAlongLine( const ICoord2D &start, const ICoord2D &en
 		numpixels = delta_y;							// There are more y-values than x-values
 	}
 
+	const Bool groundLineInBounds = (layer == LAYER_GROUND)
+		&& start.x >= m_extent.lo.x && start.x <= m_extent.hi.x
+		&& start.y >= m_extent.lo.y && start.y <= m_extent.hi.y
+		&& end.x >= m_extent.lo.x && end.x <= m_extent.hi.x
+		&& end.y >= m_extent.lo.y && end.y <= m_extent.hi.y;
+
 	PathfindCell* from = nullptr;
 	for (Int curpixel = 0; curpixel <= numpixels; curpixel++)
 	{
-		PathfindCell* to = getCell( layer, x, y );
+		PathfindCell* to = groundLineInBounds ? &m_map[x][y] : getCell( layer, x, y );
 		if (to==nullptr) return 0;
 
 		Int ret = (*proc)(this, from, to, x, y, userData);
@@ -9337,7 +5695,15 @@ Int Pathfinder::iterateCellsAlongLine( const ICoord2D &start, const ICoord2D &en
 			x += xinc1;											// Change the x as appropriate
 			y += yinc1;											// Change the y as appropriate
 			from = to;
-			to = getCell( layer, x, y );
+			if (groundLineInBounds)
+			{
+				to = (x >= m_extent.lo.x && x <= m_extent.hi.x &&
+					y >= m_extent.lo.y && y <= m_extent.hi.y) ? &m_map[x][y] : nullptr;
+			}
+			else
+			{
+				to = getCell( layer, x, y );
+			}
 			if (to==nullptr) return 0;
 			Int ret = (*proc)(this, from, to, x, y, userData);
 			if (ret != 0)
@@ -9561,6 +5927,13 @@ Bool Pathfinder::isAttackViewBlockedByObstacle(const Object* attacker, const Coo
 	}
 	if (w)
 	{
+#if !RETAIL_COMPATIBLE_CRC
+		// TheSuperHackers @bugfix Stubbjax 23/08/2026 Don't consider the attack blocked if it is a contact weapon.
+		// This allows weapons such as suicide bombs to be triggered if the unit is blocked by building geometry.
+		if (w->isContactWeapon())
+			return false;
+#endif
+
 		Bool viewBlocked;
 		if (victim)
 			viewBlocked = !w->isClearGoalFiringLineOfSightTerrain(attacker, attackerPos, victim);
@@ -9694,7 +6067,10 @@ Bool Pathfinder::segmentIntersectsTallBuilding(const PathNode *curNode,
 Bool Pathfinder::circleClipsTallBuilding(	const Coord3D *from, const Coord3D *to, Real circleRadius, ObjectID ignoreBuilding, Coord3D *adjustTo)
 {
 	PartitionFilterAcceptByKindOf filterKindof(MAKE_KINDOF_MASK(KINDOF_AIRCRAFT_PATH_AROUND), KINDOFMASK_NONE);
-	PartitionFilter *filters[] = { &filterKindof, nullptr };
+	PartitionFilter *filters[] = {
+		&filterKindof,
+		nullptr
+	};
 	Object* tallBuilding = ThePartitionManager->getClosestObject(to, circleRadius, FROM_BOUNDINGSPHERE_2D, filters);
 	if (tallBuilding) {
 		Real radius = tallBuilding->getGeometryInfo().getBoundingCircleRadius() + 2*PATHFIND_CELL_SIZE_F;
@@ -9720,13 +6096,13 @@ struct LinePassableStruct
 	Bool centerInCell;
 	Bool blocked;
 	Bool allowPinched;
+	Bool isCrusher;
 };
 
 /*static*/ Int Pathfinder::linePassableCallback(Pathfinder* pathfinder, PathfindCell* from, PathfindCell* to, Int to_x, Int to_y, void* userData)
 {
 	const LinePassableStruct* d = (const LinePassableStruct*)userData;
 
-	Bool isCrusher = d->obj ? d->obj->getCrusherLevel() > 0 : false;
 	TCheckMovementInfo info;
 	info.cell.x = to_x;
 	info.cell.y = to_y;
@@ -9755,7 +6131,7 @@ struct LinePassableStruct
 		}
 	}
 
-	if (pathfinder->validMovementPosition( isCrusher, d->acceptableSurfaces, to, from ) == false)
+	if (pathfinder->validMovementPosition( d->isCrusher, d->acceptableSurfaces, to, from ) == false)
 	{
 		return 1;	// bail out
 	}
@@ -9803,6 +6179,7 @@ Bool Pathfinder::isLinePassable( const Object *obj, LocomotorSurfaceTypeMask acc
 	getRadiusAndCenter(obj, info.radius, info.centerInCell);
 	info.blocked = blocked;
 	info.allowPinched = allowPinched;
+	info.isCrusher = obj ? obj->getCrusherLevel() > 0 : false;
 
 	Int ret = iterateCellsAlongLine(startWorld, endWorld, layer, linePassableCallback, (void*)&info);
 	return ret == 0;
@@ -10268,9 +6645,12 @@ if (g_UT_startTiming) return false;
 		}
 	}
 	LatchRestore<Int> recursiveDepth(m_moveAlliesDepth, m_moveAlliesDepth+1);
-	if (m_moveAlliesDepth > 2) {
+	if (m_moveAlliesDepth > MOVE_ALLIES_MAX_DEPTH) {
 		return false;
 	}
+#if !RETAIL_COMPATIBLE_PATHFINDING
+	m_moveAlliesObjects[m_moveAlliesDepth - 1] = obj->getID();
+#endif
 
 	Bool centerInCell;
 	Int radius;
@@ -10338,6 +6718,20 @@ if (g_UT_startTiming) return false;
 				//Black Lotus exploit fix -- moving while hacking.
 				if( otherObj->testStatus( OBJECT_STATUS_IS_USING_ABILITY ) || otherObj->getAI()->isBusy() ) {
 					continue; // Packing or unpacking objects for example
+				}
+#endif
+
+#if !RETAIL_COMPATIBLE_PATHFINDING
+				// TheSuperHackers @bugfix bobtista 13/10/2026 Do not order a unit whose moveAllies call is still walking its path. The order destroys that path.
+				Bool isOuterCaller = false;
+				for (Int k = 0; k < m_moveAlliesDepth - 1; ++k) {
+					if (m_moveAlliesObjects[k] == unitId) {
+						isOuterCaller = true;
+						break;
+					}
+				}
+				if (isOuterCaller) {
+					continue;
 				}
 #endif
 
@@ -10444,6 +6838,7 @@ Path *Pathfinder::getMoveAwayFromPath(Object* obj, Object *otherObj,
 	boxHalfWidth += otherRadius*PATHFIND_CELL_SIZE_F;
 	if (otherCenter) boxHalfWidth+=PATHFIND_CELL_SIZE_F/2;
 
+	ScopedSearchCache searchCache(this, obj, radius, centerInCell);
 	while( !m_openList.empty() )
 	{
 		// take head cell off of open list - it has lowest estimated total path cost
@@ -10462,10 +6857,8 @@ Path *Pathfinder::getMoveAwayFromPath(Object* obj, Object *otherObj,
 
 		for( node = pathToAvoid->getFirstNode(); node && node->getNextOptimized(); node = node->getNextOptimized() )	{
 			Coord2D start, end;
-			start.x = node->getPosition()->x;
-			start.y = node->getPosition()->y;
-			end.x = node->getNextOptimized()->getPosition()->x;
-			end.y = node->getNextOptimized()->getPosition()->y;
+			start = node->getPosition()->asCoord2D();
+			end = node->getNextOptimized()->getPosition()->asCoord2D();
 			if (LineInRegion(&start, &end, &bounds)) {
 				overlap = true;
 				break;
@@ -10475,10 +6868,8 @@ Path *Pathfinder::getMoveAwayFromPath(Object* obj, Object *otherObj,
 		if (!overlap && pathToAvoid2) {
 			for( node = pathToAvoid2->getFirstNode(); node && node->getNextOptimized(); node = node->getNextOptimized() )	{
 				Coord2D start, end;
-				start.x = node->getPosition()->x;
-				start.y = node->getPosition()->y;
-				end.x = node->getNextOptimized()->getPosition()->x;
-				end.y = node->getNextOptimized()->getPosition()->y;
+				start = node->getPosition()->asCoord2D();
+				end = node->getNextOptimized()->getPosition()->asCoord2D();
 				if (LineInRegion(&start, &end, &bounds)) {
 					overlap = true;
 					break;
@@ -10664,15 +7055,7 @@ Path *Pathfinder::patchPath( const Object *obj, const LocomotorSet& locomotorSet
 
 	}
 	if (startNode == originalPath->getLastNode()) {
-#if RETAIL_COMPATIBLE_PATHFINDING
-		if (!s_useFixedPathfinding) {
-			cleanOpenAndClosedLists();
-		}
-		else
-#endif
-		{
-			parentCell->releaseInfo();
-		}
+		cleanOpenAndClosedLists();
 		return nullptr; // no open nodes.
 	}
 	PathfindCell *candidateGoal;
@@ -10684,11 +7067,12 @@ Path *Pathfinder::patchPath( const Object *obj, const LocomotorSet& locomotorSet
 		if (s_useFixedPathfinding)
 #endif
 		{
-			parentCell->releaseInfo();
+			cleanOpenAndClosedLists();
 		}
 		return nullptr;
 	}
 
+	ScopedSearchCache searchCache(this, obj, radius, centerInCell);
 	while( !m_openList.empty() )
 	{
 		// take head cell off of open list - it has lowest estimated total path cost
@@ -10882,10 +7266,13 @@ Path *Pathfinder::findAttackPath( const Object *obj, const LocomotorSet& locomot
 
 	// determine goal cell
 	PathfindCell *goalCell = getCell( LAYER_GROUND, victimCellNdx.x, victimCellNdx.y );
-	if (!goalCell)
-		return nullptr;
-
- 	if (!goalCell->allocateInfo(victimCellNdx)) {
+	if (!goalCell || !goalCell->allocateInfo(victimCellNdx)) {
+#if RETAIL_COMPATIBLE_PATHFINDING
+		if (s_useFixedPathfinding)
+#endif
+		{
+			parentCell->releaseInfo();
+		}
 		return nullptr;
 	}
 
@@ -10919,6 +7306,7 @@ Path *Pathfinder::findAttackPath( const Object *obj, const LocomotorSet& locomot
 		checkLOS = true;
 	}
 
+	ScopedSearchCache searchCache(this, obj, radius, centerInCell);
 	while( !m_openList.empty() )
 	{
 		// take head cell off of open list - it has lowest estimated total path cost
@@ -11047,6 +7435,10 @@ Path *Pathfinder::findAttackPath( const Object *obj, const LocomotorSet& locomot
 				Path *path = buildActualPath( obj, locomotorSet.getValidSurfaces(), obj->getPosition(), parentCell, centerInCell, false);
 #if RETAIL_COMPATIBLE_PATHFINDING
 				if (!s_useFixedPathfinding) {
+#if RTS_GENERALS
+					parentCell->releaseInfo();
+#endif
+
 					if (goalCell->hasInfo() && !goalCell->getClosed() && !goalCell->getOpen()) {
 						goalCell->releaseInfo();
 					}
@@ -11192,6 +7584,7 @@ Path *Pathfinder::findSafePath( const Object *obj, const LocomotorSet& locomotor
 
 	Real farthestDistanceSqr = 0;
 
+	ScopedSearchCache searchCache(this, obj, radius, centerInCell);
 	while( !m_openList.empty() )
 	{
 		// take head cell off of open list - it has lowest estimated total path cost
@@ -11222,7 +7615,7 @@ Path *Pathfinder::findSafePath( const Object *obj, const LocomotorSet& locomotor
 			farthestDistanceSqr = distSqr;
 			if (cellCount > MAX_CELLS) {
 #ifdef INTENSE_DEBUG
-				DEBUG_LOG(("Took intermediate path, dist %f, goal dist %f", sqrt(farthestDistanceSqr), repulsorRadius));
+				DEBUG_LOG(("Took intermediate path, dist %f, goal dist %f", WWMath::Sqrt(farthestDistanceSqr), repulsorRadius));
 #endif
 				ok = true; // Already a big search, just take this one.
 			}

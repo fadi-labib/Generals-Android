@@ -476,6 +476,8 @@ Coord3D DockUpdate::computeApproachPosition( Int positionIndex, Object *forWhom 
 	fpOptions.minRadius = 0.0f;
 	fpOptions.maxRadius = 100.0f;
 	fpOptions.sourceToPathToDest = forWhom;// This makes it find a place forWhom can get to.
+	fpOptions.ignoreKindOfMask = MAKE_KINDOF_MASK(KINDOF_MINE);
+
 	if( forWhom->isUsingAirborneLocomotor() )
 		fpOptions.ignoreObject = getObject();// Flyers can ignore us, so they can approach right over us if they want.
 
@@ -558,7 +560,10 @@ void DockUpdate::crc( Xfer *xfer )
 }
 
 // ------------------------------------------------------------------------------------------------
-/** Xfer Method */
+/** Xfer Method
+	* Version Info:
+	* 1: Initial version
+	*/
 // ------------------------------------------------------------------------------------------------
 void DockUpdate::xfer( Xfer *xfer )
 {
@@ -617,6 +622,7 @@ void DockUpdate::xfer( Xfer *xfer )
 		// Vector of Bool gets packed as bitfield internally
 		Bool unpack = m_approachPositionReached[vectorIndex];
 		xfer->xferBool( &unpack );
+		m_approachPositionReached[vectorIndex] = unpack;
 	}
 
 	// active docker
@@ -641,6 +647,12 @@ void DockUpdate::loadPostProcess()
 
 	// call base class
 	UpdateModule::loadPostProcess();
+
+	// TheSuperHackers @bugfix bobtista 30/09/2026 Restore the unsaved approach bone count.
+	if( m_positionsLoaded )
+	{
+		loadDockPositions();
+	}
 
 }
 

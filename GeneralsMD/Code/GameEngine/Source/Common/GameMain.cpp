@@ -31,6 +31,7 @@
 #include "Common/FramePacer.h"
 #include "Common/GameEngine.h"
 #include "Common/ReplaySimulation.h"
+#include "ICU/IcuLoader.h"
 
 
 /**
@@ -53,6 +54,14 @@ Int GameMain()
 	{
 		// run it
 		TheGameEngine->execute();
+		exitcode = TheGameEngine->getExitCode();
+#if defined(RTS_DEBUG)
+		if (TheGlobalData->m_saveAtFrame > 0)
+		{
+			DEBUG_LOG(("Command line save at frame %d did not happen", TheGlobalData->m_saveAtFrame));
+			exitcode = 1;
+		}
+#endif
 	}
 
 	// since execute() returned, we are exiting the game
@@ -60,6 +69,11 @@ Int GameMain()
 	TheFramePacer = nullptr;
 	delete TheGameEngine;
 	TheGameEngine = nullptr;
+
+#if defined(RTS_ICU_DYNAMIC)
+	// Unload icu.dll only after the engine and its threads that convert strings have shut down.
+	IcuLoader::unload();
+#endif
 
 	return exitcode;
 }

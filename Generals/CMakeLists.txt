@@ -1,5 +1,3 @@
-cmake_minimum_required(VERSION 3.25)
-
 project(g_generals LANGUAGES C CXX)
 
 if (RTS_BUILD_GENERALS_DOCS)
@@ -9,6 +7,19 @@ endif()
 
 # Set where the build results will end up
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+
+# The Generals CD 1.08 executable reports version 1.7. The VC6 build matches it so that it
+# stays compatible with retail builds in the network and online lobbies.
+if(IS_VS6_BUILD)
+    set(GENERALS_FILEINFO_VERSION 1.7.601)
+else()
+    set(GENERALS_FILEINFO_VERSION 1.8.601)
+endif()
+
+set_common_file_info(
+    PRODUCT_NAME "Community C&C Generals"
+    VERSION ${GENERALS_FILEINFO_VERSION}
+)
 
 # Add main build targets
 add_subdirectory(Code)

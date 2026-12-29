@@ -26,6 +26,7 @@
 // Author: Graham Smallwood, March 2002
 // Desc:   State machine that controls the approach and deployment of airborne cargo
 #include "PreRTS.h"	// This must go first in EVERY cpp file in the GameEngine
+#include "Common/SimulationValueXfer.h"
 
 #define DEFINE_WEAPONSLOTTYPE_NAMES
 
@@ -202,8 +203,8 @@ UpdateSleepTime DeliverPayloadAIUpdate::update()
 				{
 					//Calc strafe ratio
 					Real startDiveDistance = getData()->m_diveStartDistance;
-					Real endDiveDistance = sqrt( endDiveDistanceSquared );
-					Real currentDistance = sqrt( currentDistanceSquared );
+					Real endDiveDistance = WWMath::Sqrt( endDiveDistanceSquared );
+					Real currentDistance = WWMath::Sqrt( currentDistanceSquared );
 
 					Real diveRatio = (startDiveDistance - currentDistance) / (startDiveDistance - endDiveDistance);
 
@@ -216,9 +217,9 @@ UpdateSleepTime DeliverPayloadAIUpdate::update()
 					backwards.scale( 0.33f );
 
 					Coord3D strafePoint = *getTargetPos();
-					strafePoint.sub( &backwards );
+					strafePoint.sub( backwards );
 
-					strafePoint.add( &velocity );
+					strafePoint.add( velocity );
 					strafePoint.z = TheTerrainLogic->getGroundHeight( strafePoint.x, strafePoint.y );
 
 					// lock it just till the weapon is empty or the attack is "done"
@@ -306,8 +307,8 @@ void DeliverPayloadAIUpdate::deliverPayloadViaModuleData( const Coord3D *moveToP
 	//****************************************************
 
 	DeliverPayloadData dpData;
-	dpData.m_dropOffset.set( &data->m_dropOffset );
-	dpData.m_dropVariance.set( &data->m_dropVariance );
+	dpData.m_dropOffset.set( data->m_dropOffset );
+	dpData.m_dropVariance.set( data->m_dropVariance );
 	dpData.m_distToTarget						= data->m_maxDistanceToTarget;
 	dpData.m_maxAttempts						= data->m_maxNumberAttempts;
 	dpData.m_dropDelay							= data->m_dropDelay;
@@ -344,10 +345,15 @@ Real DeliverPayloadAIUpdate::calcMinTurnRadius(Real* timeToTravelThatDist) const
 
 		so we just eliminate the middleman:
 	*/
+	// determine required turn radius based on our current speed and max turn rate
+#if RETAIL_COMPATIBLE_CRC
 	Real minTurnRadius = (maxTurnRate > 0.0f) ? (maxSpeed / maxTurnRate) : 999999.0f;
+#else
+	Real minTurnRadius = WWMath::Div_Safe(maxSpeed, maxTurnRate);
+#endif
 
 	if (timeToTravelThatDist)
-		*timeToTravelThatDist = minTurnRadius / maxSpeed;
+		*timeToTravelThatDist = WWMath::Div_Safe(minTurnRadius, maxSpeed);
 
 	return minTurnRadius;
 }
@@ -368,7 +374,7 @@ Bool DeliverPayloadAIUpdate::isCloseEnoughToTarget()
 	if ( inBound )
 		allowedDistanceSqr = sqr(getAllowedDistanceToTarget() + getPreOpenDistance());
 
-	//DEBUG_LOG(("Dist to target is %f (allowed %f)",sqrt(currentDistanceSqr),sqrt(allowedDistanceSqr)));
+	//DEBUG_LOG(("Dist to target is %f (allowed %f)",WWMath::Sqrt(currentDistanceSqr),WWMath::Sqrt(allowedDistanceSqr)));
 
 
 	if ( allowedDistanceSqr > currentDistanceSqr )
@@ -384,7 +390,7 @@ Bool DeliverPayloadAIUpdate::isOffMap() const
 	Region3D mapRegion;
 	TheTerrainLogic->getExtentIncludingBorder( &mapRegion );
 
-	if (!mapRegion.isInRegionNoZ( getObject()->getPosition() ))
+	if (!mapRegion.containsWithin( getObject()->getPosition()->asCoord2D() ))
 		return true;
 
 	return false;
@@ -432,7 +438,7 @@ void DeliverPayloadAIUpdate::xfer( Xfer *xfer )
 	xfer->xferInt(&data.m_maxAttempts);
 	xfer->xferCoord3D(&data.m_dropOffset);
 	xfer->xferCoord3D(&data.m_dropVariance);
-	xfer->xferUnsignedInt(&data.m_dropDelay);
+	xferSimulationValue(xfer, data.m_dropDelay);
 	xfer->xferBool(&data.m_fireWeapon);
 	xfer->xferBool(&data.m_selfDestructObject);
 	xfer->xferInt(&data.m_visibleNumBones);
@@ -442,7 +448,7 @@ void DeliverPayloadAIUpdate::xfer( Xfer *xfer )
 	xfer->xferInt(&data.m_visibleItemsDroppedPerInterval);
 	xfer->xferBool(&data.m_inheritTransportVelocity);
 	xfer->xferBool(&data.m_isParachuteDirectly);
-	xfer->xferReal(&data.m_exitPitchRate);
+	xferSimulationValue(xfer, data.m_exitPitchRate);
 	// const FXList					*m_strafeFX;
 	xfer->xferReal(&data.m_strafeLength);
 	AsciiString weaponTemplateName;
@@ -836,7 +842,7 @@ StateReturnType DeliveringState::update() // Kick a dude out every so often
 
 							Coord3D backPosition = *owner->getPhysics()->getVelocity();
 							backPosition.scale( -1.0f );
-							backPosition.add( payload->getPosition() );
+							backPosition.add( *payload->getPosition() );
 							payload->setPosition( &backPosition );
 						}
 
@@ -1108,7 +1114,7 @@ StateReturnType RecoverFromOffMapState::update() // Success if we should try aga
 		enterCoord.z = owner->getPosition()->z;
 	owner->setPosition(&enterCoord);
 
-	Real enterAngle = atan2(ai->getMoveToPos()->y - enterCoord.y, ai->getMoveToPos()->x - enterCoord.x);
+	Real enterAngle = WWMath::Atan2(ai->getMoveToPos()->y - enterCoord.y, ai->getMoveToPos()->x - enterCoord.x);
 	owner->setOrientation(enterAngle);
 
 	PhysicsBehavior* physics = owner->getPhysics();
@@ -1148,7 +1154,7 @@ StateReturnType HeadOffMapState::onEnter() // Give move order out of town
 	Region3D terrainExtent;
 	TheTerrainLogic->getExtent( &terrainExtent );
 	const Real FUDGE = 1.2f;
-	Real HUGE_DIST = FUDGE * sqrt(sqr(terrainExtent.hi.x - terrainExtent.lo.x) + sqr(terrainExtent.hi.y - terrainExtent.lo.y));
+	Real HUGE_DIST = FUDGE * WWMath::Sqrt(sqr(terrainExtent.hi.x - terrainExtent.lo.x) + sqr(terrainExtent.hi.y - terrainExtent.lo.y));
 
 	exitCoord.x += dir->x * HUGE_DIST;
 	exitCoord.y += dir->y * HUGE_DIST;

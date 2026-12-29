@@ -29,6 +29,8 @@
 
 #pragma once
 
+#include "Common/SimulationValue.h"
+
 // INCLUDES ///////////////////////////////////////////////////////////////////////////////////////
 #include "GameLogic/Module/UpdateModule.h"
 
@@ -45,6 +47,9 @@ enum
 	STEALTH_NOT_WHILE_FIRING_PRIMARY		= 0x00000008,
 	STEALTH_NOT_WHILE_FIRING_SECONDARY	= 0x00000010,
 	STEALTH_NOT_WHILE_FIRING_TERTIARY		= 0x00000020,
+
+	STEALTH_LEVEL_END, // keep after the last named flag
+
 	STEALTH_NOT_WHILE_FIRING_WEAPON			= (STEALTH_NOT_WHILE_FIRING_PRIMARY | STEALTH_NOT_WHILE_FIRING_SECONDARY | STEALTH_NOT_WHILE_FIRING_TERTIARY),
 };
 
@@ -59,6 +64,7 @@ static const char *const TheStealthLevelNames[] =
 	"FIRING_TERTIARY",
 	nullptr
 };
+static_assert(equalsEnumBitFlagsCount(ARRAY_SIZE(TheStealthLevelNames) - 1, STEALTH_LEVEL_END), "Incorrect array size");
 #endif
 
 #define INVALID_OPACITY -1.0f
@@ -67,21 +73,21 @@ static const char *const TheStealthLevelNames[] =
 class StealthUpdateModuleData : public UpdateModuleData
 {
 public:
-	UnsignedInt		m_stealthDelay;
+	SimulationFrameValue<UnsignedInt>		m_stealthDelay;
 	UnsignedInt		m_stealthLevel;
 	ObjectStatusMaskType	m_hintDetectableStates;
-	Real					m_stealthSpeed;
+	SimulationRateValue<Real>					m_stealthSpeed;
 	Real					m_friendlyOpacityMin;
 	Real					m_friendlyOpacityMax;
-	UnsignedInt		m_pulseFrames;
+	SimulationFrameValue<UnsignedInt>		m_pulseFrames;
 	Bool					m_teamDisguised;
 	Real					m_revealDistanceFromTarget;
 	Bool					m_orderIdleEnemiesToAttackMeUponReveal;
 	FXList				*m_disguiseRevealFX;
 	FXList				*m_disguiseFX;
 	Bool					m_innateStealth;
-	UnsignedInt		m_disguiseTransitionFrames;
-	UnsignedInt		m_disguiseRevealTransitionFrames;
+	SimulationFrameValue<UnsignedInt>		m_disguiseTransitionFrames;
+	SimulationFrameValue<UnsignedInt>		m_disguiseRevealTransitionFrames;
 
 	StealthUpdateModuleData()
 	{
@@ -92,7 +98,8 @@ public:
 		m_stealthSpeed		= 0.0f;
 		m_friendlyOpacityMin = 0.5f;
 		m_friendlyOpacityMax = 1.0f;
-		m_pulseFrames = 30;
+		// GeneralsX @feature Codex 22/11/2026 Keep the default stealth pulse at one second.
+		m_pulseFrames = LOGICFRAMES_PER_SECOND;
 		m_teamDisguised		= false;
 		m_revealDistanceFromTarget = 0.0f;
 		m_orderIdleEnemiesToAttackMeUponReveal = false;

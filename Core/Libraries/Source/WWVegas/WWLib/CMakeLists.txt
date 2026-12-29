@@ -8,11 +8,7 @@ set(WWLIB_SRC
     b64straw.h
     base64.cpp
     base64.h
-    #bfiofile.cpp
-    #bfiofile.h
-    binheap.h
     bittype.h
-    bound.h
     BSEARCH.h
     buff.cpp
     BUFF.h
@@ -23,36 +19,21 @@ set(WWLIB_SRC
     chunkio.h
     cpudetect.cpp
     cpudetect.h
-    #crandom.h
     crc.cpp
     CRC.h
-    #crcpipe.cpp
-    #crcpipe.h
-    #crcstraw.cpp
-    #crcstraw.h
     cstraw.cpp
     cstraw.h
-    DbgHelpGuard.cpp
-    DbgHelpGuard.h
-    DbgHelpLoader.cpp
-    DbgHelpLoader.h
-    DbgHelpLoader_minidump.h
     Except.cpp
     Except.h
     FastAllocator.cpp
     FastAllocator.h
     ffactory.cpp
     ffactory.h
-    gcd_lcm.cpp
-    gcd_lcm.h
-    #global.h
     hash.cpp
     hash.h
     hashcalc.h
     HASHLIST.h
-    #hashtab.h
     hashtemplate.h
-    #incdec.h
     INDEX.h
     ini.cpp
     INI.h
@@ -60,26 +41,13 @@ set(WWLIB_SRC
     iostruct.h
     jshell.cpp
     LISTNODE.h
-    #lzo.cpp
-    #lzo.h
-    #lzo1x.h
-    #lzo1x_c.cpp
-    #lzo1x_d.cpp
-    #lzoconf.h
-    #lzopipe.cpp
-    #lzopipe.h
-    #lzostraw.cpp
-    #lzostraw.h
-    #lzo_conf.h
-    #md5.cpp
-    #md5.h
     mempool.h
     mmsys.h
+    mpsc_intrusive_queue.h
     multilist.cpp
     multilist.h
     mutex.cpp
     mutex.h
-    #noinit.h
     notifier.h
     nstrdup.cpp
     nstrdup.h
@@ -100,9 +68,6 @@ set(WWLIB_SRC
     ref_ptr.h
     refcount.cpp
     refcount.h
-    #regexpr.cpp
-    #regexpr.h
-    #search.h
     sharebuf.h
     Signaler.h
     simplevec.h
@@ -111,14 +76,10 @@ set(WWLIB_SRC
     SLNODE.h
     stimer.cpp
     stimer.h
-    STLUtils.h
     straw.cpp
     STRAW.h
-    stringex.h
     strtok_r.cpp
     strtok_r.h
-    #swap.h
-    SystemAllocator.h
     systimer.cpp
     systimer.h
     TARGA.cpp
@@ -135,7 +96,6 @@ set(WWLIB_SRC
     uarray.h
     vector.cpp
     Vector.h
-    visualc.h
     widestring.cpp
     widestring.h
     win.h
@@ -165,6 +125,8 @@ if(WIN32)
         MPU.h
         rcfile.cpp
         rcfile.h
+        registry.cpp
+        registry.h
         verchk.cpp
         verchk.h
         WWCOMUtil.cpp
@@ -177,18 +139,14 @@ set_target_properties(core_wwlib PROPERTIES OUTPUT_NAME wwlib)
 
 target_sources(core_wwlib PRIVATE ${WWLIB_SRC})
 
-target_include_directories(core_wwlib PUBLIC
-    ${CMAKE_CURRENT_SOURCE_DIR}
-)
-
 target_precompile_headers(core_wwlib PRIVATE
-    [["Utility/CppMacros.h"]] # Must be first, to be removed when abandoning VC6
-    always.h
-    STLUtils.h
-    win.h
-    WWCommon.h
-    wwstring.h
-    [["PchCompat.h"]] # TheSuperHackers @build 08/02/2026 Platform-safe windows.h wrapper
+    [["Precompiled/BasePrecomp.h"]] # Must be first
+    [["WWLib/always.h"]]
+    [["Utility/STLUtils.h"]]
+    [["WWLib/win.h"]]
+    [["WWLib/WWCommon.h"]]
+    [["WWLib/wwstring.h"]]
+    [["WWLib/PchCompat.h"]] # TheSuperHackers @build 08/02/2026 Platform-safe windows.h wrapper
 )
 
 target_link_libraries(core_wwlib PRIVATE

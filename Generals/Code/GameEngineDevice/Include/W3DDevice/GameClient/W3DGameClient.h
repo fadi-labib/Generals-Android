@@ -45,26 +45,24 @@
 #include "W3DDevice/GameClient/W3DGameWindowManager.h"
 #include "W3DDevice/GameClient/W3DGameFont.h"
 #include "W3DDevice/GameClient/W3DDisplayStringManager.h"
-#include "VideoDevice/Bink/BinkVideoPlayer.h"
-#ifdef RTS_HAS_FFMPEG
-#include "VideoDevice/FFmpeg/FFmpegVideoPlayer.h"
-#endif
+#include "VideoDriver/VideoDriver.h"
+#if defined(_WIN32) && !defined(SAGE_USE_SDL3)
 #include "Win32Device/GameClient/Win32DIKeyboard.h"
 #include "Win32Device/GameClient/Win32DIMouse.h"
 #include "Win32Device/GameClient/Win32Mouse.h"
+#endif
 #include "W3DDevice/GameClient/W3DMouse.h"
 
-// GeneralsX @build BenderAI 10/03/2026 - Phase 1.5 SDL3 input devices
-#ifndef _WIN32
-#include <cstdlib>
-#include "SDL3Device/GameClient/SDL3Mouse.h"
-#include "SDL3Device/GameClient/SDL3Keyboard.h"
-#include "SDL3GameEngine.h"  // For getSDLWindow()
+// GeneralsX @refactor Mr. Meeseeks 21/12/2026 Decouple W3DGameClient from SDL3 headers
+#if defined(SAGE_USE_SDL3) || !defined(_WIN32)
+#include "Platform/PlatformInput.h"
 #endif
 
 class ThingTemplate;
 
+#if defined(_WIN32) && !defined(SAGE_USE_SDL3)
 extern Win32Mouse *TheWin32Mouse;
+#endif
 
 ///////////////////////////////////////////////////////////////////////////////
 // PROTOTYPES /////////////////////////////////////////////////////////////////
@@ -118,22 +116,16 @@ protected:
   /// Manager for display strings
 	virtual DisplayStringManager *createDisplayStringManager() override { return NEW W3DDisplayStringManager; }
 
-#ifdef RTS_HAS_FFMPEG
-	virtual VideoPlayerInterface *createVideoPlayer() override { return NEW FFmpegVideoPlayer; }
-#else
-	virtual VideoPlayerInterface *createVideoPlayer() override { return NEW BinkVideoPlayer; }
-#endif
+	virtual VideoPlayerInterface *createVideoPlayer() override { return GeneralsX::Video::createVideoPlayer(); }
 	/// factory for creating the TerrainVisual
 	virtual TerrainVisual *createTerrainVisual() override { return NEW W3DTerrainVisual; }
-
-	virtual void setFrameRate(Real msecsPerFrame) override { TheW3DFrameLengthInMsec = msecsPerFrame; }
 
 };
 
 // GeneralsX @build BenderAI 10/03/2026 - Phase 1.5 SDL3 input factory wiring
 inline Keyboard *W3DGameClient::createKeyboard( void ) {
-#ifndef _WIN32
-	return NEW SDL3Keyboard();  // Linux: SDL3 keyboard
+#if defined(SAGE_USE_SDL3) || !defined(_WIN32)
+	return GeneralsX::Platform::createKeyboard();
 #else
 	return NEW DirectInputKeyboard;  // Windows: DirectInput keyboard
 #endif
@@ -141,15 +133,8 @@ inline Keyboard *W3DGameClient::createKeyboard( void ) {
 
 inline Mouse *W3DGameClient::createMouse()
 {
-// GeneralsX @bugfix BenderAI 14/03/2026 SDL3 mouse creation must fail fast instead of returning nullptr.
-#ifndef _WIN32
-	// Linux: SDL3 mouse requires the pre-initialized SDL3GameEngine window.
-	SDL3GameEngine* sdlEngine = dynamic_cast<SDL3GameEngine*>(TheGameEngine);
-	if (sdlEngine && sdlEngine->getSDLWindow()) {
-		return NEW SDL3Mouse(sdlEngine->getSDLWindow());
-	}
-	fprintf(stderr, "FATAL: W3DGameClient::createMouse() requires SDL3GameEngine with an initialized SDL window\n");
-	std::abort();
+#if defined(SAGE_USE_SDL3) || !defined(_WIN32)
+	return GeneralsX::Platform::createMouse();
 #else
 	// Windows: W3DMouse (wraps Win32Mouse with 3D cursor)
 	Win32Mouse * mouse = NEW W3DMouse;

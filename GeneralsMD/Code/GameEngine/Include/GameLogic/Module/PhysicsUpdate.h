@@ -28,6 +28,7 @@
 
 #pragma once
 
+#include "Common/SimulationValue.h"
 #include "Common/AudioEventRTS.h"
 #include "Common/GameAudio.h"
 #include "GameLogic/Module/BehaviorModule.h"
@@ -52,15 +53,15 @@ public:
 	Real	m_shockMaxYaw;
 	Real	m_shockMaxPitch;
 	Real	m_shockMaxRoll;
-	Real	m_forwardFriction;
-	Real	m_lateralFriction;
-	Real	m_ZFriction;
-	Real	m_aerodynamicFriction;	// The percent of the wind resistance effect you suffer from
+	SimulationRateValue<Real>	m_forwardFriction;
+	SimulationRateValue<Real>	m_lateralFriction;
+	SimulationRateValue<Real>	m_ZFriction;
+	SimulationRateValue<Real>	m_aerodynamicFriction;	// The percent of the wind resistance effect you suffer from
 	Real	m_centerOfMassOffset;	// Distance the center of mass is from the center of geometry, to control pitch rate
 	Bool	m_killWhenRestingOnGround;	// when airborne==false and vel==0, kill it.
 	Bool	m_allowBouncing;
 	Bool	m_allowCollideForce;
-	Real	m_minFallSpeedForDamage;
+	SimulationRateValue<Real>	m_minFallSpeedForDamage;
 	Real	m_fallHeightDamageFactor;
 	Real	m_pitchRollYawFactor;
 
@@ -141,6 +142,21 @@ public:
 	Real getForwardSpeed2D() const;															///< compute speed along object's 2d direction vector
 	Real getForwardSpeed3D() const;															///< compute speed along object's 3d direction vector
 
+#if USE_RETAIL_PHYSICS_FORWARD_SPEED_DISCREPANCY_IN_CINEMATICS()
+	static Bool useLegacyForwardSpeedInCinematics();
+#endif
+
+	static Bool useLegacyForwardSpeed()
+	{
+#if USE_RETAIL_PHYSICS_FORWARD_SPEED_DISCREPANCY()
+		return true;
+#elif USE_RETAIL_PHYSICS_FORWARD_SPEED_DISCREPANCY_IN_CINEMATICS()
+		return useLegacyForwardSpeedInCinematics();
+#else
+		return false;
+#endif
+	}
+
 	ObjectID getCurrentOverlap() const;					///< return object(s) being overlapped
 	ObjectID getPreviousOverlap() const;					///< return object(s) that were overlapped last frame
 	ObjectID getLastCollidee() const;					///< return object that was last collided with... can be quite old
@@ -191,7 +207,7 @@ public:
 	void setExtraFriction(Real b) { m_extraFriction = b; }
 
 	void setBounceSound(const AudioEventRTS* bounceSound);
-	const AudioEventRTS* getBounceSound() { return m_bounceSound ? &m_bounceSound->m_event : TheAudio->getValidSilentAudioEvent(); }
+	const AudioEventRTS* getBounceSound() { return m_bounceSound ? m_bounceSound.Peek() : TheAudio->getValidSilentAudioEvent(); }
 
 	/**
 		Reset all values (vel, accel, etc) to starting values.
@@ -252,7 +268,7 @@ private:
 		IMMUNE_TO_FALLING_DAMAGE				= 0x0100,
 		IS_IN_FREEFALL									= 0x0200,
 		IS_IN_UPDATE										= 0x0400,
-		IS_STUNNED											= 0x0800,
+		IS_STUNNED											= 0x0800, // Added in Zero Hour
 	};
 
 	/*
@@ -263,7 +279,7 @@ private:
 	Real												m_yawRate;								///< rate of rotation around up vector
 	Real												m_rollRate;								///< rate of rotation around forward vector
 	Real												m_pitchRate;							///< rate or rotation around side vector
-	DynamicAudioEventRTS*				m_bounceSound;						///< The sound for when this thing bounces, or nullptr
+	RefCountPtr<DynamicAudioEventRTS> m_bounceSound;			///< The sound for when this thing bounces, or nullptr
 	Coord3D											m_accel;									///< current acceleration
 	Coord3D											m_prevAccel;							///< last frame's acceleration
 	Coord3D											m_vel;										///< current velocity
@@ -300,6 +316,7 @@ inline ObjectID PhysicsBehavior::getPreviousOverlap() const
 	return m_previousOverlap;
 }
 
+//-------------------------------------------------------------------------------------------------
 inline ObjectID PhysicsBehavior::getLastCollidee() const
 {
 	return m_lastCollidee;

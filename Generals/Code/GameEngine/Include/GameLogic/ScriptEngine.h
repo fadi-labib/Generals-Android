@@ -47,10 +47,6 @@ class Player;
 class PolygonTrigger;
 class ObjectTypes;
 
-#ifdef RTS_PROFILE_LEGACY
-#define SPECIAL_SCRIPT_PROFILING
-#endif
-
 // Slightly odd place to put breeze info, but the breeze info is
 // set by script, so it's as good a place as any.  john a.
 struct BreezeInfo
@@ -99,7 +95,7 @@ typedef std::pair<AsciiString, UnsignedInt> PairAsciiStringUINT;
 typedef std::list<PairAsciiStringUINT> ListAsciiStringUINT;
 typedef ListAsciiStringUINT::iterator ListAsciiStringUINTIt;
 
-typedef std::map< const ThingTemplate *, Int, std::less<const ThingTemplate *> > AttackPriorityMap;
+typedef std::map< const ThingTemplate *, Int, std::less<const ThingTemplate *>/**/> AttackPriorityMap;
 typedef std::pair<AsciiString, ObjectID> AsciiStringObjectIDPair;
 typedef std::list<AsciiStringObjectIDPair> ListAsciiStringObjectID;
 typedef std::list<AsciiStringObjectIDPair>::iterator ListAsciiStringObjectIDIt;
@@ -235,8 +231,6 @@ public:
 	void removeAllSequentialScripts(Object *obj);
 	void removeAllSequentialScripts(Team *team);
 
-	AsciiString getStats(Real *curTime, Real *script1Time, Real *script2Time);
-
 	virtual void newMap(  );	///< reset script engine for new map
 	virtual const ActionTemplate *getActionTemplate( Int ndx); ///< Get the template for a script action.
 	virtual const ConditionTemplate *getConditionTemplate( Int ndx); ///< Get the template for a script Condition.
@@ -308,6 +302,9 @@ public:
 	Bool isTimeFrozenScript();		///< Ask whether a script has frozen time or not
 	void doFreezeTime();
 	void doUnfreezeTime();
+
+	void friend_notifyLetterBoxActive(Bool active);
+	Bool isLetterBoxActive() const; ///< Ask whether the letterbox has been activated by a script; indicates an active cinematic
 
 	/// The following functions are used to update and query the debug window
 	Bool isTimeFrozenDebug();		///< Ask whether the debug window has requested a pause.
@@ -423,12 +420,14 @@ protected:
 	ConditionTemplate	m_conditionTemplates[Condition::NUM_ITEMS];
 	TCounter					m_counters[MAX_COUNTERS];
 	Int								m_numCounters;
+	Bool m_countdownHalfTick = FALSE;
 	TFlag							m_flags[MAX_FLAGS];
 	Int								m_numFlags;
 	AttackPriorityInfo m_attackPriorityInfo[MAX_ATTACK_PRIORITIES];
 	Int								m_numAttackInfo;
 	Int								m_endGameTimer;
 	Int								m_closeWindowTimer;
+	Bool							m_letterBoxActive; ///< A scripted letterbox sequence is running
 	Team							*m_callingTeam;					///< Team that is calling script, used for THIS_TEAM
 	Object						*m_callingObject;					///< Object that is calling script, used for THIS_OBJECT
 	Team							*m_conditionTeam;				///< Team that is being used to evaluate conditions, used for THIS_TEAM
@@ -478,15 +477,6 @@ protected:
 	Bool							m_ChooseVictimAlwaysUsesNormal;
 
 	Bool							m_shownMPLocalDefeatWindow;
-
-#ifdef SPECIAL_SCRIPT_PROFILING
-#ifdef DEBUG_LOGGING
-	double						m_numFrames;
-	double						m_totalUpdateTime;
-	double						m_maxUpdateTime;
-	double						m_curUpdateTime;
-#endif
-#endif
 
 };
 

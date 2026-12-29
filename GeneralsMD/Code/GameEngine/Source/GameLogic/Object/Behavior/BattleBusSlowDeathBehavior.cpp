@@ -29,6 +29,7 @@
 
 // INCLUDES ///////////////////////////////////////////////////////////////////////////////////////
 #include "PreRTS.h"	// This must go first in EVERY cpp file in the GameEngine
+#include "Common/GameCommon.h"
 #include "Common/Xfer.h"
 
 #include "GameLogic/Module/BattleBusSlowDeathBehavior.h"
@@ -44,12 +45,6 @@
 #include "GameLogic/Module/ContainModule.h"
 #include "GameLogic/Module/PhysicsUpdate.h"
 
-
-enum
-{
-	GROUND_CHECK_DELAY = 10,		///< Check for colliding with the ground only after this long, to prevent hitting on the way up
-	EMPTY_HULK_CHECK_DELAY = 15 ///< Check for empty hulk every this often instead of every frame
-};
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 ///////////////////////////////////////////////////////////////////////////////////////////////////
@@ -142,7 +137,8 @@ void BattleBusSlowDeathBehavior::beginSlowDeath( const DamageInfo *damageInfo )
 	{
 		// We can intercept and do our extra slow death if this is not from a real onDie
 		m_isInFirstDeath = TRUE;
-		m_groundCheckFrame = TheGameLogic->getFrame() + GROUND_CHECK_DELAY;
+		// GeneralsX @bugfix Codex 23/11/2026 The strict landing check first permits contact on the eleventh retail tick.
+		m_groundCheckFrame = TheGameLogic->getFrame() + logicFramesFromBaseFrames(11) - 1;
 
 		// First do the special effects
 		FXList::doFXObj(data->m_fxStartUndeath, me );
@@ -221,7 +217,7 @@ UpdateSleepTime BattleBusSlowDeathBehavior::update()
 			if( data->m_emptyHulkDestructionDelay == 0 )
 				return UPDATE_SLEEP_FOREVER;
 			else
-				return UPDATE_SLEEP_NONE; // None, so we check for empty as soon as possible
+				return UPDATE_SLEEP(logicFramesFromBaseFrames(1)); // First passenger check one retail tick after landing.
 		}
 		return UPDATE_SLEEP_NONE;// None, since we are waiting to be able to check for ground collision
 	}
@@ -246,7 +242,7 @@ UpdateSleepTime BattleBusSlowDeathBehavior::update()
 			if( contain->getContainCount() > 0 )
 			{
 				m_penaltyDeathFrame = 0;
-				return UPDATE_SLEEP(EMPTY_HULK_CHECK_DELAY);
+				return UPDATE_SLEEP(logicFramesFromBaseFrames(15));
 			}
 			else if( TheGameLogic->getFrame() > m_penaltyDeathFrame )
 			{
@@ -257,7 +253,7 @@ UpdateSleepTime BattleBusSlowDeathBehavior::update()
 			}
 			else
 			{
-				return UPDATE_SLEEP(EMPTY_HULK_CHECK_DELAY);
+				return UPDATE_SLEEP(logicFramesFromBaseFrames(15));
 			}
 		}
 		else
@@ -267,7 +263,7 @@ UpdateSleepTime BattleBusSlowDeathBehavior::update()
 			{
 				m_penaltyDeathFrame = TheGameLogic->getFrame() + data->m_emptyHulkDestructionDelay;
 			}
-			return UPDATE_SLEEP(EMPTY_HULK_CHECK_DELAY);// Stay awake regardless
+			return UPDATE_SLEEP(logicFramesFromBaseFrames(15));// Stay awake regardless
 		}
 	}
 }

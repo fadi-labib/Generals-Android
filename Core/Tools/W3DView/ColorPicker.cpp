@@ -28,6 +28,8 @@
 #include <math.h>
 #include "Utils.h"
 
+#include <Utility/algorithm_adapter.h>
+
 
 #ifdef RTS_DEBUG
 #define new DEBUG_NEW
@@ -207,7 +209,7 @@ fnColorPickerProc
 
 			// Get the creation information from the window handle
 			ColorPickerClass *pwnd = (ColorPickerClass *)::GetProp (hwnd, "CLASSPOINTER");
-			BOOL created = (BOOL)::GetProp (hwnd, "CREATED");
+			BOOL created = (BOOL)(uintptr_t)::GetProp (hwnd, "CREATED");
 
 			if (pwnd != nullptr) {
 				pwnd->Detach ();
@@ -497,12 +499,6 @@ RGB_to_Hue (int red_val, int green_val, int blue_val, float &hue, float &value)
 CPoint
 ColorPickerClass::Point_From_Color (COLORREF color)
 {
-	// Window's bitmaps are DWORD aligned, so make sure
-	// we take that into account.
-	int alignment_offset = (m_iWidth * 3) % 4;
-	alignment_offset = (alignment_offset != 0) ? (4 - alignment_offset) : 0;
-	int scanline_size = (m_iWidth * 3) + alignment_offset;
-
 	int red = GetRValue (color);
 	int green = GetGValue (color);
 	int blue = GetBValue (color);
@@ -516,7 +512,7 @@ ColorPickerClass::Point_From_Color (COLORREF color)
 	int width = rect.right-rect.left;
 	int height = rect.bottom-rect.top;
 
-	float whiteness = (float)min (min (red, green), blue);
+	float whiteness = (float)std::min (blue, std::min (green, red));
 	float percent = whiteness / 255;
 	float darkness = 0;
 
@@ -527,7 +523,7 @@ ColorPickerClass::Point_From_Color (COLORREF color)
 		float start_red = (red - whiteness) / (1 - percent);
 		float start_green = (green - whiteness) / (1 - percent);
 		float start_blue = (blue - whiteness) / (1 - percent);
-		darkness = max (max (start_red, start_green), start_blue);
+		darkness = std::max (start_blue, std::max (start_green, start_red));
 	}
 
 	int x = int(width * hue);

@@ -13,71 +13,97 @@ on:
       platform:
         required: true
         type: string
-        description: "Target platform: linux, linux-flatpak or macos"
+        description: "Target platform: linux, linux-flatpak, macos or wasm"
       game-artifact:
         required: true
         type: string
         description: "Name of the built game artifact to download (from build workflow)"
+      run-id:
+        required: false
+        type: string
+        description: "Optional workflow run ID to download artifacts from"
+      macos-runner:
+        required: false
+        type: string
+        default: "github"
+        description: "macOS runner selection: github or local"
     secrets:
       ASSETS_KEY:
-        # GeneralsX @build FadiLabib 07/07/2026 - Optional: forks without the CI assets
-        # bundle skip the replay tests gracefully (see HAS_ASSETS_KEY below).
-        required: false
+        required: true
         description: "Password for generalszh.7z / generals.7z in the test-files repo"
 
 jobs:
   replay-test-zh:
     name: ZH Replay Tests (${{ inputs.platform }})
-    runs-on: ${{ inputs.platform == 'macos' && 'macos-latest' || 'ubuntu-latest' }}
+    runs-on: ${{ inputs.platform == 'macos' && (inputs.macos-runner == 'local' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "macOS", "ARM64", "local-mac"]') || 'macos-latest') || 'ubuntu-latest' }}
     timeout-minutes: 45
 
-    # GeneralsX @build FadiLabib 07/07/2026 - The replay sim needs the retail .big
-    # data (INIs, maps), shipped as an encrypted 7z unlocked by ASSETS_KEY. On forks
-    # without that secret the extraction step failed red on every engine PR. Every
-    # step now gates on HAS_ASSETS_KEY so the job passes with a notice instead.
-    env:
-      HAS_ASSETS_KEY: ${{ secrets.ASSETS_KEY != '' }}
-
     steps:
-      - name: Report skip when assets secret is absent
-        if: env.HAS_ASSETS_KEY != 'true'
+      - name: Clean Stale Replay Workspace
         run: |
-          echo "::notice::ASSETS_KEY secret not configured - skipping replay tests (fork without the CI assets bundle)"
-          echo "### Replay Tests (${{ inputs.platform }}): SKIPPED - ASSETS_KEY secret not configured" >> $GITHUB_STEP_SUMMARY
-
+          rm -rf /tmp/game-artifact /tmp/game-bundle ci-assets-repo ci-replays-repo
       # -----------------------------------------------------------------------
       # 1. Download built binary artifact from upstream build job
       # -----------------------------------------------------------------------
       # GeneralsX @build GitHubCopilot 08/05/2026 Use Node 24 compatible GitHub Actions major versions to remove runner deprecation warnings.
       - name: Download game artifact
-        if: env.HAS_ASSETS_KEY == 'true'
         uses: actions/download-artifact@v8
         with:
           name: ${{ inputs.game-artifact }}
           path: /tmp/game-artifact
+          run-id: ${{ inputs.run-id || github.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          skip-decompress: true
 
       # -----------------------------------------------------------------------
       # 2. Platform-specific system dependencies
       # -----------------------------------------------------------------------
       - name: Install system dependencies (Linux)
-        if: env.HAS_ASSETS_KEY == 'true' && inputs.platform == 'linux'
+        if: inputs.platform == 'linux'
         run: |
           sudo apt-get update -qq
           # lavapipe: software Vulkan renderer (no GPU required in CI)
           sudo apt-get install -y -qq p7zip-full mesa-vulkan-drivers libvulkan1
 
+      - name: Cache Flatpak Runtime
+        if: inputs.platform == 'linux-flatpak'
+        uses: actions/cache@v5
+        with:
+          path: ~/.local/share/flatpak/runtime
+          key: flatpak-runtime-25.08-v1
+
       - name: Install system dependencies (Linux Flatpak)
-        if: env.HAS_ASSETS_KEY == 'true' && inputs.platform == 'linux-flatpak'
+        if: inputs.platform == 'linux-flatpak'
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq p7zip-full flatpak
-
+          
           flatpak --user remote-add --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
           flatpak --user install -y flathub org.freedesktop.Platform//25.08
 
       - name: Install system dependencies (macOS)
-        if: env.HAS_ASSETS_KEY == 'true' && inputs.platform == 'macos'
-        run: brew install p7zip coreutils
+        if: inputs.platform == 'macos'
+        run: |
+          if [ "${{ inputs.macos-runner }}" = "local" ]; then
+            if command -v 7z >/dev/null 2>&1 && command -v gtimeout >/dev/null 2>&1; then
+              echo "✅ p7zip and coreutils already available on local-mac"
+              exit 0
+            fi
+            export HOMEBREW_NO_AUTO_UPDATE=1
+          fi
+          brew install p7zip coreutils
+
+      - name: Install system dependencies (WASM)
+        if: inputs.platform == 'wasm'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq p7zip-full unzip
+
+      - name: Setup Node.js (WASM)
+        if: inputs.platform == 'wasm'
+        uses: actions/setup-node@v6
+        with:
+          node-version: "22"
 
       # -----------------------------------------------------------------------
       # 3. Extract game bundle from artifact
@@ -85,7 +111,7 @@ jobs:
       #    macOS:  GeneralsXZH.app/Contents/Resources/bin/ + lib/ + MoltenVK_icd.json
       # -----------------------------------------------------------------------
       - name: Extract game bundle (Linux)
-        if: env.HAS_ASSETS_KEY == 'true' && inputs.platform == 'linux'
+        if: inputs.platform == 'linux'
         run: |
           mkdir -p /tmp/game-bundle
           TAR_FILE=$(find /tmp/game-artifact -name "*.tar" | head -1)
@@ -102,18 +128,41 @@ jobs:
           ls -la "$GAME_DIR/"
 
       - name: Extract game bundle (macOS)
-        if: env.HAS_ASSETS_KEY == 'true' && inputs.platform == 'macos'
+        if: inputs.platform == 'macos'
         run: |
           mkdir -p /tmp/game-bundle
+          # GeneralsX @bugfix Meeseeks 14/09/2026 Extract zip/tar bundle first to preserve symlinks and executable bits.
+          ZIP_FILE=$(find /tmp/game-artifact -name "*.zip" | head -1)
           TAR_FILE=$(find /tmp/game-artifact -name "*.tar" | head -1)
-          echo "Extracting: $TAR_FILE"
-          tar -xf "$TAR_FILE" -C /tmp/game-bundle
+          if [ -n "$ZIP_FILE" ]; then
+            echo "Extracting zip: $ZIP_FILE"
+            unzip -q "$ZIP_FILE" -d /tmp/game-bundle
+          elif [ -n "$TAR_FILE" ]; then
+            echo "Extracting tar: $TAR_FILE"
+            tar -xf "$TAR_FILE" -C /tmp/game-bundle
+          elif [ -d "/tmp/game-artifact/Contents" ]; then
+            echo "Detected .app bundle directly at /tmp/game-artifact"
+            APP_DIR="/tmp/game-artifact"
+          else
+            APP_DIR=$(find /tmp/game-artifact -maxdepth 2 -type d -name "*.app" | head -1)
+            if [ -z "$APP_DIR" ]; then
+              echo "ERROR: Neither .zip, .tar nor .app bundle found in /tmp/game-artifact"
+              find /tmp/game-artifact -maxdepth 3 -print
+              exit 1
+            fi
+          fi
 
-          # Resolve app layout directly to avoid path inference mistakes.
-          APP_DIR=$(find /tmp/game-bundle -type d -name "*.app" | head -1)
+          if [ -z "$APP_DIR" ]; then
+            if [ -d "/tmp/game-bundle/Contents" ]; then
+              APP_DIR="/tmp/game-bundle"
+            else
+              APP_DIR=$(find /tmp/game-bundle -maxdepth 2 -type d -name "*.app" | head -1)
+            fi
+          fi
+
           if [ -z "$APP_DIR" ]; then
             echo "ERROR: .app bundle not found after extraction"
-            find /tmp/game-bundle -maxdepth 4 -print
+            find /tmp/game-bundle /tmp/game-artifact -maxdepth 4 -print || true
             exit 1
           fi
 
@@ -133,6 +182,10 @@ jobs:
             exit 1
           fi
 
+          # GeneralsX @bugfix Meeseeks 14/09/2026 Ensure execution permissions on macOS binaries
+          chmod +x "$GAME_BIN" || true
+          chmod -R +x "$GAME_DIR" || true
+
           echo "GAME_BIN=$GAME_BIN" >> $GITHUB_ENV
           echo "GAME_DIR=$GAME_DIR" >> $GITHUB_ENV
           echo "APP_RESOURCES=$APP_RESOURCES" >> $GITHUB_ENV
@@ -141,7 +194,7 @@ jobs:
           ls -la "$APP_RESOURCES/"
 
       - name: Install game bundle (Linux Flatpak)
-        if: env.HAS_ASSETS_KEY == 'true' && inputs.platform == 'linux-flatpak'
+        if: inputs.platform == 'linux-flatpak'
         run: |
           FLATPAK_FILE=$(find /tmp/game-artifact -name "*.flatpak" -type f | head -1)
           if [ -z "$FLATPAK_FILE" ] || [ ! -f "$FLATPAK_FILE" ]; then
@@ -154,49 +207,233 @@ jobs:
           flatpak --user install -y "$FLATPAK_FILE"
           flatpak --user info com.fbraz3.GeneralsXZH
 
+      - name: Extract game bundle (WASM)
+        if: inputs.platform == 'wasm'
+        run: |
+          mkdir -p /tmp/game-bundle
+          ZIP_FILE=$(find /tmp/game-artifact -name "*.zip" | head -1)
+          if [ -z "$ZIP_FILE" ] || [ ! -f "$ZIP_FILE" ]; then
+            echo "ERROR: WASM bundle not found in downloaded artifact"
+            find /tmp/game-artifact -maxdepth 5 -type f -print || true
+            exit 1
+          fi
+          echo "Extracting: $ZIP_FILE"
+          unzip -q "$ZIP_FILE" -d /tmp/game-bundle
+          if [ -f /tmp/game-bundle/wasm-webgpu-GeneralsXZH.zip ]; then
+            unzip -qo /tmp/game-bundle/wasm-webgpu-GeneralsXZH.zip -d /tmp/game-bundle
+            rm -f /tmp/game-bundle/wasm-webgpu-GeneralsXZH.zip
+          fi
+          echo "GAME_DIR=/tmp/game-bundle" >> $GITHUB_ENV
+          ls -la /tmp/game-bundle/
+
       # -----------------------------------------------------------------------
       # 4. Check out and extract game assets (password-protected 7z, uses LFS)
       # -----------------------------------------------------------------------
-      - name: Checkout game assets repo
-        if: env.HAS_ASSETS_KEY == 'true'
-        uses: actions/checkout@v6
+      - name: Cache Game Assets
+        if: inputs.platform != 'macos' || inputs.macos-runner != 'local'
+        id: cache-assets
+        uses: actions/cache@v5
         with:
-          repository: fbraz3/generalsx-test-files
-          path: ci-assets-repo
-          lfs: true
+          path: /tmp/cached-assets
+          key: game-assets-cache-v3
 
-      - name: Extract game assets (Linux)
-        if: env.HAS_ASSETS_KEY == 'true' && inputs.platform == 'linux'
+      - name: Clone game assets repo (GitLab with GitHub fallback)
+        if: steps.cache-assets.outputs.cache-hit != 'true'
+        env:
+          PLATFORM: ${{ inputs.platform }}
+          MACOS_RUNNER: ${{ inputs.macos-runner }}
+          TARGET_BRANCH: ${{ github.head_ref || github.ref_name }}
         run: |
-          # Assets go alongside the binary (flat layout matching local deploy)
-          echo "Extracting generalszh.7z into: $GAME_DIR"
-          7z x -p"${{ secrets.ASSETS_KEY }}" "$GITHUB_WORKSPACE/ci-assets-repo/generalszh.7z" -o"$GAME_DIR" -y
-          echo "Big files found:"
-          ls "$GAME_DIR/"*.big 2>/dev/null | head -10 || echo "(none found - verify archive contents)"
+          # GeneralsX @build fbraz3 24/06/2026 Support checking out current branch if present in assets/replays repo.
+          resolve_remote_rev() {
+            local remote_url="$1"
+            local rev=""
+            if [ "$TARGET_BRANCH" != "main" ] && [ -n "$TARGET_BRANCH" ]; then
+              rev="$(git ls-remote --heads "$remote_url" "refs/heads/$TARGET_BRANCH" 2>/dev/null | awk 'NR==1 {print $1}')"
+            fi
+            if [ -z "$rev" ]; then
+              rev="$(git ls-remote --heads "$remote_url" "refs/heads/main" 2>/dev/null | awk 'NR==1 {print $1}')"
+            fi
+            printf '%s' "$rev"
+          }
 
-      - name: Extract game assets (macOS)
-        if: env.HAS_ASSETS_KEY == 'true' && inputs.platform == 'macos'
+          RESOLVED_REV=""
+          if [ "$PLATFORM" = "macos" ] && [ "$MACOS_RUNNER" = "local" ] && [ -f /tmp/cached-assets/.complete ] && [ -d /tmp/cached-assets/generalszh ] && [ -d /tmp/cached-assets/generals ]; then
+            RESOLVED_REV="$(resolve_remote_rev https://gitlab.com/fbraz3/generalsx-test-files.git)"
+            if [ -z "$RESOLVED_REV" ]; then
+              RESOLVED_REV="$(resolve_remote_rev https://github.com/generalsx-project/generalsx-test-files.git)"
+            fi
+            CACHED_REV="$(cat /tmp/cached-assets/.complete 2>/dev/null || true)"
+            if [ -n "$RESOLVED_REV" ] && [ "$CACHED_REV" = "v3:$RESOLVED_REV" ]; then
+              echo "✅ Reusing verified /tmp/cached-assets ($RESOLVED_REV) on local-mac"
+              echo "ASSETS_CACHE_HIT=true" >> "$GITHUB_ENV"
+              exit 0
+            fi
+          fi
+
+          clone_success=true
+          git clone https://gitlab.com/fbraz3/generalsx-test-files.git ci-assets-repo || clone_success=false
+          if [ "$clone_success" = true ]; then
+            cd ci-assets-repo
+            if [ "$TARGET_BRANCH" != "main" ] && [ -n "$TARGET_BRANCH" ]; then
+              if git ls-remote --heads origin "$TARGET_BRANCH" | grep -q "refs/heads/$TARGET_BRANCH"; then
+                echo "Branch $TARGET_BRANCH exists on GitLab. Checking out..."
+                git fetch origin "$TARGET_BRANCH"
+                git checkout "$TARGET_BRANCH"
+              fi
+            fi
+            git lfs install
+            if git lfs pull; then
+              echo "Successfully cloned and pulled LFS from GitLab."
+            else
+              echo "GitLab LFS pull failed. Falling back to GitHub..."
+              cd ..
+              rm -rf ci-assets-repo
+              clone_success=false
+            fi
+          else
+            echo "GitLab clone failed. Cleaning up and falling back to GitHub..."
+            rm -rf ci-assets-repo
+          fi
+          if [ "$clone_success" = false ]; then
+            git clone https://github.com/generalsx-project/generalsx-test-files.git ci-assets-repo
+            cd ci-assets-repo
+            if [ "$TARGET_BRANCH" != "main" ] && [ -n "$TARGET_BRANCH" ]; then
+              if git ls-remote --heads origin "$TARGET_BRANCH" | grep -q "refs/heads/$TARGET_BRANCH"; then
+                echo "Branch $TARGET_BRANCH exists on GitHub. Checking out..."
+                git fetch origin "$TARGET_BRANCH"
+                git checkout "$TARGET_BRANCH"
+              fi
+            fi
+            git lfs install
+            git lfs pull
+          fi
+
+          ACTUAL_REV="$(git -C "$GITHUB_WORKSPACE/ci-assets-repo" rev-parse HEAD)"
+          echo "RESOLVED_ASSETS_REV=$ACTUAL_REV" >> "$GITHUB_ENV"
+
+
+      - name: Extract game assets to cache (only on cache miss)
+        if: steps.cache-assets.outputs.cache-hit != 'true' && env.ASSETS_CACHE_HIT != 'true'
         run: |
-          # Assets go into the bin/ dir alongside the binary.
-          # CNC_GENERALS_ZH_PATH env var points the game to this directory.
-          echo "Extracting generalszh.7z into: $GAME_DIR"
-          7z x -p"${{ secrets.ASSETS_KEY }}" "$GITHUB_WORKSPACE/ci-assets-repo/generalszh.7z" -o"$GAME_DIR" -y
-          echo "Big files found:"
-          ls "$GAME_DIR/"*.big 2>/dev/null | head -10 || echo "(none found - verify archive contents)"
+          rm -rf /tmp/cached-assets-staging /tmp/cached-assets
+          mkdir -p /tmp/cached-assets-staging/generalszh /tmp/cached-assets-staging/generals
+          7z x -p"${{ secrets.ASSETS_KEY }}" "$GITHUB_WORKSPACE/ci-assets-repo/generalszh.7z" -o"/tmp/cached-assets-staging/generalszh" -y
+          7z x -p"${{ secrets.ASSETS_KEY }}" "$GITHUB_WORKSPACE/ci-assets-repo/generals.7z" -o"/tmp/cached-assets-staging/generals" -y
+          printf 'v3:%s\n' "${RESOLVED_ASSETS_REV:-unknown}" > /tmp/cached-assets-staging/.complete
+          mv /tmp/cached-assets-staging /tmp/cached-assets
+
+      - name: Install game assets (Linux)
+        if: inputs.platform == 'linux'
+        run: |
+          echo "Copying Zero Hour game assets from cache into: $GAME_DIR"
+          cp -r /tmp/cached-assets/generalszh/. "$GAME_DIR/"
+          echo "ZH Big files found:"
+          ls "$GAME_DIR/"*.big 2>/dev/null | head -10 || echo "(none found)"
+          echo "Base Generals Big files found:"
+          ls /tmp/cached-assets/generals/*.big 2>/dev/null | head -10 || echo "(none found)"
+
+      - name: Install game assets (macOS)
+        if: inputs.platform == 'macos'
+        run: |
+          echo "Copying Zero Hour game assets from cache into: $GAME_DIR"
+          cp -r /tmp/cached-assets/generalszh/. "$GAME_DIR/"
+          echo "ZH Big files found:"
+          ls "$GAME_DIR/"*.big 2>/dev/null | head -10 || echo "(none found)"
+          echo "Base Generals Big files found:"
+          ls /tmp/cached-assets/generals/*.big 2>/dev/null | head -10 || echo "(none found)"
 
       # -----------------------------------------------------------------------
       # 5. Check out replay repo and install maps + platform-specific replays
       #    Repo structure: GeneralsXZH/Maps/<MapFolder>/  GeneralsXZH/Replays/<platform>_*.rep
       # -----------------------------------------------------------------------
-      - name: Checkout replay files repo
-        if: env.HAS_ASSETS_KEY == 'true'
-        uses: actions/checkout@v6
+      - name: Resolve replay repo revision
+        if: inputs.platform != 'macos' || inputs.macos-runner != 'local'
+        id: resolve-replays-rev
+        env:
+          TARGET_BRANCH: ${{ github.head_ref || github.ref_name }}
+        run: |
+          resolve_remote_rev() {
+            local remote_url="$1"
+            local rev=""
+            if [ "$TARGET_BRANCH" != "main" ] && [ -n "$TARGET_BRANCH" ]; then
+              rev="$(git ls-remote --heads "$remote_url" "refs/heads/$TARGET_BRANCH" 2>/dev/null | awk 'NR==1 {print $1}')"
+            fi
+            if [ -z "$rev" ]; then
+              rev="$(git ls-remote --heads "$remote_url" "refs/heads/main" 2>/dev/null | awk 'NR==1 {print $1}')"
+            fi
+            printf '%s' "$rev"
+          }
+
+          REV="$(resolve_remote_rev https://gitlab.com/fbraz3/generalsx-replays.git)"
+          if [ -z "$REV" ]; then
+            REV="$(resolve_remote_rev https://github.com/generalsx-project/GeneralsXReplays.git)"
+          fi
+          echo "Resolved replays revision: ${REV:-unknown}"
+          echo "rev=$REV" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Replay Files
+        if: (inputs.platform != 'macos' || inputs.macos-runner != 'local') && steps.resolve-replays-rev.outputs.rev != ''
+        id: cache-replays
+        uses: actions/cache@v5
         with:
-          repository: fbraz3/GeneralsXReplays
           path: ci-replays-repo
+          key: replay-files-cache-v2-${{ steps.resolve-replays-rev.outputs.rev }}
+
+      - name: Clone replay files repo (GitLab with GitHub fallback)
+        if: steps.cache-replays.outputs.cache-hit != 'true'
+        env:
+          RESOLVED_REV: ${{ steps.resolve-replays-rev.outputs.rev }}
+        run: |
+          # GeneralsX @build fbraz3 24/06/2026 Clone replays from GitLab with GitHub fallback and pin to the resolved revision.
+          TARGET_BRANCH="${{ github.head_ref || github.ref_name }}"
+          checkout_resolved_or_branch() {
+            if [ -n "$RESOLVED_REV" ]; then
+              if git checkout --detach "$RESOLVED_REV" 2>/dev/null || (git fetch origin "$RESOLVED_REV" 2>/dev/null && git checkout --detach "$RESOLVED_REV" 2>/dev/null); then
+                return 0
+              fi
+              return 1
+            fi
+            if [ "$TARGET_BRANCH" != "main" ] && [ -n "$TARGET_BRANCH" ]; then
+              if git ls-remote --heads origin "$TARGET_BRANCH" | grep -q "refs/heads/$TARGET_BRANCH"; then
+                echo "Branch $TARGET_BRANCH exists. Checking out..."
+                git fetch origin "$TARGET_BRANCH" || return 1
+                git checkout "$TARGET_BRANCH" || return 1
+              fi
+            fi
+            return 0
+          }
+
+          clone_success=true
+          git clone https://gitlab.com/fbraz3/generalsx-replays.git ci-replays-repo || clone_success=false
+          if [ "$clone_success" = true ]; then
+            if (cd ci-replays-repo && checkout_resolved_or_branch); then
+              echo "Successfully cloned replays from GitLab."
+            else
+              echo "GitLab clone did not contain resolved revision $RESOLVED_REV. Falling back to GitHub..."
+              clone_success=false
+              rm -rf ci-replays-repo
+            fi
+          else
+            echo "GitLab clone failed. Cleaning up and falling back to GitHub..."
+            rm -rf ci-replays-repo
+          fi
+          if [ "$clone_success" = false ]; then
+            git clone https://github.com/generalsx-project/GeneralsXReplays.git ci-replays-repo
+            (cd ci-replays-repo && checkout_resolved_or_branch)
+            echo "Successfully cloned replays from GitHub."
+          fi
+
+          if [ -n "$RESOLVED_REV" ]; then
+            ACTUAL_REV="$(git -C ci-replays-repo rev-parse HEAD)"
+            if [ "$ACTUAL_REV" != "$RESOLVED_REV" ]; then
+              echo "::error::Checked out replay revision $ACTUAL_REV does not match resolved cache key revision $RESOLVED_REV"
+              exit 1
+            fi
+          fi
 
       - name: Set up user data directories (Linux)
-        if: env.HAS_ASSETS_KEY == 'true' && (inputs.platform == 'linux' || inputs.platform == 'linux-flatpak')
+        if: inputs.platform == 'linux' || inputs.platform == 'linux-flatpak' || inputs.platform == 'wasm'
         run: |
           USER_DATA="$HOME/.local/share/GeneralsX/GeneralsZH"
           MAPS_DIR="$USER_DATA/Maps"
@@ -210,33 +447,46 @@ jobs:
             ls -la "$MAPS_DIR/"
           fi
 
-          # Install platform-specific replays
-          REPLAY_COUNT=$(ls "$GITHUB_WORKSPACE/ci-replays-repo/GeneralsXZH/Replays"/linux_*.rep 2>/dev/null | wc -l)
+          # Install all replays
+          REPLAY_COUNT=$(ls "$GITHUB_WORKSPACE/ci-replays-repo/GeneralsXZH/Replays"/*.rep 2>/dev/null | wc -l)
           if [ "$REPLAY_COUNT" -eq 0 ]; then
-            echo "WARNING: No linux_*.rep files found in replay repo"
+            echo "WARNING: No .rep files found in replay repo"
           else
-            cp "$GITHUB_WORKSPACE/ci-replays-repo/GeneralsXZH/Replays"/linux_*.rep "$REPLAYS_DIR/"
+            cp "$GITHUB_WORKSPACE/ci-replays-repo/GeneralsXZH/Replays"/*.rep "$REPLAYS_DIR/"
             echo "Replays installed ($REPLAY_COUNT files):"
             ls -la "$REPLAYS_DIR/"
           fi
 
           echo "USER_DATA=$USER_DATA" >> $GITHUB_ENV
 
-      - name: Extract game assets (Linux Flatpak)
-        if: env.HAS_ASSETS_KEY == 'true' && inputs.platform == 'linux-flatpak'
+      - name: Install game assets (Linux Flatpak)
+        if: inputs.platform == 'linux-flatpak'
         run: |
-          # For Flatpak replay tests assets must be in xdg-data path visible to sandbox.
-          echo "Extracting generalszh.7z into: $USER_DATA"
-          7z x -p"${{ secrets.ASSETS_KEY }}" "$GITHUB_WORKSPACE/ci-assets-repo/generalszh.7z" -o"$USER_DATA" -y
-          echo "Big files found:"
-          ls "$USER_DATA/"*.big 2>/dev/null | head -10 || echo "(none found - verify archive contents)"
+          # GeneralsX @bugfix fbraz3 28/11/2026 Stage retail ZH/Generals BIGs in ~/GeneralsX (covered by --filesystem=~/GeneralsX:create)
+          # instead of $USER_DATA (~/.local/share/GeneralsX/GeneralsZH), which Flatpak bind-mounts via xdg-data/GeneralsX:create.
+          # Keeping install assets separate from user Maps/ prevents user Maps/MapCache.ini in cwd from shadowing MapsZH.big.
+          ZH_INSTALL_DIR="$HOME/GeneralsX/GeneralsZH"
+          GENERALS_USER_DATA="$HOME/GeneralsX/Generals"
+          mkdir -p "$ZH_INSTALL_DIR" "$GENERALS_USER_DATA"
+          echo "Copying Zero Hour game assets from cache into: $ZH_INSTALL_DIR"
+          cp -r /tmp/cached-assets/generalszh/. "$ZH_INSTALL_DIR/"
+          echo "Copying Base Generals game assets from cache into: $GENERALS_USER_DATA"
+          cp -r /tmp/cached-assets/generals/. "$GENERALS_USER_DATA/"
+          echo "ZH Big files found:"
+          ls "$ZH_INSTALL_DIR/"*.big 2>/dev/null | head -10 || echo "(none found)"
+          echo "Base Generals Big files found:"
+          ls "$GENERALS_USER_DATA/"*.big 2>/dev/null | head -10 || echo "(none found)"
+          echo "ZH_INSTALL_DIR=$ZH_INSTALL_DIR" >> $GITHUB_ENV
+          echo "GENERALS_USER_DATA=$GENERALS_USER_DATA" >> $GITHUB_ENV
+
 
       - name: Set up user data directories (macOS)
-        if: env.HAS_ASSETS_KEY == 'true' && inputs.platform == 'macos'
+        if: inputs.platform == 'macos'
         run: |
           USER_DATA="$HOME/Library/Application Support/GeneralsX/GeneralsZH"
           MAPS_DIR="$USER_DATA/Maps"
           REPLAYS_DIR="$USER_DATA/Replays"
+          rm -rf "$MAPS_DIR" "$REPLAYS_DIR"
           mkdir -p "$MAPS_DIR" "$REPLAYS_DIR"
 
           # Install custom maps (includes MapCache.ini)
@@ -246,12 +496,12 @@ jobs:
             ls -la "$MAPS_DIR/"
           fi
 
-          # Install platform-specific replays
-          REPLAY_COUNT=$(ls "$GITHUB_WORKSPACE/ci-replays-repo/GeneralsXZH/Replays"/macos_*.rep 2>/dev/null | wc -l)
+          # Install all replays
+          REPLAY_COUNT=$(ls "$GITHUB_WORKSPACE/ci-replays-repo/GeneralsXZH/Replays"/*.rep 2>/dev/null | wc -l)
           if [ "$REPLAY_COUNT" -eq 0 ]; then
-            echo "WARNING: No macos_*.rep files found in replay repo"
+            echo "WARNING: No .rep files found in replay repo"
           else
-            cp "$GITHUB_WORKSPACE/ci-replays-repo/GeneralsXZH/Replays"/macos_*.rep "$REPLAYS_DIR/"
+            cp "$GITHUB_WORKSPACE/ci-replays-repo/GeneralsXZH/Replays"/*.rep "$REPLAYS_DIR/"
             echo "Replays installed ($REPLAY_COUNT files):"
             ls -la "$REPLAYS_DIR/"
           fi
@@ -267,7 +517,7 @@ jobs:
       # 6. Run headless replay tests
       # -----------------------------------------------------------------------
       - name: Run headless replay tests (Linux)
-        if: env.HAS_ASSETS_KEY == 'true' && inputs.platform == 'linux'
+        if: inputs.platform == 'linux'
         run: |
           PASS=0
           FAIL=0
@@ -282,6 +532,7 @@ jobs:
           export SDL_AUDIODRIVER=dummy
           # Force lavapipe (CPU Vulkan) - no GPU available on GitHub runners
           export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+          export CNC_GENERALS_PATH="/tmp/cached-assets/generals"
 
           # GeneralsX @bugfix GitHubCopilot 17/05/2026 Restore deterministic replay report table with per-file pass/fail status on Linux CI.
           echo "### Replay Test Results (linux)" >> $GITHUB_STEP_SUMMARY
@@ -302,15 +553,29 @@ jobs:
             #echo "$OUTPUT" | grep -iE "\[GeneralsX\]|Simulating|Elapsed|CRC|MISMATCH|returned with code|Cannot open replay|FATAL" || true
             echo "$OUTPUT"
 
-            if [ $CODE -eq 0 ]; then
+            HAS_CHECKPOINT=false
+            HAS_CRC_ERROR=false
+            if echo "$OUTPUT" | grep -q "REPLAY_CRC_CHECKPOINT"; then
+              HAS_CHECKPOINT=true
+            fi
+            if echo "$OUTPUT" | grep -qE "REPLAY_CRC_MISMATCH|REPLAY_CRC_NOT_VERIFIED"; then
+              HAS_CRC_ERROR=true
+            fi
+
+            if [ $CODE -eq 0 ] && [ "$HAS_CHECKPOINT" = true ] && [ "$HAS_CRC_ERROR" = false ]; then
               PASS=$((PASS + 1))
-              echo "PASS"
-              echo "| \`$NAME\` | PASS | exit 0 |" >> $GITHUB_STEP_SUMMARY
+              CRC_LINE=$(echo "$OUTPUT" | grep "REPLAY_CRC_CHECKPOINT" | head -n 1 | tr '|' '/')
+              echo "PASS ($CRC_LINE)"
+              echo "| \`$NAME\` | PASS | exit 0; $CRC_LINE |" >> $GITHUB_STEP_SUMMARY
             else
               FAIL=$((FAIL + 1))
-              DETAIL=$(echo "$OUTPUT" | grep -iE "Error|CRC|MISMATCH|Exiting|FATAL|returned with code|Cannot open replay|FATAL" | tail -3 | tr '\n' ' ' | tr '|' '/')
-              [ -n "$DETAIL" ] || DETAIL="no filtered diagnostics"
-              echo "FAIL (exit $CODE)"
+              if [ $CODE -eq 0 ] && [ "$HAS_CHECKPOINT" = false ]; then
+                DETAIL="exit 0 but no REPLAY_CRC_CHECKPOINT observed (CRC was not compared)"
+              else
+                DETAIL=$(echo "$OUTPUT" | grep -iE "Error|CRC|MISMATCH|NOT_VERIFIED|Exiting|FATAL|returned with code|Cannot open replay" | tail -3 | tr '\n' ' ' | tr '|' '/')
+                [ -n "$DETAIL" ] || DETAIL="no filtered diagnostics"
+              fi
+              echo "FAIL (exit $CODE: $DETAIL)"
               echo "| \`$NAME\` | FAIL | exit $CODE: $DETAIL |" >> $GITHUB_STEP_SUMMARY
             fi
 
@@ -329,7 +594,7 @@ jobs:
           fi
 
       - name: Run headless replay tests (Linux Flatpak)
-        if: env.HAS_ASSETS_KEY == 'true' && inputs.platform == 'linux-flatpak'
+        if: inputs.platform == 'linux-flatpak'
         run: |
           PASS=0
           FAIL=0
@@ -350,22 +615,36 @@ jobs:
             echo "=== $NAME ==="
 
             set +e
-            OUTPUT=$(timeout 180 flatpak run --env=SDL_VIDEODRIVER=dummy --env=SDL_AUDIODRIVER=dummy --env=DXVK_LOG_LEVEL=none com.fbraz3.GeneralsXZH -headless -replay "$rep" 2>&1)
+            OUTPUT=$(timeout 180 flatpak run --env=SDL_VIDEODRIVER=dummy --env=SDL_AUDIODRIVER=dummy --env=DXVK_LOG_LEVEL=none --env=CNC_GENERALS_ZH_PATH="$ZH_INSTALL_DIR" --env=CNC_GENERALS_PATH="$GENERALS_USER_DATA" com.fbraz3.GeneralsXZH -headless -replay "$rep" 2>&1)
             CODE=$?
             set -e
 
             #echo "$OUTPUT" | grep -iE "\[GeneralsX\]|Simulating|Elapsed|CRC|MISMATCH|returned with code|Cannot open replay|FATAL" || true
             echo "$OUTPUT"
 
-            if [ $CODE -eq 0 ]; then
+            HAS_CHECKPOINT=false
+            HAS_CRC_ERROR=false
+            if echo "$OUTPUT" | grep -q "REPLAY_CRC_CHECKPOINT"; then
+              HAS_CHECKPOINT=true
+            fi
+            if echo "$OUTPUT" | grep -qE "REPLAY_CRC_MISMATCH|REPLAY_CRC_NOT_VERIFIED"; then
+              HAS_CRC_ERROR=true
+            fi
+
+            if [ $CODE -eq 0 ] && [ "$HAS_CHECKPOINT" = true ] && [ "$HAS_CRC_ERROR" = false ]; then
               PASS=$((PASS + 1))
-              echo "PASS"
-              echo "| \`$NAME\` | PASS | exit 0 |" >> $GITHUB_STEP_SUMMARY
+              CRC_LINE=$(echo "$OUTPUT" | grep "REPLAY_CRC_CHECKPOINT" | head -n 1 | tr '|' '/')
+              echo "PASS ($CRC_LINE)"
+              echo "| \`$NAME\` | PASS | exit 0; $CRC_LINE |" >> $GITHUB_STEP_SUMMARY
             else
               FAIL=$((FAIL + 1))
-              DETAIL=$(echo "$OUTPUT" | grep -iE "Error|CRC|MISMATCH|Exiting|FATAL|returned with code|Cannot open replay|FATAL" | tail -3 | tr '\n' ' ' | tr '|' '/')
-              [ -n "$DETAIL" ] || DETAIL="no filtered diagnostics"
-              echo "FAIL (exit $CODE)"
+              if [ $CODE -eq 0 ] && [ "$HAS_CHECKPOINT" = false ]; then
+                DETAIL="exit 0 but no REPLAY_CRC_CHECKPOINT observed (CRC was not compared)"
+              else
+                DETAIL=$(echo "$OUTPUT" | grep -iE "Error|CRC|MISMATCH|NOT_VERIFIED|Exiting|FATAL|returned with code|Cannot open replay" | tail -3 | tr '\n' ' ' | tr '|' '/')
+                [ -n "$DETAIL" ] || DETAIL="no filtered diagnostics"
+              fi
+              echo "FAIL (exit $CODE: $DETAIL)"
               echo "| \`$NAME\` | FAIL | exit $CODE: $DETAIL |" >> $GITHUB_STEP_SUMMARY
             fi
 
@@ -384,7 +663,7 @@ jobs:
           fi
 
       - name: Run headless replay tests (macOS)
-        if: env.HAS_ASSETS_KEY == 'true' && inputs.platform == 'macos'
+        if: inputs.platform == 'macos'
         run: |
           PASS=0
           FAIL=0
@@ -396,8 +675,9 @@ jobs:
           export DYLD_FALLBACK_LIBRARY_PATH="$APP_RESOURCES/lib:${DYLD_FALLBACK_LIBRARY_PATH:-}"
           export DXVK_WSI_DRIVER=SDL3
           export DXVK_LOG_LEVEL=none
-          # Point the game to the extracted assets dir (bin/ alongside the binary)
+          # Point the game to the extracted assets dir (bin/ alongside the binary) and base Generals dir
           export CNC_GENERALS_ZH_PATH="$GAME_DIR"
+          export CNC_GENERALS_PATH="/tmp/cached-assets/generals"
           # Use MoltenVK bundled inside the .app
           if [ -f "$APP_RESOURCES/MoltenVK_icd.json" ]; then
             export VK_ICD_FILENAMES="$APP_RESOURCES/MoltenVK_icd.json"
@@ -426,15 +706,29 @@ jobs:
             #echo "$OUTPUT" | grep -iE "\[GeneralsX\]|Simulating|Elapsed|CRC|MISMATCH|returned with code|Cannot open replay|FATAL" || true
             echo "$OUTPUT"
 
-            if [ $CODE -eq 0 ]; then
+            HAS_CHECKPOINT=false
+            HAS_CRC_ERROR=false
+            if echo "$OUTPUT" | grep -q "REPLAY_CRC_CHECKPOINT"; then
+              HAS_CHECKPOINT=true
+            fi
+            if echo "$OUTPUT" | grep -qE "REPLAY_CRC_MISMATCH|REPLAY_CRC_NOT_VERIFIED"; then
+              HAS_CRC_ERROR=true
+            fi
+
+            if [ $CODE -eq 0 ] && [ "$HAS_CHECKPOINT" = true ] && [ "$HAS_CRC_ERROR" = false ]; then
               PASS=$((PASS + 1))
-              echo "PASS"
-              echo "| \`$NAME\` | PASS | exit 0 |" >> $GITHUB_STEP_SUMMARY
+              CRC_LINE=$(echo "$OUTPUT" | grep "REPLAY_CRC_CHECKPOINT" | head -n 1 | tr '|' '/')
+              echo "PASS ($CRC_LINE)"
+              echo "| \`$NAME\` | PASS | exit 0; $CRC_LINE |" >> $GITHUB_STEP_SUMMARY
             else
               FAIL=$((FAIL + 1))
-              DETAIL=$(echo "$OUTPUT" | grep -iE "Error|CRC|MISMATCH|Exiting|FATAL|returned with code|Cannot open replay|FATAL" | tail -3 | tr '\n' ' ' | tr '|' '/')
-              [ -n "$DETAIL" ] || DETAIL="no filtered diagnostics"
-              echo "FAIL (exit $CODE)"
+              if [ $CODE -eq 0 ] && [ "$HAS_CHECKPOINT" = false ]; then
+                DETAIL="exit 0 but no REPLAY_CRC_CHECKPOINT observed (CRC was not compared)"
+              else
+                DETAIL=$(echo "$OUTPUT" | grep -iE "Error|CRC|MISMATCH|NOT_VERIFIED|Exiting|FATAL|returned with code|Cannot open replay" | tail -3 | tr '\n' ' ' | tr '|' '/')
+                [ -n "$DETAIL" ] || DETAIL="no filtered diagnostics"
+              fi
+              echo "FAIL (exit $CODE: $DETAIL)"
               echo "| \`$NAME\` | FAIL | exit $CODE: $DETAIL |" >> $GITHUB_STEP_SUMMARY
             fi
 
@@ -446,6 +740,73 @@ jobs:
 
           if [ $FAIL -gt 0 ]; then
             echo "::error::$FAIL replay(s) failed on macos"
+            exit 1
+          fi
+          if [ $((PASS + FAIL)) -eq 0 ]; then
+            echo "::warning::No replay files were found to test"
+          fi
+
+      - name: Run headless replay tests (WASM)
+        if: inputs.platform == 'wasm'
+        run: |
+          PASS=0
+          FAIL=0
+
+          echo "### Replay Test Results (wasm)" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "| Replay | Result | Details |" >> $GITHUB_STEP_SUMMARY
+          echo "|--------|--------|---------|" >> $GITHUB_STEP_SUMMARY
+
+          for rep in "$USER_DATA/Replays"/*.rep; do
+            [ -f "$rep" ] || continue
+            NAME=$(basename "$rep")
+            echo "=== $NAME ==="
+
+            set +e
+            OUTPUT=$(timeout 180 node "$GAME_DIR/run-wasm-replay.mjs" "$rep" \
+              --runtime "$GAME_DIR/GeneralsXZH.js" \
+              --zh-dir /tmp/cached-assets/generalszh \
+              --gen-dir /tmp/cached-assets/generals \
+              --user-data "$USER_DATA" 2>&1)
+            CODE=$?
+            set -e
+
+            echo "$OUTPUT"
+
+            HAS_CHECKPOINT=false
+            HAS_CRC_ERROR=false
+            if echo "$OUTPUT" | grep -q "REPLAY_CRC_CHECKPOINT"; then
+              HAS_CHECKPOINT=true
+            fi
+            if echo "$OUTPUT" | grep -qE "REPLAY_CRC_MISMATCH|REPLAY_CRC_NOT_VERIFIED"; then
+              HAS_CRC_ERROR=true
+            fi
+
+            if [ $CODE -eq 0 ] && [ "$HAS_CHECKPOINT" = true ] && [ "$HAS_CRC_ERROR" = false ]; then
+              PASS=$((PASS + 1))
+              CRC_LINE=$(echo "$OUTPUT" | grep "REPLAY_CRC_CHECKPOINT" | head -n 1 | tr '|' '/')
+              echo "PASS ($CRC_LINE)"
+              echo "| \`$NAME\` | PASS | exit 0; $CRC_LINE |" >> $GITHUB_STEP_SUMMARY
+            else
+              FAIL=$((FAIL + 1))
+              if [ $CODE -eq 0 ] && [ "$HAS_CHECKPOINT" = false ]; then
+                DETAIL="exit 0 but no REPLAY_CRC_CHECKPOINT observed (CRC was not compared)"
+              else
+                DETAIL=$(echo "$OUTPUT" | grep -iE "Error|CRC|MISMATCH|NOT_VERIFIED|Exiting|FATAL|returned with code|Cannot open replay" | tail -3 | tr '\n' ' ' | tr '|' '/')
+                [ -n "$DETAIL" ] || DETAIL="no filtered diagnostics"
+              fi
+              echo "FAIL (exit $CODE: $DETAIL)"
+              echo "| \`$NAME\` | FAIL | exit $CODE: $DETAIL |" >> $GITHUB_STEP_SUMMARY
+            fi
+
+            echo ""
+          done
+
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Results: $PASS passed, $FAIL failed**" >> $GITHUB_STEP_SUMMARY
+
+          if [ $FAIL -gt 0 ]; then
+            echo "::error::$FAIL replay(s) failed on wasm"
             exit 1
           fi
           if [ $((PASS + FAIL)) -eq 0 ]; then

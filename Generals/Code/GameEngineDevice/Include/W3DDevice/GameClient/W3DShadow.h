@@ -24,12 +24,15 @@
 
 #pragma once
 
-#include "matrix4.h"
+#include "WWMath/matrix4.h"
 #include "GameClient/Shadow.h"
 
 class Drawable;	//forward reference
 
 // ShadowManager -------------------------------------------------------------
+// GeneralsX @bugfix Claude 30/11/2026 Not a DX8_CleanupHook: BaseHeightMapRenderObjClass already releases and reacquires the
+// shadow resources on every device reset. Registering here as well ran ReAcquireResources twice per reset, orphaning a
+// D3DPOOL_DEFAULT index buffer that made every later IDirect3DDevice9::Reset fail on native Windows Direct3D 9.
 class W3DShadowManager
 {
 
@@ -58,13 +61,20 @@ public:
 	// rendering
 	void RenderShadows();
 	void ReleaseResources();
-	Bool ReAcquireResources();
+	void ReAcquireResources();
 
 protected:
 
 		Bool	m_isShadowScene;	///<flag if current scene needs shadows.  No shadows on pre-pass and 2D.
 		UnsignedInt m_shadowColor;	///<color and alpha for all shadows in scene.
 		Int m_stencilShadowMask;
+
 };
 
 extern W3DShadowManager *TheW3DShadowManager;
+
+// GeneralsX @feature Olcay Seygan / Ilyas Akin 08/10/2026 Enhanced off-screen caster shadow frustum testing
+class FrustumClass;
+class SphereClass;
+Bool shadowCanReachView( const FrustumClass &view, const SphereClass &body, Real groundZ, Real runX, Real runY );
+Bool volumeShadowCanReachView( const FrustumClass &view, const SphereClass &body, Real groundZ );

@@ -7,44 +7,262 @@ permissions:
 on:
   workflow_call:
     inputs:
-      game:
-        required: true
-        type: string
-        description: "Game to build (GeneralsMD, Generals)"
-      preset:
+      checkout_ref:
         required: false
         type: string
-        default: "windows64-deploy"
-        description: "CMake preset for Windows"
+        default: ""
+        description: "Git ref to checkout (branch, tag, or SHA). Leaves empty for default."
   workflow_dispatch:
-    inputs:
-      game:
-        type: choice
-        description: "Game to build"
-        options:
-          - GeneralsMD
-          - Generals
-        default: GeneralsMD
-      preset:
-        type: choice
-        description: "CMake preset for Windows"
-        options:
-          - windows64-deploy
-        default: windows64-deploy
 
 jobs:
   build-windows:
-    name: ${{ inputs.game }}@${{ inputs.preset }}
-    runs-on: windows-latest
-    timeout-minutes: 5
+    name: ${{ matrix.game.id }} x64
+    runs-on: windows-2022
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        game:
+          - id: generalsxzh
+            name: Zero Hour
+            target: z_generals
+            folder: GeneralsMD
+            exe: GeneralsXZH.exe
+            pdb: GeneralsXZH.pdb
+            build_zh: "ON"
+            build_generals: "OFF"
+            artifact_name: windows-x64-GeneralsXZH.zip
+            ci_artifact_name: windows-x64-GeneralsXZH-replay-test-only.zip
+          - id: generalsx
+            name: Generals Base
+            target: g_generals
+            folder: Generals
+            exe: GeneralsX.exe
+            pdb: GeneralsX.pdb
+            build_zh: "OFF"
+            build_generals: "ON"
+            artifact_name: windows-x64-GeneralsX.zip
+            ci_artifact_name: windows-x64-GeneralsX-ci-only.zip
 
     steps:
-      - name: Not Yet Implemented
-        shell: bash
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.checkout_ref || github.ref }}
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Configure MSVC x64
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Resolve MSVC ABI cache key
+        id: toolchain_id
+        shell: pwsh
         run: |
-          echo "Windows build (SDL3 + DXVK + OpenAL 64-bit) is not yet implemented."
-          echo "See docs/WORKDIR/phases/ for the Windows roadmap."
-          echo ""
-          echo "To run the real build, switch to the branch that has Windows support"
-          echo "and re-run this workflow from that branch."
-          exit 0
+          $vcVer = ($env:VCToolsVersion -replace '[^0-9A-Za-z._-]', '')
+          $vsVer = ($env:VSCMD_VER -replace '[^0-9A-Za-z._-]', '')
+          $sdkVer = ($env:WindowsSDKVersion -replace '[^0-9A-Za-z._-]', '')
+          if (-not $vcVer) { $vcVer = "unknown" }
+          if (-not $vsVer) { $vsVer = "unknown" }
+          if (-not $sdkVer) { $sdkVer = "unknown" }
+          $clCmd = Get-Command cl.exe -ErrorAction SilentlyContinue
+          $clHash = if ($clCmd -and (Test-Path $clCmd.Source)) {
+            (Get-FileHash -Path $clCmd.Source -Algorithm SHA256).Hash.Substring(0, 8).ToLowerInvariant()
+          } else {
+            "unknown"
+          }
+          $abi = "vc${vcVer}-vs${vsVer}-sdk${sdkVer}-cl${clHash}"
+          Write-Host "Resolved MSVC ABI key segment: $abi"
+          "msvc_abi=$abi" >> $env:GITHUB_OUTPUT
+
+      - name: Setup vcpkg
+        uses: lukka/run-vcpkg@v11
+        with:
+          vcpkgGitCommitId: 'ffc071e0c08432c60c9b64f00334c0227667931b'
+          runVcpkgInstall: false
+          doNotCache: true
+
+      - name: Restore vcpkg binary cache
+        id: vcpkg_cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ github.workspace }}/vcpkg-bincache
+          key: vcpkg-bincache-v7-${{ runner.os }}-x64-${{ steps.toolchain_id.outputs.msvc_abi }}-${{ hashFiles('vcpkg.json', 'vcpkg-lock.json', 'cmake/ports/**', 'cmake/triplets/**') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            vcpkg-bincache-v7-${{ runner.os }}-x64-${{ steps.toolchain_id.outputs.msvc_abi }}-${{ hashFiles('vcpkg.json', 'vcpkg-lock.json', 'cmake/ports/**', 'cmake/triplets/**') }}-
+            vcpkg-bincache-v7-${{ runner.os }}-x64-${{ steps.toolchain_id.outputs.msvc_abi }}-
+
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.9
+
+      - name: Restore sccache
+        id: sccache_cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ github.workspace }}/sccache-cache
+          key: sccache-win64-${{ matrix.game.id }}-${{ steps.toolchain_id.outputs.msvc_abi }}-${{ github.sha }}
+          restore-keys: |
+            sccache-win64-${{ matrix.game.id }}-${{ steps.toolchain_id.outputs.msvc_abi }}-
+            sccache-win64-${{ matrix.game.id }}-
+
+      - name: Configure vcpkg and sccache directories
+        shell: pwsh
+        run: |
+          $cacheDir = "${{ github.workspace }}/vcpkg-bincache"
+          $sccacheDir = "${{ github.workspace }}/sccache-cache"
+          New-Item -ItemType Directory -Force -Path $cacheDir, $sccacheDir | Out-Null
+          "VCPKG_DEFAULT_BINARY_CACHE=$cacheDir" >> $env:GITHUB_ENV
+          "VCPKG_BINARY_SOURCES=clear;files,$cacheDir,readwrite" >> $env:GITHUB_ENV
+          "VCPKG_OVERLAY_TRIPLETS=${{ github.workspace }}/cmake/triplets" >> $env:GITHUB_ENV
+          "VCPKG_OVERLAY_PORTS=${{ github.workspace }}/cmake/ports" >> $env:GITHUB_ENV
+          "SCCACHE_DIR=$sccacheDir" >> $env:GITHUB_ENV
+          "SCCACHE_CACHE_SIZE=2G" >> $env:GITHUB_ENV
+
+      - name: Configure
+        id: configure
+        shell: pwsh
+        env:
+          NGMP_DEFAULT_HOST: ${{ secrets.NGMP_DEFAULT_HOST }}
+          NGMP_SERVER_HOST: ${{ secrets.NGMP_DEFAULT_HOST }}
+          NGMP_SERVER_PORT: ${{ secrets.NGMP_SERVER_PORT }}
+          NGMP_USE_SSL: ${{ secrets.NGMP_USE_SSL }}
+          NGMP_WEB_PORTAL_URL: ${{ secrets.NGMP_WEB_PORTAL_URL }}
+          NGMP_MOTD_URL: ${{ secrets.NGMP_MOTD_URL }}
+        run: |
+          if (-not $env:VCPKG_ROOT) { $env:VCPKG_ROOT = $env:VCPKG_INSTALLATION_ROOT }
+          $cacheDir = $env:VCPKG_DEFAULT_BINARY_CACHE
+          $beforeZips = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+          if ($cacheDir -and (Test-Path $cacheDir)) {
+            Get-ChildItem -Path $cacheDir -Filter *.zip -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
+              [void]$beforeZips.Add($_.FullName)
+            }
+          }
+          cmake --preset win64 `
+            -DVCPKG_OVERLAY_PORTS="${{ github.workspace }}/cmake/ports" `
+            -DVCPKG_OVERLAY_TRIPLETS="${{ github.workspace }}/cmake/triplets" `
+            -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded `
+            -DRTS_BUILD_GENERALS=${{ matrix.game.build_generals }} `
+            -DRTS_BUILD_ZEROHOUR=${{ matrix.game.build_zh }} `
+            -DRTS_BUILD_CORE_TOOLS=OFF `
+            -DRTS_BUILD_ZEROHOUR_TOOLS=OFF `
+            -DRTS_BUILD_GENERALS_TOOLS=OFF `
+            -DRTS_BUILD_OPTION_SAGE_PATCH=OFF `
+            -DSAGE_USE_DX8=ON
+          if ($LASTEXITCODE -ne 0) {
+            throw "CMake configure failed ($LASTEXITCODE)"
+          }
+          $afterZips = if ($cacheDir -and (Test-Path $cacheDir)) {
+            @(Get-ChildItem -Path $cacheDir -Filter *.zip -Recurse -ErrorAction SilentlyContinue)
+          } else {
+            @()
+          }
+          $newCount = @($afterZips | Where-Object { -not $beforeZips.Contains($_.FullName) }).Count
+          Write-Host "vcpkg binary cache zip count: before=$($beforeZips.Count), after=$($afterZips.Count), new=$newCount"
+          if ($newCount -gt 0) {
+            "vcpkg_cache_dirty=true" >> $env:GITHUB_OUTPUT
+          } else {
+            "vcpkg_cache_dirty=false" >> $env:GITHUB_OUTPUT
+          }
+
+      - name: Save vcpkg binary cache
+        if: ${{ steps.configure.outputs.vcpkg_cache_dirty == 'true' && matrix.game.id == 'generalsxzh' }}
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ github.workspace }}/vcpkg-bincache
+          key: ${{ steps.vcpkg_cache.outputs.cache-primary-key || format('vcpkg-bincache-v7-{0}-x64-{1}-{2}-{3}-{4}', runner.os, steps.toolchain_id.outputs.msvc_abi, hashFiles('vcpkg.json', 'vcpkg-lock.json', 'cmake/ports/**', 'cmake/triplets/**'), github.run_id, github.run_attempt) }}
+
+      - name: Build
+        shell: pwsh
+        run: |
+          cmake --build build/win64 --config RelWithDebInfo --target ${{ matrix.game.target }}
+          if ($LASTEXITCODE -ne 0) {
+            throw "CMake build failed ($LASTEXITCODE)"
+          }
+          sccache --show-stats
+
+      - name: Save sccache
+        if: ${{ steps.sccache_cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ github.workspace }}/sccache-cache
+          key: ${{ steps.sccache_cache.outputs.cache-primary-key || format('sccache-win64-{0}-{1}-{2}', matrix.game.id, steps.toolchain_id.outputs.msvc_abi, github.sha) }}
+
+      - name: Collect runtime
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force artifacts | Out-Null
+          New-Item -ItemType Directory -Force ci-artifacts | Out-Null
+          Copy-Item build/win64/${{ matrix.game.folder }}/RelWithDebInfo/${{ matrix.game.exe }} artifacts/
+          Copy-Item build/win64/${{ matrix.game.folder }}/RelWithDebInfo/${{ matrix.game.pdb }} artifacts/
+          Copy-Item build/win64/${{ matrix.game.folder }}/RelWithDebInfo/${{ matrix.game.exe }} ci-artifacts/
+
+          Get-ChildItem -Path @("vcpkg_installed/x64-windows/bin/*.dll", "build/win64/vcpkg_installed/x64-windows/bin/*.dll") -ErrorAction SilentlyContinue | ForEach-Object {
+            Write-Host "Collecting vcpkg DLL: $($_.FullName)"
+            Copy-Item $_.FullName artifacts/
+            Copy-Item $_.FullName ci-artifacts/
+          }
+
+          foreach ($sdlDll in @("SDL3.dll", "SDL3_image.dll")) {
+            $found = Get-ChildItem -Path "build/win64" -Filter $sdlDll -Recurse -ErrorAction SilentlyContinue |
+              Sort-Object { if ($_.FullName -match "RelWithDebInfo") { 0 } else { 1 } } |
+              Select-Object -First 1
+            if ($found) {
+              Write-Host "Collecting SDL3 DLL: $($found.FullName)"
+              Copy-Item $found.FullName artifacts/
+              Copy-Item $found.FullName ci-artifacts/
+            }
+          }
+
+          if (Test-Path "assets/fonts") {
+            if (-not (Test-Path "assets/fonts/LICENSE.liberation") -or -not (Test-Path "assets/fonts/LICENSE.fontawesome")) {
+              throw "Missing required font license files in assets/fonts"
+            }
+            New-Item -ItemType Directory -Force artifacts/fonts | Out-Null
+            Copy-Item assets/fonts/* artifacts/fonts/
+            New-Item -ItemType Directory -Force ci-artifacts/fonts | Out-Null
+            Copy-Item assets/fonts/* ci-artifacts/fonts/
+          }
+
+          if (Test-Path "build/win64/generalsx.big") {
+            Copy-Item "build/win64/generalsx.big" artifacts/generalsx.big
+            Copy-Item "build/win64/generalsx.big" ci-artifacts/generalsx.big
+          }
+
+          # Collect Desktop Release CRT DLLs (msvcp140.dll, vcruntime140.dll, etc.)
+          $vcReleaseDir = Get-ChildItem "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Redist\MSVC" -Directory -Recurse |
+            Where-Object { $_.FullName -match "\\x64\\" -and $_.FullName -match "Microsoft\.VC143\.CRT$" -and $_.FullName -notmatch "onecore" } |
+            Select-Object -First 1
+
+          if ($vcReleaseDir) {
+            Get-ChildItem -Path (Join-Path $vcReleaseDir.FullName "*.dll") | ForEach-Object {
+              Write-Host "Collecting Desktop Release CRT DLL: $($_.FullName)"
+              Copy-Item $_.FullName artifacts/
+              Copy-Item $_.FullName ci-artifacts/
+            }
+          }
+
+          @"
+          Copy these files into an existing licensed ${{ matrix.game.name }} installation.
+          GeneralsX Windows 64-bit uses SDL3, MiniAudio, FFmpeg, and embedded d3d8to9 (Windows native
+          Direct3D 9) out of the box, with no Vulkan or DXVK runtime required.
+          "@ | Set-Content artifacts/INSTALL.txt
+          Compress-Archive -Path artifacts/* -DestinationPath "${{ matrix.game.artifact_name }}"
+          Compress-Archive -Path ci-artifacts/* -DestinationPath "${{ matrix.game.ci_artifact_name }}"
+
+      - name: Upload runtime
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.game.artifact_name }}
+          path: ${{ matrix.game.artifact_name }}
+          archive: false
+          retention-days: 7
+
+      - name: Upload replay-test runtime
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.game.ci_artifact_name }}
+          path: ${{ matrix.game.ci_artifact_name }}
+          archive: false
+          retention-days: 1

@@ -33,67 +33,38 @@
  *                    $Revision:: 38                                      $*
  *                                                                         *
  * 06/26/02 KM Matrix name change to avoid MAX conflicts                                       *
- *-------------------------------------------------------------------------*
- * Functions:                                                              *
- *   PointGroupClass::PointGroupClass -- PointGroupClass CTor.             *
- *   PointGroupClass::~PointGroupClass -- PointGroupClass DTor.            *
- *   PointGroupClass::operator = -- PointGroupClass assignment operator.   *
- *   PointGroupClass::Set_Arrays -- Set point location/color/enable arrays.*
- *   PointGroupClass::Set_Point_Size -- Set default point size.            *
- *   PointGroupClass::Get_Point_Size -- Get default point size.            *
- *   PointGroupClass::Set_Point_Color -- Set default point color.          *
- *   PointGroupClass::Get_Point_Color -- Get default point color.          *
- *   PointGroupClass::Set_Point_Alpha -- Set default point alpha.          *
- *   PointGroupClass::Get_Point_Alpha -- Get default point alpha.          *
- *   PointGroupClass::Set_Point_Orientation -- Set default point orientatio*
- *   PointGroupClass::Get_Point_Orientation -- Get default point orientatio*
- *   PointGroupClass::Set_Point_Frame -- Set default point frame.          *
- *   PointGroupClass::Get_Point_Frame -- Get default point frame.          *
- *   PointGroupClass::Set_Point_Mode -- Set point rendering method.        *
- *   PointGroupClass::Get_Point_Mode -- Get point rendering method.        *
- *   PointGroupClass::Set_Flag -- Set given flag to on or off.             *
- *   PointGroupClass::Get_Flag -- Get current value (on/off) of given flag.*
- *   PointGroupClass::Set_Texture -- Set texture used.                     *
- *   PointGroupClass::Get_Texture -- Get texture used.                     *
- *   PointGroupClass::Set_Shader -- Set shader used.                       *
- *   PointGroupClass::Get_Shader -- Get shader used.                       *
- *   PointGroupClass::Set_Billboard -- Set whether to billboard.           *
- *   PointGroupClass::Get_Billboard -- Get whether to billboard.           *
- *   PointGroupClass::Get_Discrete_Orientation_Count_Log2 -- what it says  *
- *   PointGroupClass::Set_Discrete_Orientation_Count_Log2 -- what it says. *
- *   PointGroupClass::Get_Frame_Row_Column_Count_Log2 -- what it says      *
- *   PointGroupClass::Set_Frame_Row_Column_Count_Log2 -- what it says.     *
- *   PointGroupClass::Get_Polygon_Count -- Get estimated polygon count.    *
- *   PointGroupClass::Render -- draw point group.                          *
- *   PointGroupClass::vInstance -- Create instance of class.               *
- *   PointGroupClass::sGetClassName -- Get name of class.                  *
- *   PointGroupClass::Update_Arrays -- Update all arrays used in rendering *
- *   PointGroupClass::Peek_Texture -- Peeks texture                        *
  * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - */
 #include "pointgr.h"
+#include <cmath>
 #include "vertmaterial.h"
 #include "ww3d.h"
-#include "aabox.h"
+#include "WWMath/aabox.h"
 #include "statistics.h"
-#include "simplevec.h"
+#include "WWLib/simplevec.h"
 #include "texture.h"
-#include "Vector.h"
-#include "vp.h"
-#include "matrix4.h"
+#include "WWLib/Vector.h"
+#include "WWMath/vp.h"
+#include "WWMath/matrix4.h"
 #include "dx8wrapper.h"
+#include "Renderer.h"
 #include "dx8vertexbuffer.h"
 #include "dx8indexbuffer.h"
 #include "rinfo.h"
 #include "camera.h"
 #include "dx8fvf.h"
-#include "d3dx8math.h"
 #include "sortingrenderer.h"
+#include "GraphicsDriver/GraphicsDriver.h"
+
+#include <Utility/algorithm_adapter.h>
+#include <vector>
 
 // Upgraded to DX8 2/2/01 HY
 
 // static data members
 Vector3 PointGroupClass::_TriVertexLocationOrientationTable[256][3];
 Vector3 PointGroupClass::_QuadVertexLocationOrientationTable[256][4];
+float   PointGroupClass::_QuadHalfCosTable[256];
+float   PointGroupClass::_QuadHalfSinTable[256];
 Vector2 *PointGroupClass::_TriVertexUVFrameTable[5] = { nullptr, nullptr, nullptr, nullptr, nullptr};
 Vector2 *PointGroupClass::_QuadVertexUVFrameTable[5] = { nullptr, nullptr, nullptr, nullptr, nullptr};
 VertexMaterialClass *PointGroupClass::PointMaterial=nullptr;
@@ -117,10 +88,6 @@ Vector3 PointGroupClass::_ScreenspaceVertexLocationSizeTable[2][3] =
 	Vector3(-0.7f, 2.0f, -1.0f)
 };
 
-// useful for particles that aren't aligned with the screen.
-static Vector3 GroundMultiplierX(1.0f, 0.0f, 0.0f);
-static Vector3 GroundMultiplierY(0.0f, 1.0f, 0.0f);
-
 // Some internal variables
 VectorClass<Vector3>			VertexLoc;		// camera-space vertex locations
 VectorClass<Vector4>			VertexDiffuse;	// vertex diffuse/alpha colors
@@ -136,18 +103,6 @@ VectorClass<Vector2>			VertexUV;		// vertex texture coords
 DX8IndexBufferClass			*Tris, *Quads;						// Index buffers.
 SortingIndexBufferClass		*SortingTris, *SortingQuads;	// Sorting index buffers.
 
-/**************************************************************************
- * PointGroupClass::PointGroupClass -- PointGroupClass CTor.              *
- *                                                                        *
- * INPUT:                                                                 *
- *                                                                        *
- * OUTPUT:                                                                *
- *                                                                        *
- * WARNINGS:                                                              *
- *                                                                        *
- * HISTORY:                                                               *
- *   11/17/1998 NH  : Created.                                            *
- *========================================================================*/
 PointGroupClass::PointGroupClass() :
 	PointLoc(nullptr),
 	PointDiffuse(nullptr),
@@ -156,6 +111,7 @@ PointGroupClass::PointGroupClass() :
 	PointOrientation(nullptr),
 	PointFrame(nullptr),
 	PointCount(0),
+	TextureUVRects(nullptr),
 	FrameRowColumnCountLog2(0),
 	Texture(nullptr),
 	Flags(0),
@@ -173,18 +129,6 @@ PointGroupClass::PointGroupClass() :
 {
 }
 
-/**************************************************************************
- * PointGroupClass::~PointGroupClass -- PointGroupClass DTor.             *
- *                                                                        *
- * INPUT:                                                                 *
- *                                                                        *
- * OUTPUT:                                                                *
- *                                                                        *
- * WARNINGS:                                                              *
- *                                                                        *
- * HISTORY:                                                               *
- *   11/17/1998 NH  : Created.                                            *
- *========================================================================*/
 PointGroupClass::~PointGroupClass()
 {
 	if (PointLoc) {
@@ -217,18 +161,6 @@ PointGroupClass::~PointGroupClass()
 	}
 }
 
-/**************************************************************************
- * PointGroupClass::operator = -- PointGroupClass assignment operator.    *
- *                                                                        *
- * INPUT:                                                                 *
- *                                                                        *
- * OUTPUT:                                                                *
- *                                                                        *
- * WARNINGS:                                                              *
- *                                                                        *
- * HISTORY:                                                               *
- *   11/17/1998 NH  : Created.                                            *
- *========================================================================*/
 PointGroupClass & PointGroupClass::operator = (const PointGroupClass & that)
 {
 	if (this != &that) {
@@ -238,29 +170,10 @@ PointGroupClass & PointGroupClass::operator = (const PointGroupClass & that)
 }
 
 
-/**************************************************************************
- * PointGroupClass::Set_Arrays -- Set point location/color/enable arrays. *
- *                                                                        *
- * INPUT:                                                                 *
- *                                                                        *
- * OUTPUT:                                                                *
- *                                                                        *
- * WARNINGS:                                                              *
- *                                                                        *
- * NOTES:	colors, alphas, APT, sizes, orientations and frames are       *
- *          optional. active_point_count can also be used with a nullptr apt.*
- *          In this case active_point_count is ignored if it is -1        *
- *          (default value) and otherwise it indicates the first N active *
- *          points in the arrays.                                         *
- *          The view plane rectangle may optionally be passed as well -   *
- *				this is only used in SCREENSPACE mode.                        *
- *                                                                        *
- * HISTORY:                                                               *
- *   11/17/1998 NH  : Created.                                            *
- *   08/25/1999 NH  : Alphas added.                                       *
- *   06/28/2000 NH  : Orientations and frames added.                      *
- *   02/08/2001 HY  : Upgraded to DX8                                     *
- *========================================================================*/
+// Colors, alphas, APT, sizes, orientations and frames are optional. active_point_count can also be
+// used with a nullptr apt. In this case active_point_count is ignored if it is -1 (default value)
+// and otherwise it indicates the first N active points in the arrays. The view plane rectangle may
+// optionally be passed as well - this is only used in SCREENSPACE mode.
 void PointGroupClass::Set_Arrays(
 	ShareBufferClass<Vector3> *locs,
 	ShareBufferClass<Vector4> *diffuse,
@@ -304,236 +217,93 @@ void PointGroupClass::Set_Arrays(
 	VPYMax = vpymax;
 }
 
-/**************************************************************************
- * PointGroupClass::Set_Point_Size -- Set default point size.             *
- *                                                                        *
- * INPUT:                                                                 *
- *                                                                        *
- * OUTPUT:                                                                *
- *                                                                        *
- * WARNINGS: This size is ignored if a size array is present.             *
- *                                                                        *
- * HISTORY:                                                               *
- *   11/17/1998 NH  : Created.                                            *
- *========================================================================*/
+void PointGroupClass::Set_Texture_UV_Rects(const RectClass* rects)
+{
+	TextureUVRects = rects;
+}
+
+// WARNING: This size is ignored if a size array is present.
 void PointGroupClass::Set_Point_Size(float size)
 {
 	DefaultPointSize = size;
 }
 
 
-/**************************************************************************
- * PointGroupClass::Get_Point_Size -- Get default point size.             *
- *                                                                        *
- * INPUT:                                                                 *
- *                                                                        *
- * OUTPUT:                                                                *
- *                                                                        *
- * WARNINGS: This size is ignored if a size array is present.             *
- *                                                                        *
- * HISTORY:                                                               *
- *   11/17/1998 NH  : Created.                                            *
- *========================================================================*/
+// WARNING: This size is ignored if a size array is present.
 float PointGroupClass::Get_Point_Size()
 {
 	return DefaultPointSize;
 }
 
 
-/**************************************************************************
- * PointGroupClass::Set_Point_Color -- Set default point color.           *
- *                                                                        *
- * INPUT:                                                                 *
- *                                                                        *
- * OUTPUT:                                                                *
- *                                                                        *
- * WARNINGS: This color is ignored if a color array is present.           *
- *                                                                        *
- * HISTORY:                                                               *
- *   04/20/1999 NH  : Created.                                            *
- *========================================================================*/
+// WARNING: This color is ignored if a color array is present.
 void PointGroupClass::Set_Point_Color(Vector3 color)
 {
 	DefaultPointColor = color;
 }
 
-/**************************************************************************
- * PointGroupClass::Get_Point_Color -- Get default point color.           *
- *                                                                        *
- * INPUT:                                                                 *
- *                                                                        *
- * OUTPUT:                                                                *
- *                                                                        *
- * WARNINGS: This color is ignored if a color array is present.           *
- *                                                                        *
- * HISTORY:                                                               *
- *   04/20/1999 NH  : Created.                                            *
- *========================================================================*/
+// WARNING: This color is ignored if a color array is present.
 Vector3 PointGroupClass::Get_Point_Color()
 {
 	return DefaultPointColor;
 }
 
-/**************************************************************************
- * PointGroupClass::Set_Point_Alpha -- Set default point alpha.           *
- *                                                                        *
- * INPUT:                                                                 *
- *                                                                        *
- * OUTPUT:                                                                *
- *                                                                        *
- * WARNINGS: This alpha is ignored if an alpha array is present.          *
- *                                                                        *
- * HISTORY:                                                               *
- *   08/25/1999 NH  : Created.                                            *
- *========================================================================*/
+// WARNING: This alpha is ignored if an alpha array is present.
 void PointGroupClass::Set_Point_Alpha(float alpha)
 {
 	DefaultPointAlpha = alpha;
 }
 
 
-/**************************************************************************
- * PointGroupClass::Get_Point_Alpha -- Get default point alpha.           *
- *                                                                        *
- * INPUT:                                                                 *
- *                                                                        *
- * OUTPUT:                                                                *
- *                                                                        *
- * WARNINGS: This alpha is ignored if an alpha array is present.          *
- *                                                                        *
- * HISTORY:                                                               *
- *   08/25/1999 NH  : Created.                                            *
- *========================================================================*/
+// WARNING: This alpha is ignored if an alpha array is present.
 float PointGroupClass::Get_Point_Alpha()
 {
 	return DefaultPointAlpha;
 }
 
 
-/**************************************************************************
- * PointGroupClass::Set_Point_Orientation -- Set default point orientation*
- *                                                                        *
- * INPUT:                                                                 *
- *                                                                        *
- * OUTPUT:                                                                *
- *                                                                        *
- * WARNINGS: This is ignored if an orientation array is present.          *
- *                                                                        *
- * NOTE: No need to ensure value in valid range - it will be masked later.*
- *                                                                        *
- * HISTORY:                                                               *
- *   06/28/2000 NH  : Created.                                            *
- *========================================================================*/
+// No need to ensure value in valid range - it will be masked later.
+// WARNING: This is ignored if an orientation array is present.
 void PointGroupClass::Set_Point_Orientation(unsigned char orientation)
 {
 	DefaultPointOrientation = orientation;
 }
 
 
-/**************************************************************************
- * PointGroupClass::Get_Point_Orientation -- Get default point orientation*
- *                                                                        *
- * INPUT:                                                                 *
- *                                                                        *
- * OUTPUT:                                                                *
- *                                                                        *
- * WARNINGS: This is ignored if an orientation array is present.          *
- *                                                                        *
- * HISTORY:                                                               *
- *   06/28/2000 NH  : Created.                                            *
- *========================================================================*/
+// WARNING: This is ignored if an orientation array is present.
 unsigned char PointGroupClass::Get_Point_Orientation()
 {
 	return DefaultPointOrientation;
 }
 
 
-/**************************************************************************
- * PointGroupClass::Set_Point_Frame -- Set default point frame.           *
- *                                                                        *
- * INPUT:                                                                 *
- *                                                                        *
- * OUTPUT:                                                                *
- *                                                                        *
- * WARNINGS: This frame is ignored if an frame array is present.          *
- *                                                                        *
- * NOTE: No need to ensure value in valid range - it will be masked later.*
- *                                                                        *
- * HISTORY:                                                               *
- *   06/28/2000 NH  : Created.                                            *
- *========================================================================*/
+// No need to ensure value in valid range - it will be masked later.
+// WARNING: This frame is ignored if a frame array is present.
 void PointGroupClass::Set_Point_Frame(unsigned char frame)
 {
 	DefaultPointFrame = frame;
 }
 
 
-/**************************************************************************
- * PointGroupClass::Get_Point_Frame -- Get default point frame.           *
- *                                                                        *
- * INPUT:                                                                 *
- *                                                                        *
- * OUTPUT:                                                                *
- *                                                                        *
- * WARNINGS: This frame is ignored if an frame array is present.          *
- *                                                                        *
- * HISTORY:                                                               *
- *   06/28/2000 NH  : Created.                                            *
- *========================================================================*/
+// WARNING: This frame is ignored if a frame array is present.
 unsigned char PointGroupClass::Get_Point_Frame()
 {
 	return DefaultPointFrame;
 }
 
 
-/**************************************************************************
- * PointGroupClass::Set_Point_Mode -- Set point rendering method.         *
- *                                                                        *
- * INPUT:                                                                 *
- *                                                                        *
- * OUTPUT:                                                                *
- *                                                                        *
- * WARNINGS:                                                              *
- *                                                                        *
- * HISTORY:                                                               *
- *   11/17/1998 NH  : Created.                                            *
- *========================================================================*/
 void PointGroupClass::Set_Point_Mode(PointModeEnum mode)
 {
 	PointMode = mode;
 }
 
 
-/**************************************************************************
- * PointGroupClass::Get_Point_Mode -- Get point rendering method.         *
- *                                                                        *
- * INPUT:                                                                 *
- *                                                                        *
- * OUTPUT:                                                                *
- *                                                                        *
- * WARNINGS:                                                              *
- *                                                                        *
- * HISTORY:                                                               *
- *   11/17/1998 NH  : Created.                                            *
- *========================================================================*/
 PointGroupClass::PointModeEnum PointGroupClass::Get_Point_Mode()
 {
 	return PointMode;
 }
 
 
-/**************************************************************************
- * Set_Flag -- PointGroupClass::Set given flag to on or off.              *
- *                                                                        *
- * INPUT:                                                                 *
- *                                                                        *
- * OUTPUT:                                                                *
- *                                                                        *
- * WARNINGS:                                                              *
- *                                                                        *
- * HISTORY:                                                               *
- *   11/17/1998 NH  : Created.                                            *
- *========================================================================*/
 void PointGroupClass::Set_Flag(FlagsType flag, bool onoff)
 {
 	if (onoff) Flags|=1<<flag;
@@ -541,54 +311,16 @@ void PointGroupClass::Set_Flag(FlagsType flag, bool onoff)
 		Flags&=~(1<<flag);
 }
 
-/**************************************************************************
- * PointGroupClass::Get_Flag -- Get current value (on/off) of given flag. *
- *                                                                        *
- * INPUT:                                                                 *
- *                                                                        *
- * OUTPUT:                                                                *
- *                                                                        *
- * WARNINGS:                                                              *
- *                                                                        *
- * HISTORY:                                                               *
- *   11/17/1998 NH  : Created.                                            *
- *========================================================================*/
 int PointGroupClass::Get_Flag(FlagsType flag)
 {
 	return (Flags>>flag) & 0x1;
 }
 
-/**************************************************************************
- * PointGroupClass::Set_Texture -- Set texture used.                      *
- *                                                                        *
- * INPUT:                                                                 *
- *                                                                        *
- * OUTPUT:                                                                *
- *                                                                        *
- * WARNINGS:                                                              *
- *                                                                        *
- * HISTORY:                                                               *
- *   11/17/1998 NH  : Created.                                            *
- *   02/08/2001 HY  : Upgraded to DX8                                     *
- *========================================================================*/
 void PointGroupClass::Set_Texture(TextureClass* texture)
 {
 	REF_PTR_SET(Texture,texture);
 }
 
-/**************************************************************************
- * PointGroupClass::Get_Texture -- Get texture used.                      *
- *                                                                        *
- * INPUT:                                                                 *
- *                                                                        *
- * OUTPUT:                                                                *
- *                                                                        *
- * WARNINGS:                                                              *
- *                                                                        *
- * HISTORY:                                                               *
- *   11/17/1998 NH  : Created.                                            *
- *   02/08/2001 HY  : Upgraded to DX8                                     *
- *========================================================================*/
 TextureClass * PointGroupClass::Get_Texture()
 {
 	if (Texture) Texture->Add_Ref();
@@ -596,153 +328,47 @@ TextureClass * PointGroupClass::Get_Texture()
 }
 
 
-/***********************************************************************************************
- * PointGroupClass::Peek_Texture -- Peeks texture                                              *
- *                                                                                             *
- *                                                                                             *
- *                                                                                             *
- *                                                                                             *
- * INPUT:                                                                                      *
- *                                                                                             *
- * OUTPUT:                                                                                     *
- *                                                                                             *
- * WARNINGS:                                                                                   *
- *                                                                                             *
- * HISTORY:                                                                                    *
- *   4/12/2001  hy : Created.                                                                  *
- *=============================================================================================*/
 TextureClass * PointGroupClass::Peek_Texture()
 {
 	return Texture;
 }
 
-/**************************************************************************
- * PointGroupClass::Set_Shader -- Set shader used.                        *
- *                                                                        *
- * INPUT:                                                                 *
- *                                                                        *
- * OUTPUT:                                                                *
- *                                                                        *
- * WARNINGS:	the primary gradient will be set to MODULATE/DISABLE in    *
- * 				the shader depending on whether a color or alpha array was *
- * 				passed in Set_Point_Arrays. also, texturing will be        *
- * 				enabled or disabled dependent on whether a non-null        *
- * 				texture was set.                                           *
- *					these will override the primary gradient/texturing         *
- *					settings in the given shader.                              *
- *                                                                        *
- * HISTORY:                                                               *
- *   11/17/1998 NH  : Created.                                            *
- *   02/08/2001 HY  : Upgraded to DX8                                     *
- *========================================================================*/
+// WARNING: The primary gradient will be set to MODULATE/DISABLE in the shader depending on whether
+// a color or alpha array was passed in Set_Point_Arrays. Also, texturing will be enabled or
+// disabled dependent on whether a non-null texture was set. These will override the primary
+// gradient/texturing settings in the given shader.
 void PointGroupClass::Set_Shader(ShaderClass shader)
 {
 	Shader = shader;
 }
 
 
-/**************************************************************************
- * PointGroupClass::Get_Shader -- Get shader used.                        *
- *                                                                        *
- * INPUT:                                                                 *
- *                                                                        *
- * OUTPUT:                                                                *
- *                                                                        *
- * WARNINGS:                                                              *
- *                                                                        *
- * HISTORY:                                                               *
- *   11/17/1998 NH  : Created.                                            *
- *   02/08/2001 HY  : Upgraded to DX8                                     *
- *========================================================================*/
 ShaderClass PointGroupClass::Get_Shader()
 {
 	return Shader;
 }
 
-/**************************************************************************
- * PointGroupClass::Set_Billboard -- Set whether to Billboard.            *
- *                                                                        *
- * INPUT:                                                                 *
- *                                                                        *
- * OUTPUT:                                                                *
- *                                                                        *
- * WARNINGS:                                                              *
- *                                                                        *
- * HISTORY:                                                               *
- *   04/25/2002 JM  : Created.                                            *
- *========================================================================*/
 void PointGroupClass::Set_Billboard(bool shouldBillboard)
 {
 	Billboard = shouldBillboard;
 }
 
-/**************************************************************************
- * PointGroupClass::Get_Billboard -- Get whether to Billboard.            *
- *                                                                        *
- * INPUT:                                                                 *
- *                                                                        *
- * OUTPUT:                                                                *
- *                                                                        *
- * WARNINGS:                                                              *
- *                                                                        *
- * HISTORY:                                                               *
- *   04/25/2002 JM  : Created.                                            *
- *========================================================================*/
 bool PointGroupClass::Get_Billboard()
 {
 	return Billboard;
 }
 
-/**************************************************************************
- * PointGroupClass::Get_Frame_Row_Column_Count_Log2 -- what it says       *
- *                                                                        *
- * INPUT:                                                                 *
- *                                                                        *
- * OUTPUT:                                                                *
- *                                                                        *
- * WARNINGS:                                                              *
- *                                                                        *
- * HISTORY:                                                               *
- *   06/28/2000 NH  : Created.                                            *
- *   02/08/2001 HY  : Upgraded to DX8                                     *
- *========================================================================*/
 unsigned char PointGroupClass::Get_Frame_Row_Column_Count_Log2()
 {
 	return FrameRowColumnCountLog2;
 }
 
 
-/**************************************************************************
- * PointGroupClass::Set_Frame_Row_Column_Count_Log2 -- what it says.      *
- *                                                                        *
- * INPUT:                                                                 *
- *                                                                        *
- * OUTPUT:                                                                *
- *                                                                        *
- * WARNINGS:                                                              *
- *                                                                        *
- * HISTORY:                                                               *
- *   06/28/2000 NH  : Created.                                            *
- *   02/08/2001 HY  : Upgraded to DX8                                     *
- *========================================================================*/
 void PointGroupClass::Set_Frame_Row_Column_Count_Log2(unsigned char frccl2)
 {
-	FrameRowColumnCountLog2 = MIN(frccl2, 4);
+	FrameRowColumnCountLog2 = std::min<int>(4, frccl2);
 }
 
-/**************************************************************************
- * PointGroupClass::Get_Polygon_Count -- Get estimated polygon count.     *
- *                                                                        *
- * INPUT:                                                                 *
- *                                                                        *
- * OUTPUT:                                                                *
- *                                                                        *
- * WARNINGS:                                                              *
- *                                                                        *
- * HISTORY:                                                               *
- *   11/18/1998 NH  : Created.                                            *
- *   02/08/2001 HY  : Upgraded to DX8                                     *
- *========================================================================*/
 int PointGroupClass::Get_Polygon_Count()
 {
 	switch (PointMode) {
@@ -758,19 +384,6 @@ int PointGroupClass::Get_Polygon_Count()
 	return 0;
 }
 
-/**************************************************************************
- * PointGroupClass::Render -- draw point group.                           *
- *                                                                        *
- * INPUT:                                                                 *
- *                                                                        *
- * OUTPUT:                                                                *
- *                                                                        *
- * WARNINGS:                                                              *
- *                                                                        *
- * HISTORY:                                                               *
- *   12/10/1998 NH  : Created.                                            *
- *   02/08/2001 HY  : Upgraded to DX8                                     *
- *========================================================================*/
 static SimpleVecClass<unsigned long> remap;
 void PointGroupClass::Render(RenderInfoClass &rinfo)
 {
@@ -880,7 +493,107 @@ void PointGroupClass::Render(RenderInfoClass &rinfo)
 
 	// Get the world and view matrices
 	Matrix4x4 view;
-	DX8Wrapper::Get_Transform(D3DTS_VIEW,view);
+	Renderer::Get_Transform(RenderTransform_View,view);
+
+	// GeneralsX @performance Mr. Meeseeks 26/12/2026 Wave 6.3 GPU billboard particle expansion fast path
+	if (PointMode == QUADS && Billboard && Get_Flag(TRANSFORM) && DX8Wrapper::Supports_Gpu_Billboard_Instancing())
+	{
+		static std::vector<GeneralsX::Graphics::BillboardInstance> s_billboardScratch;
+		s_billboardScratch.resize(static_cast<size_t>(PointCount));
+
+		const bool sort = Shader.Get_Dst_Blend_Func() != ShaderClass::DSTBLEND_ZERO &&
+		                  Shader.Get_Alpha_Test() == ShaderClass::ALPHATEST_DISABLE &&
+		                  WW3D::Is_Sorting_Enabled();
+		const bool useGradient = (Shader.Get_Primary_Gradient() != ShaderClass::GRADIENT_DISABLE);
+		const unsigned int defaultPackedColor = useGradient
+			? DX8Wrapper::Convert_Color_Clamp(Vector4(DefaultPointColor[0], DefaultPointColor[1], DefaultPointColor[2], DefaultPointAlpha))
+			: 0xFFFFFFFFu;
+		const unsigned int frameMask = ~(0xFFFFFFFFu << (FrameRowColumnCountLog2 + FrameRowColumnCountLog2));
+		const Vector2 *uvTable = _QuadVertexUVFrameTable[FrameRowColumnCountLog2];
+		const Vector2 *defaultUv = uvTable + ((DefaultPointFrame & frameMask) * 4u);
+		const float defU0 = defaultUv[0].X;
+		const float defV0 = defaultUv[0].Y;
+		const float defU1 = defaultUv[2].X;
+		const float defV1 = defaultUv[2].Y;
+
+		const float v00 = view[0][0], v01 = view[0][1], v02 = view[0][2], v03 = view[0][3];
+		const float v10 = view[1][0], v11 = view[1][1], v12 = view[1][2], v13 = view[1][3];
+		const float v20 = view[2][0], v21 = view[2][1], v22 = view[2][2], v23 = view[2][3];
+
+		GeneralsX::Graphics::BillboardInstance *dst = s_billboardScratch.data();
+		for (int i = 0; i < PointCount; ++i)
+		{
+			const Vector3 &p = current_loc[i];
+			dst[i].center[0] = v00 * p.X + v01 * p.Y + v02 * p.Z + v03;
+			dst[i].center[1] = v10 * p.X + v11 * p.Y + v12 * p.Z + v13;
+			dst[i].center[2] = v20 * p.X + v21 * p.Y + v22 * p.Z + v23;
+			dst[i].color = (useGradient && current_diffuse)
+				? DX8Wrapper::Convert_Color_Clamp(current_diffuse[i])
+				: defaultPackedColor;
+
+			if (TextureUVRects)
+			{
+				const RectClass &rect = TextureUVRects[i];
+				dst[i].uvRect[0] = rect.Left;
+				dst[i].uvRect[1] = rect.Top;
+				dst[i].uvRect[2] = rect.Right;
+				dst[i].uvRect[3] = rect.Bottom;
+			}
+			else if (current_frame)
+			{
+				const Vector2 *uv = uvTable + ((current_frame[i] & frameMask) * 4u);
+				dst[i].uvRect[0] = uv[0].X;
+				dst[i].uvRect[1] = uv[0].Y;
+				dst[i].uvRect[2] = uv[2].X;
+				dst[i].uvRect[3] = uv[2].Y;
+			}
+			else
+			{
+				dst[i].uvRect[0] = defU0;
+				dst[i].uvRect[1] = defV0;
+				dst[i].uvRect[2] = defU1;
+				dst[i].uvRect[3] = defV1;
+			}
+
+			const float sz = current_size ? current_size[i] : DefaultPointSize;
+			const unsigned char orient = current_orient ? current_orient[i] : DefaultPointOrientation;
+			const float rx = _QuadHalfCosTable[orient] * sz;
+			const float ry = _QuadHalfSinTable[orient] * sz;
+			dst[i].axes[0] = rx;
+			dst[i].axes[1] = ry;
+			dst[i].axes[2] = -ry;
+			dst[i].axes[3] = rx;
+		}
+
+		Matrix4x4 identity(true);
+		Renderer::Set_Transform(RenderTransform_World, identity);
+		Renderer::Set_Transform(RenderTransform_View, identity);
+		Renderer::Set_Material(PointMaterial);
+		Renderer::Set_Shader(Shader);
+		Renderer::Set_Texture(0, Texture);
+
+		if (sort)
+		{
+			SortingRendererClass::Insert_Billboards(dst, static_cast<unsigned>(PointCount));
+			Renderer::Set_Transform(RenderTransform_View, view);
+			return;
+		}
+		const unsigned int totalBillboards = static_cast<unsigned int>(PointCount);
+		const unsigned int submitted = DX8Wrapper::Draw_Billboards_Instanced(dst, totalBillboards);
+		if (submitted == totalBillboards)
+		{
+			Renderer::Set_Transform(RenderTransform_View, view);
+			return;
+		}
+		if (submitted > 0u)
+		{
+			// GeneralsX @bugfix Mr. Meeseeks 26/12/2026 Fallback only for the unsubmitted suffix to prevent double-drawing.
+			DX8Wrapper::Draw_Billboards_Fallback(dst + submitted, totalBillboards - submitted);
+			Renderer::Set_Transform(RenderTransform_View, view);
+			return;
+		}
+		Renderer::Set_Transform(RenderTransform_View, view);
+	}
 
 	// Transform the point locations from worldspace to camera space if needed
 	// (i.e. if they are not already in camera space):
@@ -913,21 +626,57 @@ void PointGroupClass::Render(RenderInfoClass &rinfo)
 	int vnum, pnum;
 
 	Update_Arrays(current_loc, current_diffuse, current_size, current_orient, current_frame,
-		PointCount, PointLoc->Get_Count(), vnum, pnum);
+		PointCount, PointLoc->Get_Count(), vnum, pnum, (TextureUVRects != nullptr && PointMode == QUADS));
+
+	// TheSuperHackers @performance stephanmeesters 21/11/2026 Add support for texture atlas rendering.
+	// Each point's UV rect marks where its texture sits in the atlas.
+	if (TextureUVRects)
+	{
+		WWASSERT(APT == nullptr);
+		if (PointMode == QUADS)
+		{
+			for (int point = 0, vert = 0; point < PointCount; ++point, vert += 4)
+			{
+				const RectClass& rect = TextureUVRects[point];
+				VertexUV[vert + 0].Set(rect.Left, rect.Top);
+				VertexUV[vert + 1].Set(rect.Left, rect.Bottom);
+				VertexUV[vert + 2].Set(rect.Right, rect.Bottom);
+				VertexUV[vert + 3].Set(rect.Right, rect.Top);
+			}
+		}
+		else
+		{
+			const int verts_per_point = 3;
+			for (int point = 0, vert = 0; point < PointCount; ++point)
+			{
+				const RectClass& rect = TextureUVRects[point];
+				for (const int end = vert + verts_per_point; vert < end; ++vert)
+				{
+					VertexUV[vert].Set(rect.Left + VertexUV[vert].X * rect.Width(),
+					                   rect.Top + VertexUV[vert].Y * rect.Height());
+				}
+			}
+		}
+	}
 
 	// the locations are now in view space
 	// so set world and view matrices to identity and render
 
 	Matrix4x4 identity(true);
-	DX8Wrapper::Set_Transform(D3DTS_WORLD,identity);
-	DX8Wrapper::Set_Transform(D3DTS_VIEW,identity);
+	Renderer::Set_Transform(RenderTransform_World,identity);
+	Renderer::Set_Transform(RenderTransform_View,identity);
 
-	DX8Wrapper::Set_Material(PointMaterial);
-	DX8Wrapper::Set_Shader(Shader);
-	DX8Wrapper::Set_Texture(0,Texture);
+	Renderer::Set_Material(PointMaterial);
+	Renderer::Set_Shader(Shader);
+	Renderer::Set_Texture(0,Texture);
 
 	// Enable sorting if the primitives are translucent and alpha testing is not enabled.
-	const bool sort = (Shader.Get_Dst_Blend_Func() != ShaderClass::DSTBLEND_ZERO) && (Shader.Get_Alpha_Test() == ShaderClass::ALPHATEST_DISABLE) && (WW3D::Is_Sorting_Enabled());
+	// TheSuperHackers @bugfix stephanmeesters 30/06/2026 However, do not apply sorting to ground-aligned particles.
+	// This improves performance and resolves rendering artifacts caused by clipping between ground-aligned particles and billboard particles.
+	const bool sort = Billboard &&
+	                  Shader.Get_Dst_Blend_Func() != ShaderClass::DSTBLEND_ZERO &&
+	                  Shader.Get_Alpha_Test() == ShaderClass::ALPHATEST_DISABLE &&
+	                  WW3D::Is_Sorting_Enabled();
 
 	IndexBufferClass *indexbuffer;
 	int	verticesperprimitive;/// lorenzen fixed
@@ -946,37 +695,51 @@ void PointGroupClass::Render(RenderInfoClass &rinfo)
 	current = 0;
 	while (current<vnum)
 	{
-		delta=MIN(vnum-current,MAX_VB_SIZE);
+		delta=std::min(MAX_VB_SIZE, vnum-current);
 		DynamicVBAccessClass PointVerts (sort ? BUFFER_TYPE_DYNAMIC_SORTING : BUFFER_TYPE_DYNAMIC_DX8, dynamic_fvf_type, delta);
 
 		// Copy in the data to the VB
 		{
 			DynamicVBAccessClass::WriteLockClass Lock(&PointVerts);
-			int i;
 			unsigned char *vb=(unsigned char*)Lock.Get_Formatted_Vertex_Array();
 			const FVFInfoClass& fvfinfo=PointVerts.FVF_Info();
+			const unsigned locOffset = fvfinfo.Get_Location_Offset();
+			const unsigned diffOffset = fvfinfo.Get_Diffuse_Offset();
+			const unsigned uvOffset = fvfinfo.Get_Tex_Offset(0);
+			const unsigned fvfSize = fvfinfo.Get_FVF_Size();
+			const unsigned defaultColor = DX8Wrapper::Convert_Color_Clamp(
+				Vector4(DefaultPointColor[0], DefaultPointColor[1], DefaultPointColor[2], DefaultPointAlpha));
+			const int vertsPerPoint = (PointMode == QUADS) ? 4 : 3;
 
-			for (i = current; i < current + delta; i++)
+			if (current_diffuse)
 			{
-				/// @todo lorenzen sez: use pointer arithmetic throughout this block
-				/// @todo lorenzen sez: delare thes locals outside this loop
-				/// @todo lorenzen sez: use a fast while loop
-				// Copy Locations
-				*(Vector3*)(vb+fvfinfo.Get_Location_Offset())=VertexLoc[i];
-				if (current_diffuse) {
-					unsigned color=DX8Wrapper::Convert_Color_Clamp(VertexDiffuse[i]);
-					*(unsigned int*)(vb+fvfinfo.Get_Diffuse_Offset())=color;
+				unsigned cachedColor = 0u;
+				for (int i = current; i < current + delta; i++)
+				{
+					if (i == current || (i % vertsPerPoint) == 0)
+					{
+						cachedColor = DX8Wrapper::Convert_Color_Clamp(VertexDiffuse[i]);
+					}
+					*(Vector3*)(vb + locOffset) = VertexLoc[i];
+					*(unsigned int*)(vb + diffOffset) = cachedColor;
+					*(Vector2*)(vb + uvOffset) = VertexUV[i];
+					vb += fvfSize;
 				}
-				else
-					*(unsigned int*)(vb+fvfinfo.Get_Diffuse_Offset())=
-						DX8Wrapper::Convert_Color_Clamp(Vector4(DefaultPointColor[0],DefaultPointColor[1],DefaultPointColor[2],DefaultPointAlpha));
-				*(Vector2*)(vb+fvfinfo.Get_Tex_Offset(0))=VertexUV[i];
-				vb+=fvfinfo.Get_FVF_Size();
+			}
+			else
+			{
+				for (int i = current; i < current + delta; i++)
+				{
+					*(Vector3*)(vb + locOffset) = VertexLoc[i];
+					*(unsigned int*)(vb + diffOffset) = defaultColor;
+					*(Vector2*)(vb + uvOffset) = VertexUV[i];
+					vb += fvfSize;
+				}
 			}
 		}
 
-		DX8Wrapper::Set_Index_Buffer (indexbuffer, 0);
-		DX8Wrapper::Set_Vertex_Buffer (PointVerts);
+		Renderer::Set_Index_Buffer (indexbuffer, 0);
+		Renderer::Set_Vertex_Buffer (PointVerts);
 
 		if ( sort )
 		{
@@ -984,14 +747,14 @@ void PointGroupClass::Render(RenderInfoClass &rinfo)
 		}
 		else
 		{
-			DX8Wrapper::Draw_Triangles (0, delta / verticesperprimitive, 0, delta);
+			Renderer::Draw_Triangles (0, delta / verticesperprimitive, 0, delta);
 		}
 
 		current+=delta;
 	}
 
 	// restore the matrices
-	DX8Wrapper::Set_Transform(D3DTS_VIEW,view);
+	Renderer::Set_Transform(RenderTransform_View,view);
 }
 
 
@@ -1000,18 +763,6 @@ void PointGroupClass::Render(RenderInfoClass &rinfo)
 
 
 
-/**************************************************************************
- * PointGroupClass::Update_Arrays -- Update all arrays used in rendering  *
- *                                                                        *
- * INPUT:                                                                 *
- *                                                                        *
- * OUTPUT:                                                                *
- *                                                                        *
- * WARNINGS:                                                              *
- *                                                                        *
- * HISTORY:                                                               *
- *   11/17/1998 NH  : Created.                                            *
- *========================================================================*/
 void PointGroupClass::Update_Arrays(
 	Vector3 *point_loc,
 	Vector4 *point_diffuse,
@@ -1021,7 +772,8 @@ void PointGroupClass::Update_Arrays(
 	int active_points,
 	int total_points,
 	int &vnum,
-	int &pnum)
+	int &pnum,
+	bool skip_uv_init)
 {
 	int verts_per_point = (PointMode == QUADS) ? 4 : 3;
 	int polys_per_point = (PointMode == QUADS) ? 2 : 1;
@@ -1101,6 +853,8 @@ void PointGroupClass::Update_Arrays(
 
 		case TRIS_SIZE_NOORIENT:
 			{
+				WWASSERT(point_size);
+
 				// Scale vertex offsets and add them to point locations to get vertex locations
 				for (i = 0; i < active_points; i++) {
 					vertex_loc[vert + 0] = point_loc[i] +
@@ -1116,6 +870,8 @@ void PointGroupClass::Update_Arrays(
 
 		case TRIS_NOSIZE_ORIENT:
 			{
+				WWASSERT(point_orientation);
+
 				// Scale vertex offsets and add them to point locations to get vertex locations
 				for (i = 0; i < active_points; i++) {
 					vertex_loc[vert + 0] = point_loc[i] +
@@ -1131,6 +887,8 @@ void PointGroupClass::Update_Arrays(
 
 		case TRIS_SIZE_ORIENT:
 			{
+				WWASSERT(point_size && point_orientation);
+
 				// Scale vertex offsets and add them to point locations to get vertex locations
 				for (i = 0; i < active_points; i++) {
 					vertex_loc[vert + 0] = point_loc[i] +
@@ -1166,6 +924,8 @@ void PointGroupClass::Update_Arrays(
 
 		case QUADS_SIZE_NOORIENT:
 			{
+				WWASSERT(point_size);
+
 				// Scale vertex offsets and add them to point locations to get vertex locations
 				for (i = 0; i < active_points; i++) {
 					vertex_loc[vert + 0] = point_loc[i] +
@@ -1183,6 +943,8 @@ void PointGroupClass::Update_Arrays(
 
 		case QUADS_NOSIZE_ORIENT:
 			{
+				WWASSERT(point_orientation);
+
 				// Scale vertex offsets and add them to point locations to get vertex locations
 				for (i = 0; i < active_points; i++) {
 					vertex_loc[vert + 0] = point_loc[i] +
@@ -1200,21 +962,26 @@ void PointGroupClass::Update_Arrays(
 
 		case QUADS_SIZE_ORIENT:
 			{
+				WWASSERT(point_size && point_orientation);
+
 				Matrix4x4 view;
 				Vector4 result;
 				if (!Billboard) {
-					DX8Wrapper::Get_Transform(D3DTS_VIEW,view);
+					Renderer::Get_Transform(RenderTransform_View,view);
 				}
 
 				// Scale vertex offsets and add them to point locations to get vertex locations
 				for (i = 0; i < active_points; i++) {
 					if (!Billboard) {
 						// If we're not billboarding, then the coordinate we have is in screen space.
-						Matrix4x4 rotMat;
-						D3DXMatrixRotationZ(&(D3DXMATRIX&) rotMat, ((float)point_orientation[i] / 255.0f * 2 * D3DX_PI));
+						const float angle = (float)point_orientation[i] / 255.0f * 2 * WWMATH_PI;
+						const float c = std::cosf(angle);
+						const float s = std::sinf(angle);
 
-						Vector4 orientedVecX = rotMat * GroundMultiplierX;
-						Vector4 orientedVecY = rotMat * GroundMultiplierY;
+						Vector2 orientedVecX(1.0f, 0.0f);
+						Vector2 orientedVecY(0.0f, 1.0f);
+						orientedVecX.Rotate(-s, c);
+						orientedVecY.Rotate(-s, c);
 
 						vertex_loc[vert + 0].X = point_loc[i].X +	(orientedVecX.X + orientedVecY.X) * point_size[i];
 						vertex_loc[vert + 0].Y = point_loc[i].Y +	(orientedVecX.Y + orientedVecY.Y) * point_size[i];
@@ -1307,6 +1074,8 @@ void PointGroupClass::Update_Arrays(
 		case SCREEN_SIZE_NOORIENT:
 		case SCREEN_SIZE_ORIENT:
 			{
+				WWASSERT(point_size);
+
 				// Offsets need to be scaled to the current screen resolution
 
    			// First find x and y scale factors (sizes in pixels need to be
@@ -1349,7 +1118,10 @@ void PointGroupClass::Update_Arrays(
 	*/
 
 	unsigned int frame_mask = ~(0xFFFFFFFF << (FrameRowColumnCountLog2 + FrameRowColumnCountLog2));// To ensure frames in range
-	if (point_frame) {
+	// GeneralsX @bugfix Mr. Meeseeks 26/12/2026 Only skip UV init when caller guarantees atlas rects overwrite VertexUV.
+	if (skip_uv_init) {
+		// Final atlas UVs are written directly in Render().
+	} else if (point_frame) {
 
 	/// @todo lorenzen sez: use pointer arithmetic below
 
@@ -1423,18 +1195,7 @@ void PointGroupClass::Update_Arrays(
 }
 
 
-/**************************************************************************
- * PointGroupClass::_Init -- Create static data.                          *
- *                                                                        *
- * INPUT:                                                                 *
- *                                                                        *
- * OUTPUT:                                                                *
- *                                                                        *
- * WARNINGS:                                                              *
- *                                                                        *
- * HISTORY:                                                               *
- *   06/28/2000 NH  : Created.                                            *
- *========================================================================*/
+// Create static data.
 void PointGroupClass::_Init()
 {
 	int i, j;
@@ -1463,6 +1224,8 @@ void PointGroupClass::_Init()
 	for (i = 0; i < 256; i++) {
 		float c = WWMath::Fast_Cos(angle);
 		float s = WWMath::Fast_Sin(angle);
+		_QuadHalfCosTable[i] = 0.5f * c;
+		_QuadHalfSinTable[i] = 0.5f * s;
 		for (j = 0; j < 3; j++) {
 			_TriVertexLocationOrientationTable[i][j].X = tri_locs[j].X * c - tri_locs[j].Y * s;
 			_TriVertexLocationOrientationTable[i][j].Y = tri_locs[j].X * s + tri_locs[j].Y * c;
@@ -1587,18 +1350,7 @@ void PointGroupClass::_Init()
 }
 
 
-/**************************************************************************
- * PointGroupClass::_Shutdown -- Destroy static data.                     *
- *                                                                        *
- * INPUT:                                                                 *
- *                                                                        *
- * OUTPUT:                                                                *
- *                                                                        *
- * WARNINGS:                                                              *
- *                                                                        *
- * HISTORY:                                                               *
- *   06/28/2000 NH  : Created.                                            *
- *========================================================================*/
+// Destroy static data.
 void PointGroupClass::_Shutdown()
 {
 	for (int i = 0; i < 5; i++) {
@@ -1621,29 +1373,16 @@ void PointGroupClass::_Shutdown()
 
 
 
-/**************************************************************************
- * PointGroupClass::RenderVolumeParticles -- draw a point group.sandwich  *
- *                                                                        *
- *	This is a specialized renderer. It will draw the particle repeatedly  *
- *  while attenuating opacity appropriately, and bumping the z-position.  *
- *  This is actually done by cloning the particle over and over at        *
- *  successively closer positions to the camera. Very Slow!               *
- *                                                                        *
- * INPUT:                                                                 *
- *                                                                        *
- * OUTPUT:                                                                *
- *                                                                        *
- * WARNINGS:      USE SPARINGLY, IT IS EXPENSIVE!!!!!                     *
- *                                                                        *
- * HISTORY:                                                               *
- *   12/03/2002	Mark Lorenzen		Created.                                  *
- *																		                                    *
- *========================================================================*/
+// Draw a point group sandwich. This is a specialized renderer. It will draw the particle repeatedly
+// while attenuating opacity appropriately, and bumping the z-position. This is actually done by
+// cloning the particle over and over at successively closer positions to the camera. Very Slow!
+// WARNING: USE SPARINGLY, IT IS EXPENSIVE!!!!!
+#define DEFAULT_VOLUME_PARTICLE_DEPTH ( 1 )
 #define MAX_VOLUME_PARTICLE_DEPTH ( 16 )
 void PointGroupClass::RenderVolumeParticle(RenderInfoClass &rinfo, unsigned int depth )
 {
 
-	if ( depth <= 1 ) //oops,wrong number
+	if ( depth <= DEFAULT_VOLUME_PARTICLE_DEPTH) //oops,wrong number
 	{
 		Render( rinfo );
 		return;
@@ -1690,7 +1429,7 @@ void PointGroupClass::RenderVolumeParticle(RenderInfoClass &rinfo, unsigned int 
 
 		// Get the world and view matrices
 		Matrix4x4 view;
-		DX8Wrapper::Get_Transform(D3DTS_VIEW,view);
+		Renderer::Get_Transform(RenderTransform_View,view);
 
 
 
@@ -1784,7 +1523,8 @@ void PointGroupClass::RenderVolumeParticle(RenderInfoClass &rinfo, unsigned int 
 			// 3 times per particle when we can do it once
 			float recipDepth = 0.1f / (float)depth;
 
-			float shiftInc = ( t *  *current_size * recipDepth );
+			const float pointSize = current_size ? *current_size : DefaultPointSize;
+			float shiftInc = t * pointSize * recipDepth;
 
 			Vector3 volumeLayerShift;
 			Vector3 cameraPosition = rinfo.Camera.Get_Position();
@@ -1828,14 +1568,16 @@ void PointGroupClass::RenderVolumeParticle(RenderInfoClass &rinfo, unsigned int 
 		// so set world and view matrices to identity and render
 
 		Matrix4x4 identity(true);
-		DX8Wrapper::Set_Transform(D3DTS_WORLD,identity);
-		DX8Wrapper::Set_Transform(D3DTS_VIEW,identity);
+		Renderer::Set_Transform(RenderTransform_World,identity);
+		Renderer::Set_Transform(RenderTransform_View,identity);
 
-		DX8Wrapper::Set_Material(PointMaterial);
-		DX8Wrapper::Set_Shader(Shader);
-		DX8Wrapper::Set_Texture(0,Texture);
+		Renderer::Set_Material(PointMaterial);
+		Renderer::Set_Shader(Shader);
+		Renderer::Set_Texture(0,Texture);
 
 		// Enable sorting if the primitives are translucent and alpha testing is not enabled.
+		// TheSuperHackers @info Volumetric particles, both billboarded and ground-aligned, must have sorting enabled to
+		// ensure accurate alpha-blending because these particles have stacked layers that don't face the camera straight on.
 		const bool sort = (Shader.Get_Dst_Blend_Func() != ShaderClass::DSTBLEND_ZERO) && (Shader.Get_Alpha_Test() == ShaderClass::ALPHATEST_DISABLE) && (WW3D::Is_Sorting_Enabled());
 
 		IndexBufferClass *indexbuffer;
@@ -1852,13 +1594,10 @@ void PointGroupClass::RenderVolumeParticle(RenderInfoClass &rinfo, unsigned int 
 			indexbuffer = sort ? static_cast <IndexBufferClass*> (SortingTris) : static_cast <IndexBufferClass*> (Tris);
 		}
 
-
-		float nudge = 0;
-
 		current = 0;
 		while (current<vnum)
 		{
-			delta=MIN(vnum-current,MAX_VB_SIZE);
+			delta=std::min(MAX_VB_SIZE, vnum-current);
 			DynamicVBAccessClass PointVerts (sort ? BUFFER_TYPE_DYNAMIC_SORTING : BUFFER_TYPE_DYNAMIC_DX8, dynamic_fvf_type, delta);
 
 			// Copy in the data to the VB
@@ -1889,8 +1628,8 @@ void PointGroupClass::RenderVolumeParticle(RenderInfoClass &rinfo, unsigned int 
 				}
 			}
 
-			DX8Wrapper::Set_Index_Buffer (indexbuffer, 0);
-			DX8Wrapper::Set_Vertex_Buffer (PointVerts);
+			Renderer::Set_Index_Buffer (indexbuffer, 0);
+			Renderer::Set_Vertex_Buffer (PointVerts);
 
 			/// @todo lorenzen sez: precompute these params, above
 
@@ -1898,7 +1637,7 @@ void PointGroupClass::RenderVolumeParticle(RenderInfoClass &rinfo, unsigned int 
 			if ( sort )
 					SortingRendererClass::Insert_Triangles (0, delta / verticesperprimitive, 0, delta);
 			else
-				DX8Wrapper::Draw_Triangles (0, delta / verticesperprimitive, 0, delta);
+				Renderer::Draw_Triangles (0, delta / verticesperprimitive, 0, delta);
 
 
 			current+=delta;
@@ -1912,5 +1651,5 @@ void PointGroupClass::RenderVolumeParticle(RenderInfoClass &rinfo, unsigned int 
 
 
 	// restore the matrices
-	DX8Wrapper::Set_Transform(D3DTS_VIEW,view);
+	Renderer::Set_Transform(RenderTransform_View,view);
 }

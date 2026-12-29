@@ -60,13 +60,15 @@ FrameMetrics::~FrameMetrics() {
 }
 
 void FrameMetrics::init() {
-	m_averageFps = 30;
+	// GeneralsX @feature Codex 22/11/2026 Seed the rolling history at the normal simulation rate.
+	// GeneralsX @feature Captain97r 12/12/2026 The lobby may still have the shell clock during network setup.
+	m_averageFps = getNetworkSimulationRate();
 	m_averageLatency = (Real)0.2;
 	m_minimumCushion = -1;
 
 	UnsignedInt i = 0;
 	for (; i < TheGlobalData->m_networkFPSHistoryLength; ++i) {
-		m_fpsList[i] = 30.0;
+		m_fpsList[i] = m_averageFps;
 	}
 	m_fpsListIndex = 0;
 	for (i = 0; i < TheGlobalData->m_networkLatencyHistoryLength; ++i) {

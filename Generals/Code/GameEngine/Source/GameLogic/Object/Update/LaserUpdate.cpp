@@ -94,9 +94,9 @@ LaserUpdate::LaserUpdate( Thing *thing, const ModuleData* moduleData ) : ClientU
 LaserUpdate::~LaserUpdate()
 {
 
-	if( m_particleSystemID )
+	if( m_particleSystemID != INVALID_PARTICLE_SYSTEM_ID )
 		TheParticleSystemManager->destroyParticleSystemByID( m_particleSystemID );
-	if( m_targetParticleSystemID )
+	if( m_targetParticleSystemID != INVALID_PARTICLE_SYSTEM_ID )
 		TheParticleSystemManager->destroyParticleSystemByID( m_targetParticleSystemID );
 
 }
@@ -252,19 +252,18 @@ void LaserUpdate::initLaser( const Object *parent, const Coord3D *startPos, cons
 		return;
 	}
 
-	if( !m_particleSystemID )
+	if( m_particleSystemID == INVALID_PARTICLE_SYSTEM_ID )
 	{
 		//If we don't have a particle system for the lense flare (muzzle flare), create it.
 		if( data->m_particleSystemName.isNotEmpty() )
 		{
 			const ParticleSystemTemplate *tmp = TheParticleSystemManager->findTemplate( data->m_particleSystemName );
-			if( tmp )
+			// GeneralsX @bugfix fbraz3 26/11/2026 Restore null-check on createParticleSystem for headless mode
+			// Upstream reference: stm (stephanmeesters), PR #2724 (https://github.com/TheSuperHackers/GeneralsGameCode/pull/2724)
+			system = TheParticleSystemManager->createParticleSystem( tmp );
+			if( system )
 			{
-				system = TheParticleSystemManager->createParticleSystem( tmp );
-				if( system )
-				{
-					m_particleSystemID = system->getSystemID();
-				}
+				m_particleSystemID = system->getSystemID();
 			}
 		}
 
@@ -272,19 +271,18 @@ void LaserUpdate::initLaser( const Object *parent, const Coord3D *startPos, cons
 		if( data->m_targetParticleSystemName.isNotEmpty() )
 		{
 			const ParticleSystemTemplate *tmp = TheParticleSystemManager->findTemplate( data->m_targetParticleSystemName );
-			if( tmp )
+			// GeneralsX @bugfix fbraz3 26/11/2026 Restore null-check on createParticleSystem for headless mode
+			// Upstream reference: stm (stephanmeesters), PR #2724 (https://github.com/TheSuperHackers/GeneralsGameCode/pull/2724)
+			system = TheParticleSystemManager->createParticleSystem( tmp );
+			if( system )
 			{
-				system = TheParticleSystemManager->createParticleSystem( tmp );
-				if( system )
-				{
-					m_targetParticleSystemID = system->getSystemID();
-				}
+				m_targetParticleSystemID = system->getSystemID();
 			}
 		}
 	}
 
 	//Adjust the position of any existing particle system.
-	if( m_particleSystemID )
+	if( m_particleSystemID != INVALID_PARTICLE_SYSTEM_ID )
 	{
 		system = TheParticleSystemManager->findParticleSystem( m_particleSystemID );
 		if( system )
@@ -292,7 +290,7 @@ void LaserUpdate::initLaser( const Object *parent, const Coord3D *startPos, cons
 			system->setPosition( &m_startPos );
 		}
 	}
-	if( m_targetParticleSystemID )
+	if( m_targetParticleSystemID != INVALID_PARTICLE_SYSTEM_ID )
 	{
 		system = TheParticleSystemManager->findParticleSystem( m_targetParticleSystemID );
 		if( system )
@@ -304,8 +302,8 @@ void LaserUpdate::initLaser( const Object *parent, const Coord3D *startPos, cons
 	//Important! Set the laser position to the average of both points or else
 	//it probably won't get rendered!!!
 	Coord3D avgPos;
-	avgPos.set( startPos );
-	avgPos.add( endPos );
+	avgPos.set( *startPos );
+	avgPos.add( *endPos );
 	avgPos.scale( 0.5 );
 	getDrawable()->setPosition( &avgPos );
 	Object *laser = getDrawable()->getObject();

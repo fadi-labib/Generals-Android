@@ -32,6 +32,8 @@
 
 #pragma once
 
+#include "Common/SimulationValue.h"
+
 // INCLUDES ///////////////////////////////////////////////////////////////////////////////////////
 #include "Common/Module.h"
 #include "GameLogic/Module/CrateCollide.h"
@@ -43,7 +45,7 @@ class Thing;
 class SabotagePowerPlantCrateCollideModuleData : public CrateCollideModuleData
 {
 public:
-	UnsignedInt m_powerSabotageFrames;
+	SimulationFrameValue<UnsignedInt> m_powerSabotageFrames;
 
 	SabotagePowerPlantCrateCollideModuleData()
 	{
@@ -57,7 +59,7 @@ public:
 		static const FieldParse dataFieldParse[] =
 		{
 			{ "SabotagePowerDuration", INI::parseDurationUnsignedInt, nullptr, offsetof( SabotagePowerPlantCrateCollideModuleData, m_powerSabotageFrames ) },
-			{ 0, 0, 0, 0 }
+			{ nullptr, nullptr, nullptr, 0 }
 		};
 		p.add( dataFieldParse );
 	}

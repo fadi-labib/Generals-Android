@@ -45,6 +45,8 @@
 
 #pragma once
 
+#include "Common/SimulationValue.h"
+
 //-----------------------------------------------------------------------------
 // SYSTEM INCLUDES ////////////////////////////////////////////////////////////
 //-----------------------------------------------------------------------------
@@ -72,7 +74,7 @@ class AutoDepositUpdateModuleData : public UpdateModuleData
 {
 public:
 
-	UnsignedInt m_depositFrame;
+	SimulationFrameValue<UnsignedInt> m_depositFrame;
 	Int m_depositAmount;
 	Int m_initialCaptureBonus;
 	Bool m_isActualMoney;
@@ -97,7 +99,7 @@ public:
 			{ "InitialCaptureBonus",		INI::parseInt,		nullptr, offsetof( AutoDepositUpdateModuleData, m_initialCaptureBonus ) },
 			{ "ActualMoney",						INI::parseBool,		nullptr, offsetof( AutoDepositUpdateModuleData, m_isActualMoney ) },
 			{ "UpgradedBoost",					parseUpgradePair,		nullptr, offsetof( AutoDepositUpdateModuleData, m_upgradeBoost ) },
-			{ 0, 0, 0, 0 }
+			{ nullptr, nullptr, nullptr, 0 }
 		};
     p.add(dataFieldParse);
 	}

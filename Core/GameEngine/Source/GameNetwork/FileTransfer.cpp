@@ -30,10 +30,13 @@
 
 #include "PreRTS.h"	// This must go first in EVERY cpp file in the GameEngine
 
+#include "Common/FileSystem.h"
 #include "GameClient/LoadScreen.h"
 #include "GameClient/Shell.h"
 #include "GameNetwork/FileTransfer.h"
 #include "GameNetwork/networkutil.h"
+
+#include <Utility/algorithm_adapter.h>
 
 //-------------------------------------------------------------------------------------
 //-------------------------------------------------------------------------------------
@@ -85,7 +88,7 @@ static Bool doFileTransfer( AsciiString filename, MapTransferLoadScreen *ls, Int
 				if (TheGameInfo->getConstSlot(i)->isHuman() && !TheGameInfo->getConstSlot(i)->hasMap())
 				{
 					Int slotTransferPercent = TheNetwork->getFileTransferProgress(i, filename);
-					fileTransferPercent = min(fileTransferPercent, slotTransferPercent);
+					fileTransferPercent = std::min(slotTransferPercent, fileTransferPercent);
 
 					if (slotTransferPercent == 0)
 						ls->processProgress(i, slotTransferPercent, "MapTransfer:Preparing");
@@ -137,105 +140,63 @@ static Bool doFileTransfer( AsciiString filename, MapTransferLoadScreen *ls, Int
 
 AsciiString GetBasePathFromPath( AsciiString path )
 {
-	const char *s = path.reverseFind('\\');
+	const char *s = getLastPathSeparator(path.str());
 	if (s)
 	{
-		Int len = s - path.str();
-
-		AsciiString base;
-		char *buf = base.getBufferForRead(len + 1);
-		memcpy(buf, path.str(), len);
-		buf[len] = 0;
-		return buf;
+		return AsciiString(path.str(), s - path.str());
 	}
 	return AsciiString::TheEmptyString;
-}
-
-AsciiString GetFileFromPath( AsciiString path )
-{
-	const char *s = path.reverseFind('\\');
-	if (s)
-		return s+1;
-	return path;
-}
-
-AsciiString GetExtensionFromFile( AsciiString fname )
-{
-	const char *s = fname.reverseFind('.');
-	if (s)
-		return s+1;
-	return fname;
 }
 
 AsciiString GetBaseFileFromFile( AsciiString fname )
 {
-	const char *s = fname.reverseFind('.');
+	const char *s = getExtension(fname.str());
 	if (s)
 	{
-		Int len = s - fname.str();
-
-		AsciiString base;
-		char *buf = base.getBufferForRead(len + 1);
-		memcpy(buf, fname.str(), len);
-		buf[len] = 0;
-		return buf;
+		return AsciiString(fname.str(), s - fname.str());
 	}
 	return AsciiString::TheEmptyString;
 }
 
+static AsciiString GetFileInMapDirectory( const AsciiString &mapPath, const AsciiString &filename )
+{
+	const char *file = getFileName(mapPath.str());
+	AsciiString path;
+	path.set(mapPath.str(), file - mapPath.str());
+	path.concat(filename);
+	return path;
+}
+
 AsciiString GetPreviewFromMap( AsciiString path )
 {
-	AsciiString fname = GetBaseFileFromFile(GetFileFromPath(path));
-	AsciiString base = GetBasePathFromPath(path);
-
-	AsciiString out;
-	out.format("%s\\%s.tga", base.str(), fname.str());
-	return out;
+	FileSystem::removeExtension(path);
+	path.concat(".tga");
+	return path;
 }
 
-AsciiString GetINIFromMap( AsciiString path )
+AsciiString GetINIFromMap( const AsciiString &path )
 {
-	AsciiString base = GetBasePathFromPath(path);
-
-	AsciiString out;
-	out.format("%s\\map.ini", base.str());
-	return out;
+	return GetFileInMapDirectory(path, "map.ini");
 }
 
-AsciiString GetStrFileFromMap( AsciiString path )
+AsciiString GetStrFileFromMap( const AsciiString &path )
 {
-	AsciiString base = GetBasePathFromPath(path);
-
-	AsciiString out;
-	out.format("%s\\map.str", base.str());
-	return out;
+	return GetFileInMapDirectory(path, "map.str");
 }
 
-AsciiString GetSoloINIFromMap( AsciiString path )
+AsciiString GetSoloINIFromMap( const AsciiString &path )
 {
-	AsciiString base = GetBasePathFromPath(path);
-
-	AsciiString out;
-	out.format("%s\\solo.ini", base.str());
-	return out;
+	return GetFileInMapDirectory(path, "solo.ini");
 }
 
-AsciiString GetAssetUsageFromMap( AsciiString path )
+AsciiString GetAssetUsageFromMap( const AsciiString &path )
 {
-	AsciiString base = GetBasePathFromPath(path);
-
-	AsciiString out;
-	out.format("%s\\assetusage.txt", base.str());
-	return out;
+	return GetFileInMapDirectory(path, "assetusage.txt");
 }
 
-AsciiString GetReadmeFromMap( AsciiString path )
+AsciiString GetReadmeFromMap( const AsciiString &path )
 {
-	AsciiString base = GetBasePathFromPath(path);
-
-	AsciiString out;
-	out.format("%s\\readme.txt", base.str());
-	return out;
+	return GetFileInMapDirectory(path, "readme.txt");
 }
 
 //-------------------------------------------------------------------------------------

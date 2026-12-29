@@ -28,6 +28,8 @@
 
 #pragma once
 
+#include "Common/SimulationValue.h"
+
 #include "Common/StateMachine.h"
 #include "GameLogic/Module/AIUpdate.h"
 
@@ -114,7 +116,9 @@ enum
 	ST_BUSY,						///< Direct player involvement (move) has taken me off autopilot
 	ST_WANTING,					///< Search for warehouse or center and dock with it
 	ST_REGROUPING,			///< Wanting failed, so hang out at base until something changes.  Autopilot will turn off.
-	ST_DOCKING					///< Docking substates are running, wait for them to finish
+	ST_DOCKING,					///< Docking substates are running, wait for them to finish
+
+	ST_COUNT
 };
 
 //-------------------------------------------------------------------------------------------------
@@ -122,8 +126,8 @@ class SupplyTruckAIUpdateModuleData : public AIUpdateModuleData
 {
 public:
 	Int m_maxBoxesData;
-	UnsignedInt m_centerDelay;
-	UnsignedInt m_warehouseDelay;
+	SimulationFrameValue<UnsignedInt> m_centerDelay;
+	SimulationFrameValue<UnsignedInt> m_warehouseDelay;
 	Real m_warehouseScanDistance;
  	AudioEventRTS m_suppliesDepletedVoice;						///< Sound played when I take the last box.
 
@@ -146,7 +150,7 @@ public:
 			{ "SupplyWarehouseActionDelay", INI::parseDurationUnsignedInt, nullptr, offsetof( SupplyTruckAIUpdateModuleData, m_warehouseDelay ) },
 			{ "SupplyWarehouseScanDistance", INI::parseReal, nullptr, offsetof( SupplyTruckAIUpdateModuleData, m_warehouseScanDistance ) },
  			{ "SuppliesDepletedVoice", INI::parseAudioEventRTS, nullptr, offsetof( SupplyTruckAIUpdateModuleData, m_suppliesDepletedVoice) },
-			{ 0, 0, 0, 0 }
+			{ nullptr, nullptr, nullptr, 0 }
 		};
     p.add(dataFieldParse);
 

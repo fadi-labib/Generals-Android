@@ -18,16 +18,25 @@
 
 #pragma once
 
-#include "always.h"
+#include "WWLib/always.h"
 
 class SortingNodeStruct;
 class SphereClass;
+
+namespace GeneralsX
+{
+namespace Graphics
+{
+struct BillboardInstance;
+}
+}
 
 class SortingRendererClass
 {
 	static bool _EnableTriangleDraw;
 
 	static void Flush_Sorting_Pool();
+	static void Insert_To_Sorted_List(SortingNodeStruct* state);
 	static void Insert_To_Sorting_Pool(SortingNodeStruct* state);
 
 public:
@@ -44,13 +53,10 @@ public:
 		unsigned short min_vertex_index,
 		unsigned short vertex_count);
 
-	static void Insert_VolumeParticle(
-		const SphereClass& bounding_sphere,
-		unsigned short start_index,
-		unsigned short polygon_count,
-		unsigned short min_vertex_index,
-		unsigned short vertex_count,
-		unsigned short layerCount);
+	// GeneralsX @performance Mr. Meeseeks 26/12/2026 Wave 6.3 GPU billboard sorting entry
+	static void Insert_Billboards(
+		const GeneralsX::Graphics::BillboardInstance *billboards,
+		unsigned count);
 
 	static void Flush();
 	static void Deinit();

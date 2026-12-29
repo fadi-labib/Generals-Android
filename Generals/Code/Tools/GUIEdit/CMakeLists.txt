@@ -36,7 +36,13 @@ set(GUIEDIT_SRC
 )
 
 add_executable(g_guiedit WIN32)
-set_target_properties(g_guiedit PROPERTIES OUTPUT_NAME "guiedit${RTS_BUILD_OUTPUT_SUFFIX}")
+
+set_target_file_info(g_guiedit
+    OUTPUT_NAME guiedit
+    OUTPUT_SUFFIX
+    DESCRIPTION "GUI Editor"
+    RC_FILE Resource/GUIEdit.rc
+)
 
 target_sources(g_guiedit PRIVATE ${GUIEDIT_SRC})
 
@@ -47,13 +53,9 @@ target_include_directories(g_guiedit PRIVATE
 
 target_link_libraries(g_guiedit PRIVATE
     comctl32
-    d3d8lib
-    g_gameengine
     g_gameenginedevice
-    g_wwvegas
     gi_always
     imm32
-    stlport
     vfw32
     winmm
 )

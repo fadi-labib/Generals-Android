@@ -45,6 +45,8 @@
 #include "GameClient/TerrainVisual.h"
 #include "GameClient/Drawable.h"
 
+#include <Utility/algorithm_adapter.h>
+
 
 
 
@@ -214,6 +216,7 @@ void TensileFormationUpdate::initLinks()
 
 // ------------------------------------------------------------------------------------------------
 // ------------------------------------------------------------------------------------------------
+// GeneralsX @feature Codex 22/11/2026 Advance the authored collapse physics once per retail time step.
 UpdateSleepTime TensileFormationUpdate::update()
 {
 
@@ -243,13 +246,13 @@ UpdateSleepTime TensileFormationUpdate::update()
 
 		}
 		else
-			return UPDATE_SLEEP(30);
+			return UPDATE_SLEEP(LOGICFRAMES_PER_SECOND);
 	}
 
 
 	Drawable *draw = getObject()->getDrawable();
 	if ( ! draw )
-		return UPDATE_SLEEP_NONE;
+		return UPDATE_SLEEP(logicFramesFromBaseFrames(1));
 
 	if (++m_life > 300)
 	{
@@ -281,7 +284,7 @@ UpdateSleepTime TensileFormationUpdate::update()
 	Real steepness = 1.0f - normal.z;
 	slope.scale( 0.3f + steepness);
 
-	m_inertia.add( &slope );
+	m_inertia.add( slope );
 
 	Real friction = 0.95f;
 	m_inertia.scale( friction );
@@ -313,16 +316,16 @@ UpdateSleepTime TensileFormationUpdate::update()
 
 			Coord3D tensor = m_links[ t ].tensor;
 
-			desiredPos.sub( &tensor );
+			desiredPos.sub( tensor );
 
 			//Coord3D desiredPos = { theirPos->x - m_links[ t ].tensor.x, theirPos->y - m_links[ t ].tensor.y, theirPos->z - m_links[ t ].tensor.z };
 
 			newPos.x = newPos.x*0.93f + desiredPos.x*0.07f;
 			newPos.y = newPos.y*0.93f + desiredPos.y*0.07f;
-			newPos.z = MIN( m_lowestSlideElevation, TheTerrainLogic->getGroundHeight(newPos.x, newPos.y) );//rest on surface here
+			newPos.z = std::min(TheTerrainLogic->getGroundHeight(newPos.x, newPos.y), m_lowestSlideElevation);//rest on surface here
 
 			tensor.normalize();
-			tensorSum.add( &tensor );
+			tensorSum.add( tensor );
 
 		}
 
@@ -348,7 +351,7 @@ UpdateSleepTime TensileFormationUpdate::update()
 	else
 		draw->clearModelConditionFlags(MAKE_MODELCONDITION_MASK(MODELCONDITION_MOVING));
 
-	if ( fabs( pos->z - newPos.z ) > 0.2f && m_life < 100)
+	if ( WWMath::Fabs( pos->z - newPos.z ) > 0.2f && m_life < 100)
 		draw->setModelConditionFlags(MAKE_MODELCONDITION_MASK(MODELCONDITION_FREEFALL));
 	else
 		draw->clearModelConditionFlags(MAKE_MODELCONDITION_MASK(MODELCONDITION_FREEFALL));
@@ -373,7 +376,7 @@ UpdateSleepTime TensileFormationUpdate::update()
 
 
 
-	return UPDATE_SLEEP_NONE;
+	return UPDATE_SLEEP(logicFramesFromBaseFrames(1));
 }
 
 

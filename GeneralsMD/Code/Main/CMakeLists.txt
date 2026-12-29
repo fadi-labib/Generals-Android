@@ -3,6 +3,11 @@
 # stays an executable.
 if(ANDROID)
     add_library(z_generals SHARED)
+    set_target_file_info(z_generals
+        OUTPUT_NAME main
+        DESCRIPTION "Game App"
+        VERSION_HEADERS
+    )
     set_target_properties(z_generals PROPERTIES OUTPUT_NAME "main")
     # GeneralsX @build FadiLabib 06/07/2026 SDL3Main.cpp routes engine stdout/stderr
     # to logcat via __android_log_write; link the NDK log library for it.
@@ -10,35 +15,50 @@ if(ANDROID)
 else()
 add_executable(z_generals WIN32)
 
+# RTS.RC is compiled only with MSVC, see below. Other compilers get the generated FileInfo.rc on its own.
+if(MSVC)
+    set(rts_rc_file RC_FILE RTS.RC)
+endif()
+
 # Use a binary name that doesn't conflict with original game.
 # GeneralsX @build BenderAI 15/02/2026 Linux branding update
-if("${CMAKE_SYSTEM}" MATCHES "Windows")
-    set_target_properties(z_generals PROPERTIES OUTPUT_NAME "generalszh${RTS_BUILD_OUTPUT_SUFFIX}")
-else()
-    # GeneralsX @build BenderAI 15/02/2026 Linux branding update
-    set_target_properties(z_generals PROPERTIES OUTPUT_NAME GeneralsXZH)
-endif()
+# GeneralsX @build fbraz3 19/08/2026 Standardize executable name across all platforms
+set_target_file_info(z_generals
+    OUTPUT_NAME GeneralsXZH
+    DESCRIPTION "Game App"
+    ${rts_rc_file}
+    VERSION_HEADERS
+)
+# GeneralsX @build fbraz3 19/08/2026 Preserve mixed-case executable name on case-sensitive filesystems (set_target_file_info lowercases on non-Windows).
+set_target_properties(z_generals PROPERTIES OUTPUT_NAME GeneralsXZH)
 endif()
 
 # GeneralsX @build BenderAI 13/02/2026 Windows-specific libraries
 if(WIN32)
     target_link_libraries(z_generals PRIVATE
-        binkstub
+        deps_bink
         comctl32
         core_debug
-        d3d8
-        dinput8
         dxguid
         imm32
-        milesstub
         vfw32
         winmm
     )
+    if(NOT SAGE_USE_SDL3)
+        target_link_libraries(z_generals PRIVATE dinput8)
+    endif()
+    if(CMAKE_SIZEOF_VOID_P EQUAL 4)
+        target_link_libraries(z_generals PRIVATE d3d8)
+    endif()
+    if(NOT SAGE_USE_MINIAUDIO AND NOT SAGE_USE_OPENAL)
+        target_link_libraries(z_generals PRIVATE deps_miles)
+    endif()
 endif()
+
+# GeneralsX @refactor Mr. Meeseeks 08/12/2026 d3d8to9 backend is wired via Core/GeneralsX/Drivers/Graphics/D3D8To9/
 
 # Cross-platform core libraries
 target_link_libraries(z_generals PRIVATE
-    core_profile_legacy
     d3dx8
     z_gameengine
     z_gameenginedevice
@@ -51,33 +71,102 @@ if(SAGE_USE_SDL3)
     target_link_libraries(z_generals PRIVATE sdl3lib)
 endif()
 
-# TODO Originally referred to build host and user, replace with git info perhaps?
-file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/GeneratedVersion.h
-"#pragma once
+# GeneralsX @feature Codex 04/08/2026 Link browser runtime contracts into GeneralsXZH.
+if(EMSCRIPTEN)
+    target_link_libraries(z_generals PRIVATE core_emscripten_bridge)
+    if(SAGE_GFX_WEBGPU)
+        target_link_libraries(z_generals PRIVATE webgpu_context)
+    endif()
+    target_link_options(z_generals PRIVATE
+        "LINKER:--error-limit=0"
+        "-sSUPPORT_LONGJMP=emscripten"
+        # Emit an ES module only: the page around the game is a TypeScript + Tailwind app in web/.
+        "-sMODULARIZE=1"
+        "-sEXPORT_ES6=1"
+        "-sENVIRONMENT=web,worker,node"
+        "-lnodefs.js"
+        "-sEXPORT_NAME=createGeneralsX"
+        "-sEXPORTED_RUNTIME_METHODS=FS,IDBFS,NODEFS,addRunDependency,removeRunDependency,callMain,ccall"
+    )
+    set_target_properties(z_generals PROPERTIES SUFFIX ".js")
 
-#define VERSION_LOCALBUILDNUM 0
-#define VERSION_BUILDUSER \"\"
-#define VERSION_BUILDLOC \"\"
-"
-)
+    set(GENERALSX_WEB_FONT_FILE "" CACHE FILEPATH "Font file preloaded by the browser build")
+    if(GENERALSX_WEB_FONT_FILE)
+        if(NOT EXISTS "${GENERALSX_WEB_FONT_FILE}")
+            message(FATAL_ERROR "GENERALSX_WEB_FONT_FILE does not exist: ${GENERALSX_WEB_FONT_FILE}")
+        endif()
+        target_link_options(z_generals PRIVATE
+            "SHELL:--preload-file \"${GENERALSX_WEB_FONT_FILE}@/fonts/GeneralsX.ttf\""
+        )
+    elseif(EXISTS "${CMAKE_SOURCE_DIR}/assets/fonts")
+        target_link_options(z_generals PRIVATE
+            "SHELL:--preload-file \"${CMAKE_SOURCE_DIR}/assets/fonts@/fonts\""
+        )
+    endif()
 
-# Based on original binary values for these variables.
-file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/BuildVersion.h
-"#pragma once
+    set(GENERALSX_WEB_REPLAY_FILE "" CACHE FILEPATH "Replay preloaded for deterministic browser rendering comparison")
+    if(GENERALSX_WEB_REPLAY_FILE)
+        if(NOT EXISTS "${GENERALSX_WEB_REPLAY_FILE}")
+            message(FATAL_ERROR "GENERALSX_WEB_REPLAY_FILE does not exist: ${GENERALSX_WEB_REPLAY_FILE}")
+        endif()
+        target_link_options(z_generals PRIVATE
+            "SHELL:--preload-file \"${GENERALSX_WEB_REPLAY_FILE}@/GeneralsReplays/visual-reference.rep\""
+        )
+    endif()
 
-#define VERSION_MAJOR 1
-#define VERSION_MINOR 4
-#define VERSION_BUILDNUM 601
-"
-)
-
+    set(GENERALSX_WEB_ASSET_DIR "" CACHE PATH "Directory containing legally owned Zero Hour .big archives")
+    set(GENERALSX_WEB_ASSET_DIRS "" CACHE STRING "Semicolon-separated directories containing legally owned game archives")
+    set(GENERALSX_WEB_ASSET_FILES "" CACHE STRING "Semicolon-separated .big archives to package for browser runtime")
+    set(GENERALSX_WEB_PRELOAD_DIRS "" CACHE STRING "Semicolon-separated relative directories to package for browser runtime")
+    set(web_asset_dirs "")
+    if(GENERALSX_WEB_ASSET_DIR)
+        list(APPEND web_asset_dirs "${GENERALSX_WEB_ASSET_DIR}")
+    endif()
+    list(APPEND web_asset_dirs ${GENERALSX_WEB_ASSET_DIRS})
+    if(GENERALSX_WEB_ASSET_FILES AND NOT web_asset_dirs)
+        message(FATAL_ERROR "GENERALSX_WEB_ASSET_FILES requires GENERALSX_WEB_ASSET_DIR or GENERALSX_WEB_ASSET_DIRS")
+    endif()
+    foreach(asset_file IN LISTS GENERALSX_WEB_ASSET_FILES)
+        set(asset_found FALSE)
+        foreach(asset_dir IN LISTS web_asset_dirs)
+            if(EXISTS "${asset_dir}/${asset_file}")
+                if(asset_dir STREQUAL GENERALSX_WEB_ASSET_DIR)
+                    set(asset_mount_root "/GeneralsZH")
+                else()
+                    set(asset_mount_root "/Generals")
+                endif()
+                target_link_options(z_generals PRIVATE
+                    "SHELL:--preload-file \"${asset_dir}/${asset_file}@${asset_mount_root}/${asset_file}\""
+                )
+                set(asset_found TRUE)
+            endif()
+        endforeach()
+        if(NOT asset_found)
+            message(FATAL_ERROR "Browser asset not found in configured directories: ${asset_file}")
+        endif()
+    endforeach()
+    foreach(asset_directory IN LISTS GENERALSX_WEB_PRELOAD_DIRS)
+        if(IS_ABSOLUTE "${asset_directory}" OR asset_directory MATCHES "(^|/)\\.\\.(/|$)")
+            message(FATAL_ERROR "Browser preload directory must be a relative path: ${asset_directory}")
+        endif()
+        if(NOT IS_DIRECTORY "${GENERALSX_WEB_ASSET_DIR}/${asset_directory}")
+            message(FATAL_ERROR "Browser preload directory not found in primary asset directory: ${asset_directory}")
+        endif()
+        target_link_options(z_generals PRIVATE
+            "SHELL:--preload-file \"${GENERALSX_WEB_ASSET_DIR}/${asset_directory}@/GeneralsZH/${asset_directory}\""
+        )
+    endforeach()
+endif()
 if(MSVC)
-    target_link_options(z_generals PRIVATE "/NODEFAULTLIB:libci.lib")
+    target_link_options(z_generals PRIVATE
+        "/NODEFAULTLIB:libci.lib"
+        "$<$<CONFIG:RelWithDebInfo>:/OPT:REF>"
+        "$<$<CONFIG:RelWithDebInfo>:/OPT:NOICF>"
+    )
 endif()
 
 target_include_directories(z_generals PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
-    ${CMAKE_CURRENT_BINARY_DIR}
 )
 
 target_sources(z_generals PRIVATE
@@ -85,11 +174,9 @@ target_sources(z_generals PRIVATE
     $<$<BOOL:${WIN32}>:WinMain.h>
     # Linux SDL3 entry point (Phase 1.5 - TheSuperHackers @build 10/02/2026)
     $<$<NOT:$<BOOL:${WIN32}>>:SDL3Main.cpp>
-    # Linux stubs for P2-P3 platform functions (P2-P3 - TheSuperHackers @build 13/02/2026 BenderAI Session 37)
-    $<$<NOT:$<BOOL:${WIN32}>>:LinuxStubs.cpp>
 )
 
-# RC files optional for MinGW builds
+# RTS.RC is optional for MinGW builds
 # Icon: LoadIcon() handles missing resource gracefully (uses default system icon)
 # Manifest: DPI awareness metadata (nice to have but not essential)
 if(MSVC)
@@ -103,6 +190,7 @@ if(MSVC)
     target_sources(z_generals PRIVATE
         RTS.RC
     )
+    set_source_files_properties(RTS.RC PROPERTIES OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/app.manifest;${CMAKE_CURRENT_SOURCE_DIR}/Generals.ico")
 endif()
 
 # Strip debug symbols to separate file for MinGW Release builds

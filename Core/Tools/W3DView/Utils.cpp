@@ -29,12 +29,14 @@
 #include "MainFrm.h"
 #include "DataTreeView.h"
 #include "Utils.h"
-#include "texture.h"
-#include "assetmgr.h"
-#include "agg_def.h"
-#include "hlod.h"
+#include "WW3D2/texture.h"
+#include "WW3D2/assetmgr.h"
+#include "WW3D2/agg_def.h"
+#include "WW3D2/hlod.h"
 #include <VFW.h>
-#include "rcfile.h"
+#include "WWLib/rcfile.h"
+
+#include <Utility/algorithm_adapter.h>
 
 
 ////////////////////////////////////////////////////////////////////////////
@@ -254,8 +256,8 @@ Update_Spinner_Buddy (CSpinButtonCtrl &ctrl, int delta)
 			ctrl.GetRange32 (int_min, int_max);
 			float float_min = ((float)int_min) / 100;
 			float float_max = ((float)int_max) / 100;
-			value = max (float_min, value);
-			value = min (float_max, value);
+			value = std::max (value, float_min);
+			value = std::min (value, float_max);
 
 			// Pass the value onto the buddy window
 			::SetWindowFloat (*buddy, value);
@@ -290,8 +292,8 @@ Update_Spinner_Buddy (HWND hspinner, int delta)
 			SendMessage (hspinner, UDM_GETRANGE32, (WPARAM)&int_min, (LPARAM)&int_max);
 			float float_min = ((float)int_min) / 100;
 			float float_max = ((float)int_max) / 100;
-			value = max (float_min, value);
-			value = min (float_max, value);
+			value = std::max (value, float_min);
+			value = std::min (value, float_max);
 
 			// Pass the value onto the buddy window
 			::SetWindowFloat (hbuddy_wnd, value);
@@ -402,17 +404,7 @@ Filename_From_Asset_Name (LPCTSTR asset_name)
 CString
 Get_Filename_From_Path (LPCTSTR path)
 {
-	// Find the last occurrence of the directory deliminator
-	LPCTSTR filename = ::strrchr (path, '\\');
-	if (filename != nullptr) {
-		// Increment past the directory deliminator
-		filename ++;
-	} else {
-		filename = path;
-	}
-
-	// Return the filename part of the path
-	return CString (filename);
+	return CString (getFileName (path));
 }
 
 
@@ -428,7 +420,7 @@ Strip_Filename_From_Path (LPCTSTR path)
 	::lstrcpy (temp_path, path);
 
 	// Find the last occurrence of the directory deliminator
-	LPTSTR filename = ::strrchr (temp_path, '\\');
+	LPTSTR filename = getLastPathSeparator (temp_path);
 	if (filename != nullptr) {
 		// Strip off the filename
 		filename[0] = 0;
@@ -737,9 +729,9 @@ Load_RC_Texture (LPCTSTR resource_name)
 	//
 	//	Load the cursor file image from this binaries resources
 	//
-	ResourceFileClass resource_file (::AfxGetResourceHandle (), resource_name);
-	unsigned char *res_data = resource_file.Peek_Data ();
-	unsigned int data_size = resource_file.Size ();
+	//ResourceFileClass resource_file (::AfxGetResourceHandle (), resource_name);
+	//unsigned char *res_data = resource_file.Peek_Data ();
+	//unsigned int data_size = resource_file.Size ();
 
 	//
 	//	Create a texture from the raw image data
@@ -760,7 +752,7 @@ Load_RC_Texture (LPCTSTR resource_name)
 void
 Resolve_Path (CString &filename)
 {
-	if (filename.Find ('\\') == -1) {
+	if (getLastPathSeparator ((LPCTSTR)filename) == nullptr) {
 		char path[MAX_PATH];
 		::GetCurrentDirectory (MAX_PATH, path);
 		::Delimit_Path (path);

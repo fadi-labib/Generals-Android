@@ -35,6 +35,36 @@ modules:
         url: https://github.com/g-truc/gli.git
         branch: master
 
+  - name: protobuf
+    buildsystem: cmake-ninja
+    config-opts:
+      - -Dprotobuf_BUILD_TESTS=OFF
+      - -Dprotobuf_BUILD_SHARED_LIBS=ON
+      - -DCMAKE_BUILD_TYPE=Release
+      - -DCMAKE_CXX_STANDARD=17
+    sources:
+      - type: git
+        url: https://github.com/protocolbuffers/protobuf.git
+        tag: v25.3
+        submodules: true
+
+  - name: gamenetworkingsockets
+    buildsystem: cmake-ninja
+    config-opts:
+      - -DBUILD_TESTS=OFF
+      - -DBUILD_EXAMPLES=OFF
+      - -DBUILD_TOOLS=OFF
+      - -DENABLE_ICE=ON
+      - -DUSE_CRYPTO=OpenSSL
+      - -DBUILD_SHARED_LIB=ON
+      - -DBUILD_STATIC_LIB=OFF
+    sources:
+      - type: git
+        url: https://github.com/ValveSoftware/GameNetworkingSockets.git
+        tag: v1.6.0
+      - type: patch
+        path: ../cmake/patches/gns_ice_thinker_loop.patch
+
   - name: generalsx
     buildsystem: simple
     build-commands:
@@ -54,7 +84,8 @@ modules:
           -DRTS_CRASHDUMP_ENABLE=OFF \
           -DSAGE_USE_DX8=OFF \
           -DSAGE_USE_SDL3=ON \
-          -DSAGE_USE_OPENAL=ON \
+          -DSAGE_USE_OPENAL=OFF \
+          -DSAGE_USE_MINIAUDIO=ON \
           -DSAGE_USE_GLM=ON \
           -DSAGE_UPDATE_CHECK=ON \
           -DRTS_BUILD_OPTION_SAGE_PATCH=ON \
@@ -63,9 +94,11 @@ modules:
           -DFETCHCONTENT_SOURCE_DIR_DXVK=/run/build/generalsx/dxvk-src \
           -DFETCHCONTENT_SOURCE_DIR_SDL3=/run/build/generalsx/sdl3-src \
           -DFETCHCONTENT_SOURCE_DIR_SDL3_IMAGE=/run/build/generalsx/sdl3-image-src \
-          -DFETCHCONTENT_SOURCE_DIR_OPENAL_SOFT=/run/build/generalsx/openal-soft-src \
+          -DFETCHCONTENT_SOURCE_DIR_MINIAUDIO=/run/build/generalsx/miniaudio-src \
           -DFETCHCONTENT_SOURCE_DIR_GAMESPY=/run/build/generalsx/gamespy-src \
-          -DFETCHCONTENT_SOURCE_DIR_LZHL=/run/build/generalsx/lzhl-src/CompLibHeader
+          -DFETCHCONTENT_SOURCE_DIR_LZHL=/run/build/generalsx/lzhl-src/CompLibHeader \
+          -DFETCHCONTENT_SOURCE_DIR_GAMEMATH=/run/build/generalsx/gamemath-src \
+          -DFETCHCONTENT_SOURCE_DIR_STB=/run/build/generalsx/stb-src
       - cmake --build build-flatpak --target g_generals -j "${FLATPAK_BUILDER_N_JOBS:-4}"
       - cmake --build build-flatpak --target sage_patch -j "${FLATPAK_BUILDER_N_JOBS:-4}" || true
       - install -Dm755 build-flatpak/Generals/GeneralsX /app/bin/GeneralsX
@@ -74,13 +107,16 @@ modules:
       - install -Dm644 flatpak/com.fbraz3.GeneralsX.metainfo.xml /app/share/metainfo/com.fbraz3.GeneralsX.metainfo.xml
       - install -Dm644 flatpak/generalsx_icon_512.png /app/share/icons/hicolor/512x512/apps/com.fbraz3.GeneralsX.png
       - install -Dm644 resources/dxvk/dxvk.conf /app/share/generalsx/dxvk.conf
+      - if [ -f build-flatpak/generalsx.big ]; then install -Dm644 build-flatpak/generalsx.big /app/share/generalsx/generalsx.big; fi
+      - install -d /app/share/fonts
+      - if [ -d assets/fonts ]; then cp assets/fonts/*.ttf assets/fonts/LICENSE.liberation assets/fonts/LICENSE.fontawesome /app/share/fonts/; fi
       - install -d /app/lib
       - cp -a /run/build/generalsx/dxvk-src/lib/libdxvk_d3d8.so* /app/lib/
       - cp -a /run/build/generalsx/dxvk-src/lib/libdxvk_d3d9.so* /app/lib/
-      - cp -a build-flatpak/_deps/sdl3-build/libSDL3.so* /app/lib/
-      - cp -a build-flatpak/_deps/sdl3_image-build/libSDL3_image.so* /app/lib/
-      - cp -a build-flatpak/_deps/openal_soft-build/libopenal.so* /app/lib/
+      - if [ -d build-flatpak/_deps/sdl3-build ]; then cp -a build-flatpak/_deps/sdl3-build/libSDL3.so* /app/lib/; fi
+      - if [ -d build-flatpak/_deps/sdl3_image-build ]; then cp -a build-flatpak/_deps/sdl3_image-build/libSDL3_image.so* /app/lib/; fi
       - find build-flatpak -name "libgamespy.so*" -type f -exec cp -a {} /app/lib/ \;
+      - find build-flatpak -name "libgm.so*" -type f -exec cp -a {} /app/lib/ \;
       # SagePatch (optional QoL, gated by RTS_BUILD_OPTION_SAGE_PATCH at build).
       - if [ -f build-flatpak/Patches/SagePatch/libsage_patch.so ]; then cp -a build-flatpak/Patches/SagePatch/libsage_patch.so /app/lib/; fi
       - |
@@ -106,28 +142,51 @@ modules:
         export DXVK_WSI_DRIVER="SDL3"
         export DXVK_LOG_LEVEL="${DXVK_LOG_LEVEL:-info}"
 
+        # GeneralsX @bugfix fbraz3 12/10/2026 Point DXVK to installed config file
+        if [[ -f /app/share/generalsx/dxvk.conf && -z "${DXVK_CONFIG_FILE:-}" ]]; then
+          export DXVK_CONFIG_FILE="/app/share/generalsx/dxvk.conf"
+        fi
+
         # SagePatch (optional QoL: F11 screenshot, Scroll Lock cursor lock,
         # Ctrl+PgUp/Dn brightness, Ctrl+1..5 window snap). Loaded via LD_PRELOAD
-        # only if the .so is present in /app/lib. Default DXVK_HUD to "fps" when
-        # SagePatch is active so casual users see a frame counter.
+        # only if the .so is present in /app/lib.
         if [[ -f /app/lib/libsage_patch.so && "${SAGE_PATCH_DISABLED:-0}" != "1" ]]; then
           if [[ -n "${LD_PRELOAD:-}" ]]; then
             export LD_PRELOAD="/app/lib/libsage_patch.so:${LD_PRELOAD}"
           else
             export LD_PRELOAD="/app/lib/libsage_patch.so"
           fi
-          export DXVK_HUD="${DXVK_HUD:-fps}"
-        else
-          export DXVK_HUD="${DXVK_HUD:-0}"
         fi
+        
+        # DXVK HUD is disabled by default because Generals has a native FPS counter.
+        export DXVK_HUD="${DXVK_HUD:-0}"
 
         # Keep Vulkan ICD selection to the runtime/driver defaults unless user explicitly overrides.
+
+        # GeneralsX @bugfix felipebraz 19/09/2026 Warn if host NVIDIA GPU is present but Flatpak GL extension is missing (Issue #292)
+        if [[ -e /dev/nvidiactl || -e /dev/nvidia0 ]]; then
+          icd_roots=()
+          for root in /usr/lib* /usr/share/vulkan/icd.d /etc/vulkan/icd.d; do
+            if [[ -d "$root" ]]; then
+              icd_roots+=("$root")
+            fi
+          done
+          if (( ${#icd_roots[@]} == 0 )) || [[ -z "$(find "${icd_roots[@]}" -name "*nvidia*.json" -print -quit 2>/dev/null)" ]]; then
+            echo "WARNING: NVIDIA GPU detected on host, but matching org.freedesktop.Platform.GL.nvidia extension was not found inside the Flatpak sandbox." >&2
+            echo "WARNING: If startup aborts or crashes in Vulkan initialization, run 'flatpak update' on your host to install the required driver extension." >&2
+          fi
+        fi
 
         if [[ -z "${ALSOFT_DISABLE_CPU_EXTS:-}" ]]; then
           export ALSOFT_DISABLE_CPU_EXTS="all"
         fi
         if [[ -z "${ALSOFT_DRIVERS:-}" ]]; then
           export ALSOFT_DRIVERS="pulse,alsa,oss,jack,null,wave"
+        fi
+
+        # GeneralsX @bugfix felipebraz 16/09/2026 Honor user-supplied CNC_GENERALS_PATH if provided (Issue #305)
+        if [[ -n "${CNC_GENERALS_PATH:-}" && -z "${CNC_GENERALS_INSTALLPATH:-}" ]]; then
+          export CNC_GENERALS_INSTALLPATH="${CNC_GENERALS_PATH}"
         fi
 
         if [[ -z "${CNC_GENERALS_INSTALLPATH:-}" ]]; then
@@ -147,11 +206,26 @@ modules:
         fi
 
         cd "${CNC_GENERALS_INSTALLPATH}"
+        if [[ -z "${CNC_GENERALS_PATH:-}" ]]; then
+          export CNC_GENERALS_PATH="${CNC_GENERALS_INSTALLPATH}"
+        fi
+
+        if [[ -f /app/share/generalsx/generalsx.big ]]; then
+          _stage_tmp="generalsx.big.tmp.$$"
+          rm -f "${_stage_tmp}" 2>/dev/null || true
+          if cp -f /app/share/generalsx/generalsx.big "${_stage_tmp}" 2>/dev/null && mv -f "${_stage_tmp}" "generalsx.big" 2>/dev/null; then
+            rm -f "Data/INI/FXListGeneralsX.ini" 2>/dev/null || true
+          else
+            rm -f "${_stage_tmp}" 2>/dev/null || true
+            echo "WARNING: could not stage generalsx.big into ${CNC_GENERALS_INSTALLPATH}; GeneralsX custom assets may not load." >&2
+          fi
+        fi
 
         # SagePatch INI override: the engine now auto-creates SagePatch.ini with
         # defaults in the user data directory on first run.
 
-        exec /app/bin/GeneralsX "$@"
+        /app/bin/GeneralsX -setCwd "${CNC_GENERALS_INSTALLPATH}" "$@" 2>&1 | grep --line-buffered -v "Unimplemented render state D3DRS_PATCHSEGMENTS" | grep --line-buffered -v "No accelerated colorspace conversion"
+        exit ${PIPESTATUS[0]}
         EOF
       - chmod +x /app/bin/run.sh
     sources:
@@ -167,11 +241,10 @@ modules:
         sha256: 2ceb75eab4235c2c7e93dafc3ef3268ad368ca5de40892bf8cffdd510f29d9d8
         dest: sdl3-image-src
         strip-components: 1
-      - type: archive
-        url: https://github.com/kcat/openal-soft/archive/refs/tags/1.24.2.tar.gz
-        sha256: 7efd383d70508587fbc146e4c508771a2235a5fc8ae05bf6fe721c20a348bd7c
-        dest: openal-soft-src
-        strip-components: 1
+      - type: git
+        url: https://github.com/mackron/miniaudio.git
+        commit: 9634bedb5b5a2ca38c1ee7108a9358a4e233f14d
+        dest: miniaudio-src
       - type: archive
         url: https://github.com/doitsujin/dxvk/releases/download/v2.6/dxvk-native-2.6-steamrt-sniper.tar.gz
         sha256: 9c1a2b2c8a6565e71bde5f18b6c1a7e0ac4d621023bd38004a421a5fef4212ac
@@ -179,9 +252,17 @@ modules:
         strip-components: 1
       - type: git
         url: https://github.com/TheAssemblyArmada/GamespySDK.git
-        commit: 07e3d15c500415abc281efb74322ab6d9c857eb8
+        commit: b1b77d8f1f30d289b4b4910d305a377f706a0bf7
         dest: gamespy-src
       - type: git
         url: https://github.com/TheSuperHackers/lzhl-1.0
         commit: dfd96e2ca64adaddb35dd4ebadd6add7d5586783
         dest: lzhl-src/CompLibHeader
+      - type: git
+        url: https://github.com/TheSuperHackers/GameMath.git
+        commit: 59f7ccd494f7e7c916a784ac26ef266f9f09d78d
+        dest: gamemath-src
+      - type: git
+        url: https://github.com/TheSuperHackers/stb.git
+        commit: 5c205738c191bcb0abc65c4febfa9bd25ff35234
+        dest: stb-src

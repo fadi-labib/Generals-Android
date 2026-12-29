@@ -69,7 +69,7 @@ void POWTruckAIUpdateModuleData::buildFieldParse( MultiIniFieldParse &p )
 	{
 		{ "BoredTime",					INI::parseDurationUnsignedInt,	nullptr, offsetof( POWTruckAIUpdateModuleData, m_boredTimeInFrames ) },
 		{ "AtPrisonDistance",		INI::parseReal,		nullptr,		offsetof( POWTruckAIUpdateModuleData, m_hangAroundPrisonDistance ) },
-		{ 0, 0, 0, 0 }
+		{ nullptr, nullptr, nullptr, 0 }
 	};
 
   p.add( dataFieldParse );
@@ -378,7 +378,7 @@ void POWTruckAIUpdate::updateWaiting()
 
 }
 
-static const UnsignedInt FIND_DELAY = LOGICFRAMES_PER_SECOND * 1;
+static inline UnsignedInt getFindDelay() { return LOGICFRAMES_PER_SECOND * 1; }
 // ------------------------------------------------------------------------------------------------
 // ------------------------------------------------------------------------------------------------
 void POWTruckAIUpdate::updateFindTarget()
@@ -390,7 +390,7 @@ void POWTruckAIUpdate::updateFindTarget()
 		return;
 
 	// don't do this too often
-	if( TheGameLogic->getFrame() - m_lastFindFrame < FIND_DELAY )
+	if( TheGameLogic->getFrame() - m_lastFindFrame < getFindDelay() )
 		return;
 
 	// we've now done a find
@@ -480,7 +480,7 @@ void POWTruckAIUpdate::updateCollectingTarget()
 	{
 
 		// are we close enough to tell them to start moving to us
-		Real distSq = pow( us->getGeometryInfo().getBoundingSphereRadius() * 2.0f, 2 );
+		Real distSq = WWMath::Pow( us->getGeometryInfo().getBoundingSphereRadius() * 2.0f, 2 );
 		if( ThePartitionManager->getDistanceSquared( us, target, FROM_CENTER_2D ) <= distSq )
 		{
 

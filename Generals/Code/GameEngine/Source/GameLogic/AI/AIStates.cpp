@@ -67,6 +67,8 @@
 #include "GameLogic/Module/PhysicsUpdate.h"
 #include "GameLogic/Module/StealthUpdate.h"
 
+#include <Utility/algorithm_adapter.h>
+
 static Bool cannotPossiblyAttackObject( State *thisState, void* userData );
 
 //----------------------------------------------------------------------------------------------------------
@@ -524,8 +526,8 @@ StateReturnType AIRappelState::onEnter()
 		obj->setLayer(layerAtDest);
 
 	AIUpdateInterface *ai = obj->getAI();
-	Real MAX_RAPPEL_RATE = fabs(TheGlobalData->m_gravity) * LOGICFRAMES_PER_SECOND * 2.5f;
-	m_rappelRate = -min(ai->getDesiredSpeed(), MAX_RAPPEL_RATE);
+	Real MAX_RAPPEL_RATE = WWMath::Fabs(TheGlobalData->m_gravity) * LOGICFRAMES_PER_SECOND * 2.5f;
+	m_rappelRate = -std::min(MAX_RAPPEL_RATE, ai->getDesiredSpeed());
 
 	return STATE_CONTINUE;
 }
@@ -600,8 +602,8 @@ StateReturnType AIRappelState::update()
 					// Garrison doesn't have reserveDoor or exitDelay, so if we do nothing, everyone will appear on top
 					// of each other and get stuck inside each others' extent (except for the first guy).  So we'll
 					// scatter the start point around a little to make it better.
-					Real offset = min(obj->getGeometryInfo().getBoundingCircleRadius(),
-														bldg->getGeometryInfo().getBoundingCircleRadius());
+					Real offset = std::min(bldg->getGeometryInfo().getBoundingCircleRadius(),
+														obj->getGeometryInfo().getBoundingCircleRadius());
 					Real angle = GameLogicRandomValueReal( PI, 2*PI );//Downish.
 					Coord3D startPosition = *bldg->getPosition();
 					startPosition.x += offset * Cos( angle );
@@ -818,7 +820,7 @@ void AIStateMachine::loadPostProcess()
  */
 void AIStateMachine::setGoalPath( std::vector<Coord3D>* path )
 {
-	stl::move_or_swap(m_goalPath, *path);
+	MOVE_TO(m_goalPath) = std::move(*path);
 }
 
 #ifdef STATE_MACHINE_DEBUG
@@ -852,29 +854,42 @@ StateReturnType AIStateMachine::updateStateMachine()
 	#endif
 	//end -extraLogging
 
+	RefCountPtr<StateMachine> refThis = Create_Add_Ref(this);
 	if (m_temporaryState)
 	{
-		// execute this state
-		StateReturnType status = m_temporaryState->update();
-		if (m_temporaryStateFramEnd < TheGameLogic->getFrame()) {
-			// ran out of time.
-			if (status == STATE_CONTINUE) {
-				status = STATE_SUCCESS;
-			}
-		}
-		if (status==STATE_CONTINUE)
-		{
-			//-extraLogging
-			#if defined(RTS_DEBUG)
-				if( !idle && TheGlobalData->m_extraLogging )
-					DEBUG_LOG( (" - RETURN EARLY STATE_CONTINUE") );
-			#endif
-			//end -extraLogging
+		State *temporaryState = m_temporaryState;
 
-			return status;
+		// execute this state
+		StateReturnType status = temporaryState->update();
+		// GeneralsX @bugfix kohmaeda 22/08/2026 Do not clean up a temporary state that changed during its update.
+		// Reported with fix direction: https://github.com/fbraz3/GeneralsX/issues/265
+		if (m_temporaryState != temporaryState)
+		{
+			if (m_temporaryState != nullptr)
+				return STATE_CONTINUE;
 		}
-		m_temporaryState->onExit(EXIT_NORMAL);
-		m_temporaryState = nullptr;
+		else
+		{
+			if (m_temporaryStateFramEnd < TheGameLogic->getFrame()) {
+				// ran out of time.
+				if (status == STATE_CONTINUE) {
+					status = STATE_SUCCESS;
+				}
+			}
+			if (status==STATE_CONTINUE)
+			{
+				//-extraLogging
+				#if defined(RTS_DEBUG)
+					if( !idle && TheGlobalData->m_extraLogging )
+						DEBUG_LOG( (" - RETURN EARLY STATE_CONTINUE") );
+				#endif
+				//end -extraLogging
+
+				return status;
+			}
+			temporaryState->onExit(EXIT_NORMAL);
+			m_temporaryState = nullptr;
+		}
 	}
 	StateReturnType retType = StateMachine::updateStateMachine();
 
@@ -948,7 +963,7 @@ StateReturnType AIStateMachine::setTemporaryState( StateID newStateID, Int frame
 			m_temporaryState = nullptr;
 			return ret;
 		}
-		enum {FRAME_COUNT_MAX = 60*LOGICFRAMES_PER_SECOND};
+		const Int FRAME_COUNT_MAX = 60 * LOGICFRAMES_PER_SECOND;
 		// If you need to up this check, ok, but 1 minute seems overly long for a temporary state override.  jba.
 		DEBUG_ASSERTCRASH(frameLimitCoount<=FRAME_COUNT_MAX, ("Unusually long time to set temporary state."));
 		if (frameLimitCoount>FRAME_COUNT_MAX) {
@@ -1015,6 +1030,13 @@ void AIStateMachine::clear()
 	m_goalPath.clear();
 	m_goalWaypoint = nullptr;
 	m_goalSquad = nullptr;
+
+#if !RETAIL_COMPATIBLE_CRC
+	if (m_temporaryState)
+		m_temporaryState->onExit(EXIT_RESET);
+
+	m_temporaryState = nullptr;
+#endif
 
 	AIUpdateInterface* ai = getOwner()->getAI();
 	if (ai)
@@ -1229,7 +1251,7 @@ Bool outOfWeaponRangePosition( State *thisState, void* userData )
  */
 static Bool cannotPossiblyAttackObject( State *thisState, void* userData )
 {
-	AbleToAttackType attackType = (AbleToAttackType)(UnsignedInt)(uintptr_t)userData;
+	AbleToAttackType attackType = (AbleToAttackType)(uintptr_t)userData;
 	Object *obj = thisState->getMachineOwner();
 	Object *victim = thisState->getMachineGoalObject();
 
@@ -1254,7 +1276,7 @@ static Bool cannotPossiblyAttackObject( State *thisState, void* userData )
 //----------------------------------------------------------------------------------------------
 //----------------------------------------------------------------------------------------------
 
-const UnsignedInt IDLE_COUNTDOWN_DELAY = (LOGICFRAMES_PER_SECOND * 2);
+static inline UnsignedInt getIdleCountdownDelay() { return (LOGICFRAMES_PER_SECOND * 2); }
 
 //----------------------------------------------------------------------------------------------
 AIIdleState::AIIdleState( StateMachine *machine, AIIdleState::AIIdleTargetingType shouldLookForTargets ) :
@@ -1312,7 +1334,7 @@ StateReturnType AIIdleState::onEnter()
 
 	// reset the idle countdown so that we don't do expensive checks too often,
 	// randomized so we avoid spikes
-	m_initialSleepOffset = (UnsignedShort)GameLogicRandomValue(0, IDLE_COUNTDOWN_DELAY);
+	m_initialSleepOffset = (UnsignedShort)GameLogicRandomValue(0, getIdleCountdownDelay());
 
 	// never sleep at the start, since we have to do checkGoalPos first time thru
 	return STATE_CONTINUE;
@@ -1383,7 +1405,7 @@ StateReturnType AIIdleState::update()
 
 	doInitIdleState();
 
-	UnsignedInt timeToSleep = IDLE_COUNTDOWN_DELAY + m_initialSleepOffset;
+	UnsignedInt timeToSleep = getIdleCountdownDelay() + m_initialSleepOffset;
 	UnsignedInt oldSleepOffset = m_initialSleepOffset;
 	m_initialSleepOffset = 0;
 
@@ -3572,7 +3594,7 @@ StateReturnType AIAttackMoveToState::update()
 		if (distSqr < sqr(ATTACK_CLOSE_ENOUGH_CELLS*PATHFIND_CELL_SIZE_F)) {
 			return ret;
 		}
-		DEBUG_LOG(("AIAttackMoveToState::update Distance from goal %f, retrying.", sqrt(distSqr)));
+		DEBUG_LOG(("AIAttackMoveToState::update Distance from goal %f, retrying.", WWMath::Sqrt(distSqr)));
 
 		ret = STATE_CONTINUE;
 		m_retryCount--;
@@ -3802,16 +3824,16 @@ void AIFollowWaypointPathState::computeGoal(Bool useGroupOffsets)
 	if (m_priorWaypoint) {
 		dx = dest.x - m_priorWaypoint->getLocation()->x;
 		dy = dest.y - m_priorWaypoint->getLocation()->y;
-		angle = atan2(dy, dx);
+		angle = WWMath::Atan2(dy, dx);
 		Real deltaAngle = angle - m_angle;
-		Real s = sin(deltaAngle);
-		Real c = cos(deltaAngle);
+		Real s = WWMath::Sin(deltaAngle);
+		Real c = WWMath::Cos(deltaAngle);
 		Real x = m_groupOffset.x * c - m_groupOffset.y * s;
 		Real y = m_groupOffset.y * c + m_groupOffset.x * s;
 		m_groupOffset.x = x;
 		m_groupOffset.y = y;
 	}	else {
-		angle = atan2(dy, dx);
+		angle = WWMath::Atan2(dy, dx);
 	}
 	m_angle = angle;
 #endif
@@ -3829,7 +3851,7 @@ void AIFollowWaypointPathState::computeGoal(Bool useGroupOffsets)
 	}
 	Region3D extent;
 	TheTerrainLogic->getMaximumPathfindExtent(&extent);
-	if (!extent.isInRegionNoZ(&m_goalPosition)) {
+	if (!extent.containsWithin(m_goalPosition.asCoord2D())) {
 		setAdjustsDestination(false); // moving off the map.
 		ai->getCurLocomotor()->setAllowInvalidPosition(true); // allow it to move off the map.
 		m_appendGoalPosition = true; // Moving off the map.
@@ -4816,9 +4838,28 @@ StateReturnType AIAttackAimAtTargetState::onEnter()
 	//to move to the best fire point, check if it's in firing range, and if not
 	//move it back so another unit with longer range can!
 	Object *containedBy = source->getContainedBy();
+	ContainModuleInterface *contain = containedBy ? containedBy->getContain() : nullptr;
+
+#if RTS_GENERALS && RETAIL_COMPATIBLE_CRC
 	if( containedBy && weapon )
+#else
+	if( containedBy && weapon && contain && contain->isEnclosingContainerFor( source ) )
+#endif
 	{
-		ContainModuleInterface *contain = containedBy->getContain();
+#if RTS_GENERALS && RETAIL_COMPATIBLE_CRC
+		// TheSuperHackers @bugfix Caball009 22/09/2026 Return early to prevent a crash.
+		// This is needed when a Tunnel Network with units is transferred to another player and then sold or destroyed.
+		// The units are not properly transferred and are left in an invalid state.
+		if (!contain)
+		{
+			// remove all such units from the tunnel tracker and destroy them
+			TheGameLogic->friend_destroyInTunnelContain(source);
+
+			return STATE_FAILURE;
+		}
+#endif
+
+		// non enclosing garrison containers do not use firepoints. Lorenzen, 6/11/03
 		if (victim)
 		{
 			inFiringRange = contain->attemptBestFirePointPosition( source, weapon, victim );
@@ -4930,10 +4971,9 @@ StateReturnType AIAttackAimAtTargetState::update()
 
 		if (aimDelta < REL_THRESH) aimDelta = REL_THRESH;
 
-		//DEBUG_LOG(("AIM: desired %f, actual %f, delta %f, aimDelta %f, goalpos %f %f",rad2deg(obj->getOrientation() + relAngle),rad2deg(obj->getOrientation()),rad2deg(relAngle),rad2deg(aimDelta),victim->getPosition()->x,victim->getPosition()->y));
 		if (m_canTurnInPlace)
 		{
-			if (fabs(relAngle) > aimDelta)
+			if (WWMath::Fabs(relAngle) > aimDelta)
 			{
 				Real desiredAngle = source->getOrientation() + relAngle;
 				sourceAI->setLocomotorGoalOrientation(desiredAngle);
@@ -4945,7 +4985,7 @@ StateReturnType AIAttackAimAtTargetState::update()
 			sourceAI->setLocomotorGoalPositionExplicit(m_isAttackingObject ? *victim->getPosition() : *getMachineGoalPosition());
 		}
 
-		if (fabs(relAngle) < aimDelta /*&& !m_preAttackFrames*/ )
+		if (WWMath::Fabs(relAngle) < aimDelta /*&& !m_preAttackFrames*/ )
 		{
 			AIUpdateInterface* victimAI = victim ? victim->getAI() : nullptr;
 			// add ourself as a targeter BEFORE calling isTemporarilyPreventingAimSuccess().
@@ -5319,6 +5359,7 @@ StateReturnType AIAttackState::onEnter()
 	if (m_attackParameters && m_attackParameters->shouldExit(getMachine()))
 		return STATE_SUCCESS;
 
+#if !(RTS_GENERALS && RETAIL_COMPATIBLE_CRC)
 	//Kris: Jan 12, 2005
 	//Don't allow units under construction to attack! The selection/action manager system was responsible for preventing this
 	//from ever happening, but failed in two cases which I fixed. This is an extra check to mitigate cheats.
@@ -5326,6 +5367,7 @@ StateReturnType AIAttackState::onEnter()
 	{
 		return STATE_FAILURE;
 	}
+#endif
 
 	// if all of our weapons are out of ammo, can't attack.
 	// (this can happen for units which never auto-reload, like the Raptor)
@@ -5774,7 +5816,7 @@ Object *AIAttackSquadState::chooseVictim()
 		case DIFFICULTY_EASY:
 		{
 			// pick a random unit
-			VecObjectPtr objects = victimSquad->getLiveObjects();
+			const VecObjectPtr& objects = victimSquad->getLiveObjects();
 			Int numUnits = objects.size();
 			if (numUnits == 0)
 			{
@@ -5802,7 +5844,7 @@ Object *AIAttackSquadState::chooseVictim()
 		case DIFFICULTY_HARD:
 		{
 			// everyone picks the same unit
-			VecObjectPtr objects = victimSquad->getLiveObjects();
+			const VecObjectPtr& objects = victimSquad->getLiveObjects();
 			if (!objects.empty())
 			{
 				return objects[0];
@@ -6637,7 +6679,7 @@ StateReturnType AIHuntState::onEnter()
 
 	// first time thru, use a random amount so that everyone doesn't scan on the same frame,
 	// to avoid "spikes".
-	UnsignedInt sleepTime = GameLogicRandomValue(0, ENEMY_SCAN_RATE);
+	UnsignedInt sleepTime = GameLogicRandomValue(0, getEnemyScanRate());
 	UnsignedInt now = TheGameLogic->getFrame();
 	m_nextEnemyScanTime = now + sleepTime;
 
@@ -6696,7 +6738,7 @@ StateReturnType AIHuntState::update()
 			return STATE_CONTINUE;
 		}
 
-		m_nextEnemyScanTime = now + ENEMY_SCAN_RATE;
+		m_nextEnemyScanTime = now + getEnemyScanRate();
 
 		const AttackPriorityInfo *info = nullptr;
 		info = ai->getAttackInfo();
@@ -6843,7 +6885,7 @@ StateReturnType AIAttackAreaState::onEnter()
 	// first time thru, use a random amount so that everyone doesn't scan on the same frame,
 	// to avoid "spikes".
 	UnsignedInt now = TheGameLogic->getFrame();
-	m_nextEnemyScanTime = now + GameLogicRandomValue(0, ENEMY_SCAN_RATE);
+	m_nextEnemyScanTime = now + GameLogicRandomValue(0, getEnemyScanRate());
 
 	// initial state of hunt state machine
 	return m_attackMachine->initDefaultState();
@@ -6875,7 +6917,7 @@ StateReturnType AIAttackAreaState::update()
 		// to avoid "spikes". Note that this implementation ensures that this unit checks immediately
 		// upon entering this state, then wait a possibly-longer-than-usual time (due to randomness),
 		// then settle into a regular schedule.
-		m_nextEnemyScanTime = now + ENEMY_SCAN_RATE;
+		m_nextEnemyScanTime = now + getEnemyScanRate();
 
 		AIUpdateInterface *ai = owner->getAI();
 		if (ai->getAreaToGuard() == nullptr)
@@ -6989,7 +7031,7 @@ StateReturnType AIFaceState::update()
 	Real relAngle = ThePartitionManager->getRelativeAngle2D( obj, pos );
 
 	const Real REL_THRESH = 0.035f;	// about 2 degrees. (getRelativeAngle2D is current only accurate to about 1.25 degrees)
-	if( fabs( relAngle ) < REL_THRESH )
+	if( WWMath::Fabs( relAngle ) < REL_THRESH )
 	{
 		return STATE_SUCCESS;
 	}

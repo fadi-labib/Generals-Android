@@ -1,3 +1,5 @@
+#include "FileInfo.rc"
+
 //Microsoft Developer Studio generated resource script.
 //
 #include "resource.h"
@@ -2041,74 +2043,23 @@ BEGIN
     LTEXT           "Instructions",IDC_INSTRUCTIONS,7,13,217,88
 END
 
-IDD_ANIMATED_SOUND_DIALOG DIALOG DISCARDABLE  0, 0, 286, 162
+IDD_ANIMATED_SOUND_DIALOG DIALOG DISCARDABLE  0, 0, 286, 127
 STYLE DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
 CAPTION "Animated Sound Options"
 FONT 8, "MS Sans Serif"
 BEGIN
-    LTEXT           "&Sound Preset Library Path:",IDC_STATIC,7,37,119,8
-    EDITTEXT        IDC_SOUND_DEFINITION_LIBRARY_EDIT,7,47,217,14,
-                    ES_AUTOHSCROLL
-    PUSHBUTTON      "&Browse...",IDC_SOUND_DEFINITION_LIBRARY_BROWSE_BUTTON,
-                    229,47,50,14
-    LTEXT           "&Animated Sound INI Path:",IDC_STATIC,7,72,119,8
-    EDITTEXT        IDC_SOUND_INI_EDIT,7,82,217,14,ES_AUTOHSCROLL
-    PUSHBUTTON      "Bro&wse...",IDC_SOUND_INI_BROWSE_BUTTON,229,82,50,14
-    LTEXT           "Sound &File(s) Path:",IDC_STATIC,7,105,119,8
-    EDITTEXT        IDC_SOUND_FILE_PATH_EDIT,7,115,217,14,ES_AUTOHSCROLL
-    PUSHBUTTON      "B&rowse...",IDC_SOUND_PATH_BROWSE_BUTTON,229,115,50,14
-    DEFPUSHBUTTON   "OK",IDOK,82,141,50,14
-    PUSHBUTTON      "Cancel",IDCANCEL,153,141,50,14
+    LTEXT           "&Animated Sound INI Path:",IDC_STATIC,7,37,119,8
+    EDITTEXT        IDC_SOUND_INI_EDIT,7,47,217,14,ES_AUTOHSCROLL
+    PUSHBUTTON      "Bro&wse...",IDC_SOUND_INI_BROWSE_BUTTON,229,47,50,14
+    LTEXT           "Sound &File(s) Path:",IDC_STATIC,7,70,119,8
+    EDITTEXT        IDC_SOUND_FILE_PATH_EDIT,7,80,217,14,ES_AUTOHSCROLL
+    PUSHBUTTON      "B&rowse...",IDC_SOUND_PATH_BROWSE_BUTTON,229,80,50,14
+    DEFPUSHBUTTON   "OK",IDOK,82,106,50,14
+    PUSHBUTTON      "Cancel",IDCANCEL,153,106,50,14
     ICON            IDI_SOUND,IDC_STATIC,7,7,21,20
     LTEXT           "Use the controls below to configure the animation-triggered sound effect settings for the viewer.",
                     IDC_STATIC,40,7,239,23
 END
-
-
-#ifndef _MAC
-/////////////////////////////////////////////////////////////////////////////
-//
-// Version
-//
-
-VS_VERSION_INFO VERSIONINFO
- FILEVERSION 5,3,2,0
- PRODUCTVERSION 5,3,2,0
- FILEFLAGSMASK 0x3fL
-#ifdef RTS_DEBUG
- FILEFLAGS 0x1L
-#else
- FILEFLAGS 0x0L
-#endif
- FILEOS 0x4L
- FILETYPE 0x1L
- FILESUBTYPE 0x0L
-BEGIN
-    BLOCK "StringFileInfo"
-    BEGIN
-        BLOCK "040904b0"
-        BEGIN
-            VALUE "Comments", "\0"
-            VALUE "CompanyName", "\0"
-            VALUE "FileDescription", "W3DView MFC Application\0"
-            VALUE "FileVersion", "5.3.2\0"
-            VALUE "InternalName", "W3DView\0"
-            VALUE "LegalCopyright", "Copyright (C) 1998\0"
-            VALUE "LegalTrademarks", "\0"
-            VALUE "OriginalFilename", "W3DView.EXE\0"
-            VALUE "PrivateBuild", "\0"
-            VALUE "ProductName", "W3DView Application\0"
-            VALUE "ProductVersion", "5.3.2\0"
-            VALUE "SpecialBuild", "\0"
-        END
-    END
-    BLOCK "VarFileInfo"
-    BEGIN
-        VALUE "Translation", 0x409, 1200
-    END
-END
-
-#endif    // !_MAC
 
 
 /////////////////////////////////////////////////////////////////////////////
@@ -2587,7 +2538,7 @@ BEGIN
         LEFTMARGIN, 7
         RIGHTMARGIN, 279
         TOPMARGIN, 7
-        BOTTOMMARGIN, 155
+        BOTTOMMARGIN, 120
     END
 END
 #endif    // APSTUDIO_INVOKED

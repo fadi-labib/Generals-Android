@@ -30,9 +30,10 @@
 // INCLUDES ///////////////////////////////////////////////////////////////////////////////////////
 #include "PreRTS.h"	// This must go first in EVERY cpp file in the GameEngine
 
+#if defined(SAGE_USE_GAMESPY)
 #include "gamespy/ghttp/ghttp.h"
+#endif
 
-#include "Lib/BaseType.h"
 #include "Common/GameEngine.h"
 #include "Common/GameState.h"
 #include "Common/GlobalData.h"
@@ -55,6 +56,7 @@
 #include "GameClient/KeyDefs.h"
 #include "GameClient/GameWindowManager.h"
 #include "GameClient/GadgetStaticText.h"
+#include "GameClient/GadgetPushButton.h"
 #include "GameClient/Mouse.h"
 #include "GameClient/WindowVideoManager.h"
 #include "GameClient/CampaignManager.h"
@@ -62,26 +64,39 @@
 #include "GameClient/GameClient.h"
 #include "GameLogic/GameLogic.h"
 #include "GameLogic/ScriptEngine.h"
+#if defined(SAGE_USE_GAMESPY)
 #include "GameNetwork/GameSpyOverlay.h"
+#endif
 #include "GameClient/GameWindowTransitions.h"
 #include "GameClient/ChallengeGenerals.h"
+#include "GeneralsX/AI/AIStrategyRegistry.h"
 
+#if defined(SAGE_USE_GAMESPY)
 #include "GameNetwork/GameSpy/PeerDefs.h"
 #include "GameNetwork/GameSpy/PeerThread.h"
 #include "GameNetwork/GameSpy/BuddyThread.h"
+#endif
 
 #include "GameNetwork/DownloadManager.h"
+#if defined(SAGE_USE_GAMESPY)
 #include "GameNetwork/GameSpy/MainMenuUtils.h"
+#endif
 
 #include "GameClient/InGameUI.h"
 
 // GeneralsX @feature BenderAI 21/04/2026 In-game update checker for tagged release builds
 #ifdef SAGE_UPDATE_CHECK
-#include "Common/UpdateChecker.h"
+#include "GeneralsX/Services/UpdateChecker.h"
 #include "GameClient/GadgetPushButton.h"
-#include <SDL3/SDL.h>
+#include "Platform/PlatformOS.h"
 #endif
 
+// GeneralsX @feature GeneralsOnline NGMP browser-based login
+#ifdef SAGE_USE_NGMP
+#include "GameNetwork/GeneralsOnline/OnlineServices_Manager.h"
+#include "GameNetwork/GeneralsOnline/NGMP_Helpers.h"
+#include "GameNetwork/GameSpyOverlay.h"
+#endif
 
 // PRIVATE DATA ///////////////////////////////////////////////////////////////////////////////////
 
@@ -99,7 +114,7 @@ enum
 
 static Bool raiseMessageBoxes = TRUE;
 static Bool campaignSelected = FALSE;
-#if defined(RTS_DEBUG) || defined RTS_PROFILE_LEGACY
+#if defined(RTS_DEBUG)
 static NameKeyType campaignID = NAMEKEY_INVALID;
 static GameWindow *buttonCampaign = nullptr;
 #ifdef TEST_COMPRESSION
@@ -112,9 +127,13 @@ void DoCompressTest();
 // window ids -------------------------------------------------------------------------------------
 static NameKeyType mainMenuID = NAMEKEY_INVALID;
 static NameKeyType skirmishID = NAMEKEY_INVALID;
+// GeneralsX @feature fbraz3 18/09/2026 Enable Steam Custom Mission button
+static NameKeyType buttonCustomMissionID = NAMEKEY_INVALID;
 static NameKeyType onlineID = NAMEKEY_INVALID;
 static NameKeyType networkID = NAMEKEY_INVALID;
 static NameKeyType optionsID = NAMEKEY_INVALID;
+// GeneralsX @feature fbraz3 14/10/2026 GeneralsX options menu button
+static NameKeyType generalsxID = NAMEKEY_INVALID;
 static NameKeyType exitID = NAMEKEY_INVALID;
 static NameKeyType motdID = NAMEKEY_INVALID;
 static NameKeyType worldBuilderID = NAMEKEY_INVALID;
@@ -150,6 +169,8 @@ static GameWindow *parentMainMenu = nullptr;
 static GameWindow *buttonSinglePlayer = nullptr;
 static GameWindow *buttonMultiPlayer = nullptr;
 static GameWindow *buttonSkirmish = nullptr;
+// GeneralsX @feature fbraz3 18/09/2026 Enable Steam Custom Mission button
+static GameWindow *buttonCustomMission = nullptr;
 static GameWindow *buttonOnline = nullptr;
 static GameWindow *buttonNetwork = nullptr;
 static GameWindow *buttonOptions = nullptr;
@@ -161,6 +182,15 @@ static GameWindow *getUpdate = nullptr;
 #ifdef SAGE_UPDATE_CHECK
 static GameWindow *updateNotifyButton = nullptr;  // GeneralsX @feature BenderAI 21/04/2026 Dynamically created update notification button
 static AsciiString s_updateLatestTag;             // Tag of available update
+#if defined(SAGE_USE_NGMP)
+// GeneralsX @feature fbraz3 07/10/2026 Online flow update check gating and cancellation handling
+static Bool s_waitingUpdateCheckBeforeOnline = FALSE;
+static void cancelUpdateCheckBeforeOnline()
+{
+	s_waitingUpdateCheckBeforeOnline = FALSE;
+	ClearGSMessageBoxes();
+}
+#endif
 #endif
 static GameWindow *buttonTRAINING = nullptr;
 static GameWindow *buttonChallenge = nullptr;
@@ -180,6 +210,17 @@ static GameWindow *buttonCredits = nullptr;
 static GameWindow *buttonEasy = nullptr;
 static GameWindow *buttonMedium = nullptr;
 static GameWindow *buttonHard = nullptr;
+// GeneralsX @refactor fbraz3 17/12/2026 Dynamically injected modular AI difficulty buttons for General's Challenge
+struct ChallengeAIButton
+{
+	GameWindow *window;
+	NameKeyType id;
+	GeneralsX::AI::AIStrategyType type;
+	AsciiString decoratedName;
+};
+static std::vector<ChallengeAIButton> s_challengeAIButtons;
+static Bool s_customAIDiffExpanded = FALSE;
+static Int s_customAIDiffDeltaY = 0;
 static GameWindow *buttonDiffBack = nullptr;
 static GameWindow *dropDownWindows[DROPDOWN_COUNT];
 
@@ -260,7 +301,8 @@ static void quitCallback()
 
 
 	//if (!TheGameLODManager->didMemPass())
-	{	//GIANT CRAPTACULAR HACK ALERT!!!!  On sytems with little memory, we skip all normal exit code
+	{
+		//GIANT CRAPTACULAR HACK ALERT!!!!  On sytems with little memory, we skip all normal exit code
 //		//and let Windows clean up the mess.  This reduces exit times from minutes to seconds.
 //		//8-19-03. MW
 //		delete TheGameClient;
@@ -327,6 +369,33 @@ static void doGameStart()
 	isShuttingDown = TRUE;
 }
 
+static void setDifficultyMenuCustomAIVisible( Bool show );
+
+static void destroyDifficultyMenuCustomAIButtons()
+{
+	setDifficultyMenuCustomAIVisible( FALSE );
+	for( size_t i = 0; i < s_challengeAIButtons.size(); ++i )
+	{
+		if( s_challengeAIButtons[i].window )
+			TheWindowManager->winDestroy( s_challengeAIButtons[i].window );
+	}
+	s_challengeAIButtons.clear();
+	s_customAIDiffExpanded = FALSE;
+	s_customAIDiffDeltaY = 0;
+}
+
+static const ChallengeAIButton *findChallengeAIButtonByID( Int id )
+{
+	if( id == NAMEKEY_INVALID )
+		return nullptr;
+	for( size_t i = 0; i < s_challengeAIButtons.size(); ++i )
+	{
+		if( (Int)s_challengeAIButtons[i].id == id )
+			return &s_challengeAIButtons[i];
+	}
+	return nullptr;
+}
+
 static void shutdownComplete( WindowLayout *layout )
 {
 	isShuttingDown = FALSE;
@@ -335,6 +404,8 @@ static void shutdownComplete( WindowLayout *layout )
 		TheWindowManager->winDestroy(fallbackCreditLabel);
 		fallbackCreditLabel = nullptr;
 	}
+	// GeneralsX @bugfix fbraz3 12/05/2026 Collapse difficulty panel geometry before destroying injected AI buttons so reused layouts do not accumulate offsets
+	destroyDifficultyMenuCustomAIButtons();
 
 	// hide the layout
 	layout->hide( TRUE );
@@ -428,7 +499,11 @@ static void initLabelVersion()
 	NameKeyType versionID = TheNameKeyGenerator->nameToKey( "MainMenu.wnd:LabelVersion" );
 	GameWindow *labelVersion = TheWindowManager->winGetWindowFromId( nullptr, versionID );
 	UnicodeString creditText;
-	creditText.translate("GeneralsX - Multiplatform C&C Generals");
+	if (TheVersion) {
+		creditText = TheVersion->getUnicodeProjectWatermark();
+	} else {
+		creditText.translate("GeneralsX - Multiplatform C&C Generals");
+	}
 
 	if (labelVersion)
 	{
@@ -449,7 +524,8 @@ static void initLabelVersion()
 			instData.m_style = GWS_STATIC_TEXT | GWS_MOUSE_TRACK;
 			instData.m_textLabelString = "GeneralsXCreditLabel";
 
-			const Int width = 560;
+			// GeneralsX @feature ClaudeCode 22/11/2026 Relative to the main menu parent, which spans the UI layout rect.
+			const Int width = TheDisplay->getUILayoutWidth() - 16;
 			const Int height = 28;
 			const Int x = 8;
 			const Int y = TheDisplay->getHeight() - height - 8;
@@ -467,10 +543,229 @@ static void initLabelVersion()
 			if (fallbackCreditLabel)
 			{
 				// GeneralsX @tweak BenderAI 31/03/2026 Keep fallback watermark subtle and aligned to bottom-left target placement.
-				fallbackCreditLabel->winSetFont(TheWindowManager->winFindFont("Arial", 12, FALSE));
+				int baseSize = 12;
+				float scaleY = TheDisplay ? ((float)TheDisplay->getHeight() / 600.0f) : 1.0f;
+				int scaledSize = (scaleY > 1.0f) ? (int)(baseSize * scaleY * 0.70f) : baseSize;
+				if (scaledSize < baseSize) scaledSize = baseSize;
+				fallbackCreditLabel->winSetFont(TheWindowManager->winFindFont("Arial", scaledSize, FALSE));
 				fallbackCreditLabel->winSetEnabledTextColors(GameMakeColor(255, 220, 60, 255), GameMakeColor(0, 0, 0, 0));
 				GadgetStaticTextSetText(fallbackCreditLabel, creditText);
 			}
+		}
+	}
+}
+
+// GeneralsX @bugfix fbraz3 20/11/2026 Dynamically inject ButtonGeneralsX instead of overriding MainMenu.wnd in generalsx.big
+static GameWindow *createGeneralsXMainMenuButton( GameWindow *buttonCredits, GameWindow *buttonExit, NameKeyType generalsxID )
+{
+	if (!buttonCredits || !buttonExit || !TheWindowManager)
+		return nullptr;
+
+	GameWindow *earthMap = buttonCredits->winGetParent();
+	if (!earthMap)
+		return nullptr;
+
+	ICoord2D credPos, credSize, exitPos;
+	buttonCredits->winGetPosition( &credPos.x, &credPos.y );
+	buttonCredits->winGetSize( &credSize.x, &credSize.y );
+	buttonExit->winGetPosition( &exitPos.x, &exitPos.y );
+
+	Int deltaY = exitPos.y - credPos.y;
+	if (deltaY <= 0)
+		deltaY = credSize.y + 4;
+
+	if (GameWindow *mapBorder = earthMap->winGetParent())
+	{
+		ICoord2D mapSize;
+		mapBorder->winGetSize( &mapSize.x, &mapSize.y );
+		mapBorder->winSetSize( mapSize.x, mapSize.y + deltaY );
+	}
+
+	ICoord2D earthSize;
+	earthMap->winGetSize( &earthSize.x, &earthSize.y );
+	earthMap->winSetSize( earthSize.x, earthSize.y + deltaY );
+
+	buttonCredits->winSetPosition( credPos.x, credPos.y + deltaY );
+	buttonExit->winSetPosition( exitPos.x, exitPos.y + deltaY );
+
+	WinInstanceData instData;
+	instData.init();
+	if (WinInstanceData *credInst = buttonCredits->winGetInstanceData())
+	{
+		instData = *credInst;
+		instData.m_text = nullptr;
+		instData.m_tooltip = nullptr;
+		instData.m_videoBuffer = nullptr;
+	}
+	instData.m_id = generalsxID;
+	instData.m_decoratedNameString = "MainMenu.wnd:ButtonGeneralsX";
+	instData.m_textLabelString = "GUI:GeneralsXOptions";
+	instData.m_tooltipString.clear();
+
+	GameWindow *btnGX = TheWindowManager->gogoGadgetPushButton(
+		earthMap,
+		buttonCredits->winGetStatus(),
+		credPos.x, credPos.y,
+		credSize.x, credSize.y,
+		&instData,
+		nullptr,
+		FALSE );
+
+	if (btnGX && buttonCredits->winGetFont())
+		btnGX->winSetFont( buttonCredits->winGetFont() );
+
+	return btnGX;
+}
+
+// GeneralsX @refactor fbraz3 17/12/2026 Dynamically inject challenge-enabled AI difficulty buttons into MainMenu difficulty panel
+static void createChallengeDifficultyButtons( GameWindow *btnMedium, GameWindow *btnHard, GameWindow *btnBack )
+{
+	if (!btnMedium || !btnHard || !btnBack || !TheWindowManager || !TheNameKeyGenerator)
+		return;
+
+	GameWindow *diffParent = btnHard->winGetParent();
+	if (!diffParent)
+		return;
+
+	ICoord2D medPos, hardPos, hardSize, backPos;
+	btnMedium->winGetPosition( &medPos.x, &medPos.y );
+	btnHard->winGetPosition( &hardPos.x, &hardPos.y );
+	btnHard->winGetSize( &hardSize.x, &hardSize.y );
+	btnBack->winGetPosition( &backPos.x, &backPos.y );
+
+	Int deltaY = hardPos.y - medPos.y;
+	if (deltaY <= 0)
+		deltaY = backPos.y - hardPos.y;
+	if (deltaY <= 0)
+		deltaY = hardSize.y + 4;
+	s_customAIDiffDeltaY = deltaY;
+
+	Int count = 0;
+	const GeneralsX::AI::AIStrategyDescriptor *const *strategies = GeneralsX::AI::getRegisteredAIStrategies( count );
+	Int slotIndex = 0;
+	for (Int i = 0; i < count; ++i)
+	{
+		const GeneralsX::AI::AIStrategyDescriptor *desc = strategies[i];
+		if (!desc || !desc->challengeEnabled || !desc->challengeLabel)
+			continue;
+
+		AsciiString decoratedName;
+		decoratedName.format("MainMenu.wnd:ButtonAI_%s", desc->id ? desc->id : "custom");
+		NameKeyType btnID = TheNameKeyGenerator->nameToKey( decoratedName.str() );
+		if (GameWindow *existing = TheWindowManager->winGetWindowFromId( parentMainMenu, btnID ))
+			TheWindowManager->winDestroy( existing );
+
+		WinInstanceData instData;
+		instData.init();
+		if (WinInstanceData *hardInst = btnHard->winGetInstanceData())
+		{
+			instData = *hardInst;
+			instData.m_text = nullptr;
+			instData.m_tooltip = nullptr;
+			instData.m_videoBuffer = nullptr;
+		}
+		instData.m_id = btnID;
+		instData.m_decoratedNameString = decoratedName;
+		instData.m_textLabelString.clear();
+		instData.m_tooltipString.clear();
+
+		const Int btnY = hardPos.y + deltaY * (slotIndex + 1);
+		GameWindow *btn = TheWindowManager->gogoGadgetPushButton(
+			diffParent,
+			btnHard->winGetStatus(),
+			hardPos.x, btnY,
+			hardSize.x, hardSize.y,
+			&instData,
+			nullptr,
+			FALSE );
+
+		if (btn)
+		{
+			if (btnHard->winGetFont())
+				btn->winSetFont( btnHard->winGetFont() );
+			GadgetButtonSetText( btn, UnicodeString( desc->challengeLabel ) );
+			btn->winHide( TRUE );
+
+			if (TheTransitionHandler)
+			{
+				TheTransitionHandler->addWindowToGroup("MainMenuDifficultyMenuTraining", decoratedName.str(), BUTTON_TRANSITION_FLASH, 4 + slotIndex);
+				TheTransitionHandler->addWindowToGroup("MainMenuDifficultyMenuTrainingBack", decoratedName.str(), TRANSITION_FLASH, 0);
+				TheTransitionHandler->addWindowToGroup("MainMenuDifficultyMenuBack", decoratedName.str(), TRANSITION_FLASH, 0);
+			}
+
+			ChallengeAIButton entry;
+			entry.window = btn;
+			entry.id = btnID;
+			entry.type = desc->type;
+			entry.decoratedName = decoratedName;
+			s_challengeAIButtons.push_back( entry );
+			++slotIndex;
+		}
+	}
+}
+
+static void setDifficultyMenuCustomAIVisible( Bool show )
+{
+	if (s_challengeAIButtons.empty() || !buttonHard || !buttonDiffBack || s_customAIDiffDeltaY <= 0)
+		return;
+
+	GameWindow *diffParent = buttonHard->winGetParent();
+	GameWindow *mapBorder = diffParent ? diffParent->winGetParent() : nullptr;
+	const Int totalOffset = s_customAIDiffDeltaY * (Int)s_challengeAIButtons.size();
+
+	if (show && !s_customAIDiffExpanded)
+	{
+		if (mapBorder)
+		{
+			ICoord2D mapSize;
+			mapBorder->winGetSize( &mapSize.x, &mapSize.y );
+			mapBorder->winSetSize( mapSize.x, mapSize.y + totalOffset );
+		}
+		if (diffParent)
+		{
+			ICoord2D parentSize;
+			diffParent->winGetSize( &parentSize.x, &parentSize.y );
+			diffParent->winSetSize( parentSize.x, parentSize.y + totalOffset );
+		}
+
+		ICoord2D hardPos, backPos;
+		buttonHard->winGetPosition( &hardPos.x, &hardPos.y );
+		buttonDiffBack->winGetPosition( &backPos.x, &backPos.y );
+		buttonDiffBack->winSetPosition( backPos.x, backPos.y + totalOffset );
+		for (size_t i = 0; i < s_challengeAIButtons.size(); ++i)
+		{
+			if (s_challengeAIButtons[i].window)
+				s_challengeAIButtons[i].window->winSetPosition( hardPos.x, hardPos.y + s_customAIDiffDeltaY * (Int)(i + 1) );
+		}
+		s_customAIDiffExpanded = TRUE;
+	}
+	else if (!show && s_customAIDiffExpanded)
+	{
+		if (mapBorder)
+		{
+			ICoord2D mapSize;
+			mapBorder->winGetSize( &mapSize.x, &mapSize.y );
+			mapBorder->winSetSize( mapSize.x, mapSize.y - totalOffset );
+		}
+		if (diffParent)
+		{
+			ICoord2D parentSize;
+			diffParent->winGetSize( &parentSize.x, &parentSize.y );
+			diffParent->winSetSize( parentSize.x, parentSize.y - totalOffset );
+		}
+
+		ICoord2D backPos;
+		buttonDiffBack->winGetPosition( &backPos.x, &backPos.y );
+		buttonDiffBack->winSetPosition( backPos.x, backPos.y - totalOffset );
+		s_customAIDiffExpanded = FALSE;
+	}
+
+	if (!show)
+	{
+		for (size_t i = 0; i < s_challengeAIButtons.size(); ++i)
+		{
+			if (s_challengeAIButtons[i].window)
+				s_challengeAIButtons[i].window->winHide( TRUE );
 		}
 	}
 }
@@ -498,9 +793,13 @@ void MainMenuInit( WindowLayout *layout, void *userData )
 	mainMenuID = TheNameKeyGenerator->nameToKey( "MainMenu.wnd:MainMenuParent" );
 //	campaignID = TheNameKeyGenerator->nameToKey( "MainMenu.wnd:ButtonCampaign" );
 	skirmishID = TheNameKeyGenerator->nameToKey( "MainMenu.wnd:ButtonSkirmish" );
+	// GeneralsX @feature fbraz3 18/09/2026 Enable Steam Custom Mission button
+	buttonCustomMissionID = TheNameKeyGenerator->nameToKey( "MainMenu.wnd:ButtonCustomMission" );
 	onlineID = TheNameKeyGenerator->nameToKey( "MainMenu.wnd:ButtonOnline" );
 	networkID = TheNameKeyGenerator->nameToKey( "MainMenu.wnd:ButtonNetwork" );
 	optionsID = TheNameKeyGenerator->nameToKey( "MainMenu.wnd:ButtonOptions" );
+	// GeneralsX @feature fbraz3 14/10/2026 GeneralsX options menu button
+	generalsxID = TheNameKeyGenerator->nameToKey( "MainMenu.wnd:ButtonGeneralsX" );
 	exitID = TheNameKeyGenerator->nameToKey( "MainMenu.wnd:ButtonExit" );
 	motdID = TheNameKeyGenerator->nameToKey( "MainMenu.wnd:ButtonMOTD" );
 	worldBuilderID = TheNameKeyGenerator->nameToKey( "MainMenu.wnd:ButtonWorldBuilder" );
@@ -537,21 +836,51 @@ void MainMenuInit( WindowLayout *layout, void *userData )
 	buttonSinglePlayer = TheWindowManager->winGetWindowFromId( parentMainMenu, buttonSinglePlayerID );
 	buttonMultiPlayer = TheWindowManager->winGetWindowFromId( parentMainMenu, buttonMultiPlayerID );
 	buttonSkirmish = TheWindowManager->winGetWindowFromId( parentMainMenu, skirmishID );
+	// GeneralsX @feature fbraz3 18/09/2026 Enable Steam Custom Mission button
+	buttonCustomMission = TheWindowManager->winGetWindowFromId( parentMainMenu, buttonCustomMissionID );
 	buttonOnline = TheWindowManager->winGetWindowFromId( parentMainMenu, onlineID );
+#if !defined(SAGE_USE_GAMESPY) && !defined(SAGE_USE_NGMP)
+	if (buttonOnline)
+		buttonOnline->winEnable(FALSE);
+#endif
 	buttonNetwork = TheWindowManager->winGetWindowFromId( parentMainMenu, networkID );
 	buttonOptions = TheWindowManager->winGetWindowFromId( parentMainMenu, optionsID );
 	buttonExit = TheWindowManager->winGetWindowFromId( parentMainMenu, exitID );
+#if defined(__EMSCRIPTEN__)
+	if (buttonExit)
+		buttonExit->winHide(TRUE);
+#endif
 	buttonMOTD = TheWindowManager->winGetWindowFromId( parentMainMenu, motdID );
 	buttonWorldBuilder = TheWindowManager->winGetWindowFromId( parentMainMenu, worldBuilderID );
 	buttonReplay = TheWindowManager->winGetWindowFromId( parentMainMenu, buttonReplayID );
 	buttonLoadReplay = TheWindowManager->winGetWindowFromId( parentMainMenu, buttonLoadReplayID );
 	buttonLoad = TheWindowManager->winGetWindowFromId( parentMainMenu, buttonLoadID );
 	buttonCredits = TheWindowManager->winGetWindowFromId( parentMainMenu, buttonCreditsID );
+	GameWindow *btnGX = TheWindowManager->winGetWindowFromId( parentMainMenu, generalsxID );
+	if (!btnGX)
+	{
+		btnGX = createGeneralsXMainMenuButton( buttonCredits, buttonExit, generalsxID );
+	}
+	if (btnGX)
+	{
+		UnicodeString ustr = TheGameText->fetch("GUI:GeneralsXOptions");
+		GadgetButtonSetText(btnGX, ustr);
+
+		// GeneralsX @feature fbraz3 14/10/2026 Register ButtonGeneralsX in main menu transitions
+		if (TheTransitionHandler)
+		{
+			TheTransitionHandler->addWindowToGroup("MainMenuDefaultMenu", "MainMenu.wnd:ButtonGeneralsX", BUTTON_TRANSITION_FLASH, 11);
+			TheTransitionHandler->addWindowToGroup("MainMenuDefaultMenuLogoFade", "MainMenu.wnd:ButtonGeneralsX", BUTTON_TRANSITION_FLASH, 11);
+			TheTransitionHandler->addWindowToGroup("MainMenuDefaultMenuBack", "MainMenu.wnd:ButtonGeneralsX", TRANSITION_FLASH, 0);
+		}
+	}
 
 	buttonEasy = TheWindowManager->winGetWindowFromId( parentMainMenu, buttonEasyID );
 	buttonMedium = TheWindowManager->winGetWindowFromId( parentMainMenu, buttonMediumID );
 	buttonHard = TheWindowManager->winGetWindowFromId( parentMainMenu, buttonHardID );
 	buttonDiffBack = TheWindowManager->winGetWindowFromId( parentMainMenu, buttonDiffBackID );
+	destroyDifficultyMenuCustomAIButtons();
+	createChallengeDifficultyButtons( buttonMedium, buttonHard, buttonDiffBack );
 
 	getUpdate = TheWindowManager->winGetWindowFromId( parentMainMenu, getUpdateID );
 //	buttonTRAINING = TheWindowManager->winGetWindowFromId( parentMainMenu, buttonTRAININGID );
@@ -578,7 +907,7 @@ void MainMenuInit( WindowLayout *layout, void *userData )
 
 	showSelectiveButtons(SHOW_NONE);
 	// Set up the version number
-#if defined(RTS_DEBUG) || defined RTS_PROFILE_LEGACY
+#if defined(RTS_DEBUG)
 	WinInstanceData instData;
 #ifdef TEST_COMPRESSION
 	instData.init();
@@ -642,11 +971,15 @@ void MainMenuInit( WindowLayout *layout, void *userData )
 	UpdateChecker::start();
 #endif
 
+#if defined(SAGE_USE_GAMESPY)
 	if (TheGameSpyPeerMessageQueue && !TheGameSpyPeerMessageQueue->isConnected())
 	{
 		DEBUG_LOG(("Tearing down GameSpy from MainMenuInit()"));
+#ifndef SAGE_USE_NGMP
 		TearDownGameSpy();
+#endif
 	}
+#endif
 	if (TheMapCache)
 		TheMapCache->updateCache();
 
@@ -706,6 +1039,8 @@ void MainMenuShutdown( WindowLayout *layout, void *userData )
 		TheWindowManager->winDestroy(fallbackCreditLabel);
 		fallbackCreditLabel = nullptr;
 	}
+	// GeneralsX @bugfix fbraz3 12/05/2026 Collapse difficulty panel geometry before destroying injected AI buttons so reused layouts do not accumulate offsets
+	destroyDifficultyMenuCustomAIButtons();
 
 #ifdef SAGE_UPDATE_CHECK
 	// GeneralsX @bugfix BenderAI 21/04/2026 Destroy the update notification button on
@@ -715,9 +1050,18 @@ void MainMenuShutdown( WindowLayout *layout, void *userData )
 		TheWindowManager->winDestroy(updateNotifyButton);
 		updateNotifyButton = nullptr;
 	}
+#if defined(SAGE_USE_NGMP)
+	if (s_waitingUpdateCheckBeforeOnline)
+	{
+		s_waitingUpdateCheckBeforeOnline = FALSE;
+		ClearGSMessageBoxes();
+	}
+#endif
 #endif
 
+#if defined(SAGE_USE_GAMESPY)
 	CancelPatchCheckCallback();
+#endif
 
 	// if we are shutting down for an immediate pop, skip the animations
 	Bool popImmediate = *(Bool *)userData;
@@ -746,7 +1090,11 @@ void MainMenuShutdown( WindowLayout *layout, void *userData )
 //		localAnimateWindowManager->reverseAnimateWindow();
 }
 
+#if !defined(SAGE_USE_GAMESPY) && !defined(SAGE_USE_NGMP)
+Bool DontShowMainMenu = FALSE;
+#else
 extern Bool DontShowMainMenu;
+#endif
 
 ////////////////////////////////////////////////////////////////////////////
 //Allows the user to confirm the change, goes back to the previous mode
@@ -861,6 +1209,37 @@ void MainMenuUpdate( WindowLayout *layout, void *userData )
 	if(DontShowMainMenu && justEntered)
 		justEntered = FALSE;
 
+#if defined(SAGE_USE_NGMP)
+	if (NGMP_OnlineServicesManager::getInstance().isLoggedIn()) {
+		if (buttonPushed) {
+			buttonPushed = FALSE; 
+			dontAllowTransitions = FALSE;
+			std::string username = NGMP_OnlineServicesManager::getInstance().getUsername();
+			int64_t userId = NGMP_OnlineServicesManager::getInstance().getUserId();
+			if (TheGameSpyInfo) {
+				TheGameSpyInfo->setLocalName(AsciiString(username.c_str()));
+				TheGameSpyInfo->setLocalProfileID(static_cast<Int>(userId));
+			}
+			TheShell->push("Menus/WOLWelcomeMenu.wnd");
+		}
+	} else if (!NGMP_OnlineServicesManager::getInstance().isWaitingBrowserLogin()) {
+		// GeneralsX @bugfix fbraz3 12/09/2026 Restore main menu UI if browser login was cancelled or failed
+		if (buttonPushed && dropDown == DROPDOWN_NONE) {
+			for (Int i = 0; i < DROPDOWN_COUNT; ++i) {
+				if (dropDownWindows[i]) {
+					dropDownWindows[i]->winHide(i != DROPDOWN_MAIN);
+				}
+			}
+			TheTransitionHandler->remove("MainMenuMultiPlayerMenuTransitionToNext");
+			HandleCanceledDownload(TRUE);
+			dontAllowTransitions = FALSE;
+			if (parentMainMenu) {
+				TheWindowManager->winSetFocus(parentMainMenu);
+			}
+		}
+	}
+#endif
+
 	// GeneralsX @feature BenderAI 21/04/2026 Poll background update check; create dynamic button when update found
 #ifdef SAGE_UPDATE_CHECK
 	if (updateNotifyButton == nullptr)
@@ -873,7 +1252,8 @@ void MainMenuUpdate( WindowLayout *layout, void *userData )
 			const Int btnW = 260;
 			const Int btnH = 26;
 			const Int margin = 8;
-			const Int x = TheDisplay->getWidth()  - btnW - margin;
+			// GeneralsX @feature ClaudeCode 22/11/2026 Relative to the main menu parent, which spans the UI layout rect.
+			const Int x = TheDisplay->getUILayoutWidth()  - btnW - margin;
 			const Int y = TheDisplay->getHeight() - btnH - margin;
 
 			WinInstanceData instData;
@@ -895,7 +1275,11 @@ void MainMenuUpdate( WindowLayout *layout, void *userData )
 
 			if (updateNotifyButton)
 			{
-				GameFont* font = TheWindowManager->winFindFont("Arial", 10, FALSE);
+				int baseSize = 10;
+				float scaleY = TheDisplay ? ((float)TheDisplay->getHeight() / 600.0f) : 1.0f;
+				int scaledSize = (scaleY > 1.0f) ? (int)(baseSize * scaleY * 0.70f) : baseSize;
+				if (scaledSize < baseSize) scaledSize = baseSize;
+				GameFont* font = TheWindowManager->winFindFont("Arial", scaledSize, FALSE);
 				if (font)
 					updateNotifyButton->winSetFont(font);
 
@@ -905,6 +1289,50 @@ void MainMenuUpdate( WindowLayout *layout, void *userData )
 			}
 		}
 	}
+
+#if defined(SAGE_USE_NGMP)
+	// GeneralsX @feature fbraz3 07/10/2026 Poll pending update check before transitioning to Online
+	if (s_waitingUpdateCheckBeforeOnline)
+	{
+		if (UpdateChecker::isDone())
+		{
+			s_waitingUpdateCheckBeforeOnline = FALSE;
+			ClearGSMessageBoxes();
+
+			if (UpdateChecker::hasUpdate())
+			{
+				UnicodeString msg(L"A newer version of GeneralsX is available. You must update before playing online.");
+				const char* tag = UpdateChecker::getLatestTag();
+				if (tag && tag[0] != '\0')
+				{
+					char buf[256];
+					snprintf(buf, sizeof(buf), "A newer version of GeneralsX (%s) is available. You must update before playing online.", tag);
+					msg = NGMP::UTF8ToUnicode(buf);
+				}
+				GSMessageBoxOk(UnicodeString(L"Update Required"), msg, []() {
+					const char* url = UpdateChecker::getReleasesUrl();
+					if (url)
+					{
+						NGMP::OpenURL(url);
+					}
+				});
+			}
+			else
+			{
+				dontAllowTransitions = TRUE;
+				buttonPushed = TRUE;
+				dropDownWindows[DROPDOWN_MULTIPLAYER]->winHide(FALSE);
+				TheTransitionHandler->reverse("MainMenuMultiPlayerMenuTransitionToNext");
+				NGMP_OnlineServicesManager::getInstance().init();
+				if (!NGMP_OnlineServicesManager::getInstance().isLoggedIn())
+				{
+					NGMP_OnlineServicesManager::getInstance().beginLogin();
+				}
+				dropDown = DROPDOWN_NONE;
+			}
+		}
+	}
+#endif
 #endif
 
 	if (TheDownloadManager && !TheDownloadManager->isDone())
@@ -1007,14 +1435,20 @@ void MainMenuUpdate( WindowLayout *layout, void *userData )
 //			initialGadgetDelay--;
 //	}
 
+#if defined(SAGE_USE_GAMESPY) || defined(SAGE_USE_NGMP)
 	if (raiseMessageBoxes)
 	{
 		RaiseGSMessageBox();
 		raiseMessageBoxes = FALSE;
 	}
+#endif
 
+#if defined(SAGE_USE_GAMESPY)
 	HTTPThinkWrapper();
 	GameSpyUpdateOverlays();
+#elif defined(SAGE_USE_NGMP)
+	GameSpyUpdateOverlays();
+#endif
 //	if(localAnimateWindowManager)
 //		localAnimateWindowManager->update();
 //	if(localAnimateWindowManager && pendingDropDown != DROPDOWN_NONE && localAnimateWindowManager->isFinished())
@@ -1135,17 +1569,23 @@ WindowMsgHandledType MainMenuSystem( GameWindow *window, UnsignedInt msg,
 		//---------------------------------------------------------------------------------------------
 		case GWM_CREATE:
 		{
+#if defined(SAGE_USE_GAMESPY)
 			ghttpStartup();
+#endif
 			break;
 		}
 
 		//---------------------------------------------------------------------------------------------
 		case GWM_DESTROY:
 		{
+#if defined(SAGE_USE_GAMESPY)
 			ghttpCleanup();
 			DEBUG_LOG(("Tearing down GameSpy from MainMenuSystem(GWM_DESTROY)"));
+#ifndef SAGE_USE_NGMP
 			TearDownGameSpy();
+#endif
 			StopAsyncDNSCheck(); // kill off the async DNS check thread in case it is still running
+#endif
 			break;
 
 		}
@@ -1389,7 +1829,7 @@ WindowMsgHandledType MainMenuSystem( GameWindow *window, UnsignedInt msg,
 
 			if(buttonPushed)
 				break;
-#if defined(RTS_DEBUG) || defined RTS_PROFILE_LEGACY
+#if defined(RTS_DEBUG)
 			if( control == buttonCampaign )
 			{
 				buttonPushed = TRUE;
@@ -1406,8 +1846,8 @@ WindowMsgHandledType MainMenuSystem( GameWindow *window, UnsignedInt msg,
 #endif
 
 			// don't allow mouse click slop that occurs during transitions to unset this flag
-			if (TheTransitionHandler->isFinished()
-				&& controlID != buttonEasyID && controlID != buttonMediumID && controlID != buttonHardID)
+			if (TheTransitionHandler->isFinished() &&
+				controlID != buttonEasyID && controlID != buttonMediumID && controlID != buttonHardID && !findChallengeAIButtonByID(controlID))
 			{
 				// this toggle must only be reset if one of these buttons have not been pressed
 				// ...the difficulty selection behavior must have a chance to act upon this toggle
@@ -1546,16 +1986,74 @@ WindowMsgHandledType MainMenuSystem( GameWindow *window, UnsignedInt msg,
 				TheShell->push( "Menus/SkirmishGameOptionsMenu.wnd" );
 				TheScriptEngine->signalUIInteract(TheShellHookNames[SHELL_SCRIPT_HOOK_MAIN_MENU_SKIRMISH_SELECTED]);
 			}
+			// GeneralsX @feature fbraz3 18/09/2026 Enable Steam Custom Mission button
+			else if( controlID == buttonCustomMissionID )
+			{
+				if(campaignSelected || dontAllowTransitions)
+					break;
+				buttonPushed = TRUE;
+				campaignSelected = TRUE;
+				if (dropDownWindows[DROPDOWN_SINGLE])
+					dropDownWindows[DROPDOWN_SINGLE]->winHide(FALSE);
+				TheTransitionHandler->remove("MainMenuFactionSkirmish");
+
+				if (TheTransitionHandler && TheTransitionHandler->hasGroup("MainMenuSinglePlayerMenuBackCustomMission"))
+					TheTransitionHandler->reverse("MainMenuSinglePlayerMenuBackCustomMission");
+				else if (TheTransitionHandler)
+					TheTransitionHandler->reverse("MainMenuSinglePlayerMenuBackSkirmish");
+
+				TheShell->push( "Menus/MapSelectMenu.wnd" );
+			}
 			else if( controlID == onlineID )
 			{
 				if(dontAllowTransitions)
 					break;
+
+#if defined(SAGE_USE_NGMP) && defined(SAGE_UPDATE_CHECK)
+				// GeneralsX @feature fbraz3 07/10/2026 Require latest game version and gate Online button until update check finishes
+				if (!NGMP::IsDevelopment()) {
+					if (UpdateChecker::hasUpdate()) {
+						UnicodeString msg(L"A newer version of GeneralsX is available. You must update before playing online.");
+						const char* tag = UpdateChecker::getLatestTag();
+						if (tag && tag[0] != '\0') {
+							char buf[256];
+							snprintf(buf, sizeof(buf), "A newer version of GeneralsX (%s) is available. You must update before playing online.", tag);
+							msg = NGMP::UTF8ToUnicode(buf);
+						}
+						ClearGSMessageBoxes();
+						GSMessageBoxOk(UnicodeString(L"Update Required"), msg, []() {
+							const char* url = UpdateChecker::getReleasesUrl();
+							if (url) {
+								NGMP::OpenURL(url);
+							}
+						});
+						break;
+					}
+					else if (!UpdateChecker::isDone()) {
+						s_waitingUpdateCheckBeforeOnline = TRUE;
+						ClearGSMessageBoxes();
+						GSMessageBoxCancel(TheGameText->fetch("GUI:CheckingForPatches"),
+						                   TheGameText->fetch("GUI:CheckingForPatches"),
+						                   cancelUpdateCheckBeforeOnline);
+						break;
+					}
+				}
+#endif
+
 				dontAllowTransitions = TRUE;
 				buttonPushed = TRUE;
 				dropDownWindows[DROPDOWN_MULTIPLAYER]->winHide(FALSE);
 				TheTransitionHandler->reverse("MainMenuMultiPlayerMenuTransitionToNext");
 
+#if defined(SAGE_USE_NGMP)
+				// GeneralsX @feature GeneralsOnline - Silent refresh token login with browser fallback
+				NGMP_OnlineServicesManager::getInstance().init();
+				if (!NGMP_OnlineServicesManager::getInstance().isLoggedIn()) {
+					NGMP_OnlineServicesManager::getInstance().beginLogin();
+				}
+#elif defined(SAGE_USE_GAMESPY)
 				StartPatchCheck();
+#endif
 //				localAnimateWindowManager->reverseAnimateWindow();
 				dropDown = DROPDOWN_NONE;
 
@@ -1587,6 +2085,16 @@ WindowMsgHandledType MainMenuSystem( GameWindow *window, UnsignedInt msg,
 				optLayout->hide(FALSE);
 				optLayout->bringForward();
 			}
+			// GeneralsX @feature fbraz3 14/10/2026 Open GeneralsX options menu
+			else if ( controlID == generalsxID )
+			{
+				if (dontAllowTransitions)
+					break;
+				dontAllowTransitions = TRUE;
+				TheShell->push( "Menus/GeneralsXMenu.wnd" );
+				dropDownWindows[DROPDOWN_MAIN]->winHide( FALSE );
+				TheTransitionHandler->reverse( "MainMenuDefaultMenu" );
+			}
 			else if( controlID == worldBuilderID )
 			{
 #if defined RTS_DEBUG
@@ -1601,8 +2109,8 @@ WindowMsgHandledType MainMenuSystem( GameWindow *window, UnsignedInt msg,
 			{
 #ifdef SAGE_UPDATE_CHECK
 				// GeneralsX @feature BenderAI 21/04/2026 Open GitHub releases page instead of legacy GameSpy patch download
-				SDL_OpenURL("https://github.com/fbraz3/GeneralsX/releases");
-#else
+				GeneralsX::Platform::openBrowserURL("https://github.com/fbraz3/GeneralsX/releases");
+#elif defined(SAGE_USE_GAMESPY)
 				StartDownloadingPatches();
 #endif
 			}
@@ -1610,7 +2118,7 @@ WindowMsgHandledType MainMenuSystem( GameWindow *window, UnsignedInt msg,
 			else if( updateNotifyButton != nullptr && control == updateNotifyButton )
 			{
 				// GeneralsX @feature BenderAI 21/04/2026 Dynamic update button click -> open releases page
-				SDL_OpenURL("https://github.com/fbraz3/GeneralsX/releases");
+				GeneralsX::Platform::openBrowserURL("https://github.com/fbraz3/GeneralsX/releases");
 			}
 #endif
 			else if( controlID == exitID )
@@ -1635,6 +2143,7 @@ WindowMsgHandledType MainMenuSystem( GameWindow *window, UnsignedInt msg,
 					break;
 
 				// set up for the difficulty select into challenge menu
+				setDifficultyMenuCustomAIVisible(TRUE);
 				TheTransitionHandler->setGroup("MainMenuFactionTraining");
 				GameWindow *win = TheWindowManager->winGetWindowFromId(parentMainMenu, TheNameKeyGenerator->nameToKey("MainMenu.wnd:WinFactionTraining"));
 				if(win)
@@ -1671,6 +2180,7 @@ WindowMsgHandledType MainMenuSystem( GameWindow *window, UnsignedInt msg,
 			{
 				if(campaignSelected || dontAllowTransitions)
 					break;
+				setDifficultyMenuCustomAIVisible(FALSE);
 				TheCampaignManager->setCampaign( "USA" );
 #ifdef _CAMPEA_DEMO
 				TheCampaignManager->setCampaign( "MD_USA_1_DEMO" );
@@ -1699,6 +2209,7 @@ WindowMsgHandledType MainMenuSystem( GameWindow *window, UnsignedInt msg,
 			{
 				if(campaignSelected || dontAllowTransitions)
 					break;
+				setDifficultyMenuCustomAIVisible(FALSE);
 				TheCampaignManager->setCampaign( "GLA" );
 #ifdef _CAMPEA_DEMO
 				TheCampaignManager->setCampaign( "MD_USA_2_DEMO" );
@@ -1727,6 +2238,7 @@ WindowMsgHandledType MainMenuSystem( GameWindow *window, UnsignedInt msg,
 			{
 				if(campaignSelected || dontAllowTransitions)
 					break;
+				setDifficultyMenuCustomAIVisible(FALSE);
 				TheCampaignManager->setCampaign( "China" );
 #ifdef _CAMPEA_DEMO
 				TheCampaignManager->setCampaign( "MD_GLA_3_DEMO" );
@@ -1756,6 +2268,8 @@ WindowMsgHandledType MainMenuSystem( GameWindow *window, UnsignedInt msg,
 				if(dontAllowTransitions)
 					break;
 
+				if (TheChallengeGenerals)
+					TheChallengeGenerals->setAIStrategyType(GeneralsX::AI::AIStrategyType::Retail);
 				prepareCampaignGame(DIFFICULTY_EASY);
 			}
 			else if(controlID == buttonMediumID)
@@ -1763,6 +2277,8 @@ WindowMsgHandledType MainMenuSystem( GameWindow *window, UnsignedInt msg,
 				if(dontAllowTransitions)
 					break;
 
+				if (TheChallengeGenerals)
+					TheChallengeGenerals->setAIStrategyType(GeneralsX::AI::AIStrategyType::Retail);
 				prepareCampaignGame(DIFFICULTY_NORMAL);
 			}
 			else if(controlID == buttonHardID)
@@ -1770,6 +2286,17 @@ WindowMsgHandledType MainMenuSystem( GameWindow *window, UnsignedInt msg,
 				if(dontAllowTransitions)
 					break;
 
+				if (TheChallengeGenerals)
+					TheChallengeGenerals->setAIStrategyType(GeneralsX::AI::AIStrategyType::Retail);
+				prepareCampaignGame(DIFFICULTY_HARD);
+			}
+			else if(const ChallengeAIButton *aiBtn = findChallengeAIButtonByID(controlID))
+			{
+				if(dontAllowTransitions)
+					break;
+
+				if (TheChallengeGenerals)
+					TheChallengeGenerals->setAIStrategyType(aiBtn->type);
 				prepareCampaignGame(DIFFICULTY_HARD);
 			}
 			else if(controlID == buttonDiffBackID)

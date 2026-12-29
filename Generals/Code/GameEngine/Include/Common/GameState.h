@@ -34,6 +34,7 @@
 #include "Common/Snapshot.h"
 #include "Common/SubsystemInterface.h"
 #include "Common/UnicodeString.h"
+#include "GameLogic/GameMode.h"
 #include "GameNetwork/NetworkDefs.h"
 
 // Platform compatibility //////////////////////////////////////////////////////////////////////////
@@ -118,6 +119,8 @@ public:
 	AsciiString mapLabel;							// pretty name of this level set in the editor
 	SaveDate date;										// date of file save
 	AsciiString campaignSide;					// which campaign side we're playing
+	// GeneralsX @feature Captain97r 12/12/2026 Read the saved clock without changing the current world.
+	Int simulationRate = 0;
 	Int missionNumber;								// mission number in campaign
 	UnicodeString description;				// user description for save game file
 	SaveFileType saveFileType;				// type of save file we're dealing with
@@ -152,6 +155,15 @@ enum SaveCode CPP_11(: Int)
 	SC_ERROR,
 };
 
+struct SaveResult
+{
+	explicit SaveResult( SaveCode code ) : saveCode(code) { }
+	SaveResult( SaveCode code, const AsciiString &file ) : saveCode(code), filename(file) { }
+
+	SaveCode saveCode;
+	AsciiString filename;	///< the file that was written, empty when no filename could be found
+};
+
 enum SnapshotType CPP_11(: Int) {
 	SNAPSHOT_SAVELOAD,
 	SNAPSHOT_DEEPCRC_LOGICONLY,
@@ -176,12 +188,17 @@ public:
 	virtual void update() override { }
 
 	// save game methods
-	SaveCode saveGame( AsciiString filename,
+	SaveResult saveGame( AsciiString filename,
 										 UnicodeString desc,
 										 SaveFileType saveType,
-										 SnapshotType which = SNAPSHOT_SAVELOAD  );  ///< save a game
-	SaveCode missionSave();																	 ///< do a in between mission save
-	SaveCode loadGame( AvailableGameInfo gameInfo );							 ///< load a save file
+										 SnapshotType which = SNAPSHOT_SAVELOAD );  ///< save a game
+	SaveResult missionSave();																 ///< do a in between mission save
+	// GeneralsX @bugfix Captain97r 12/12/2026 Only an in-game load can inherit a live speed adjustment.
+	SaveCode loadGame( AvailableGameInfo gameInfo, Bool fromActiveGame = FALSE );
+	// GeneralsX @feature Captain97r 12/12/2026 Carry the current clock across mission transitions and restarts.
+	void queueOfflineSimulationRate(Int rate) { m_pendingOfflineRate = rate; }
+	Int takeNewGameSimulationRate(GameMode mode);
+	void loadQueuedSaveGame();																 ///< load the save file requested on startup
 	SaveGameInfo *getSaveGameInfo() { return &m_gameInfo; }
 
 	// snapshot interaction
@@ -201,6 +218,7 @@ public:
 
 	AsciiString getSaveDirectory() const;
 	AsciiString getFilePathInSaveDirectory(const AsciiString& leaf) const;
+	AsciiString getSaveGamePathForRead(const AsciiString& filenameOrPath) const;
 	Bool isInSaveDirectory(const AsciiString& path) const;
 
 	AsciiString realMapPathToPortableMapPath(const AsciiString& in) const;
@@ -218,7 +236,8 @@ protected:
 private:
 
 	AsciiString findNextSaveFilename( UnicodeString desc );			///< find next acceptable filename for a new save game
-	void iterateSaveFiles( IterateSaveFileCallback callback, void *userData );	///< iterate save files on disk
+	// GeneralsX @feature Captain97r 12/12/2026 Keep identically named save slots in separate directories distinct.
+	void iterateSaveFiles(const AsciiString &saveDirPath, IterateSaveFileCallback callback, void *userData);	///< iterate save files on disk
 
 	void xferSaveData( Xfer *xfer, SnapshotType which );				///< save/load the file data
 
@@ -246,6 +265,7 @@ private:
 
 	AvailableGameInfo *m_availableGames;		///< list of available games we can save over or load from
 
+	Int m_pendingOfflineRate = 0;
 	Bool m_isInLoadGame; // Brutal hack to allow bone pos validation while loading games
 };
 

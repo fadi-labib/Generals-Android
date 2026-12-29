@@ -43,6 +43,8 @@
 #include "Common/PerfTimer.h"
 #include "Common/RandomValue.h"
 #include "Common/ThingTemplate.h"
+#include "Common/Player.h"
+#include "Common/PlayerList.h"
 #include "Common/GameLOD.h"
 #include "Common/Xfer.h"
 #include "GameClient/Drawable.h"
@@ -54,10 +56,12 @@
 #include "GameLogic/FPUControl.h"
 #include "GameLogic/Module/AIUpdate.h"
 #include "GameLogic/Module/PhysicsUpdate.h"
+#include "W3DDevice/GameClient/BaseHeightMap.h"
 #include "W3DDevice/GameClient/Module/W3DModelDraw.h"
 #include "W3DDevice/GameClient/W3DAssetManager.h"
 #include "W3DDevice/GameClient/W3DDisplay.h"
 #include "W3DDevice/GameClient/W3DScene.h"
+#include "W3DDevice/GameClient/W3DDynamicLight.h"
 #include "W3DDevice/GameClient/W3DShadow.h"
 #include "W3DDevice/GameClient/W3DTerrainTracks.h"
 #include "W3DDevice/GameClient/WorldHeightMap.h"
@@ -99,7 +103,7 @@ LogClass::LogClass(const char *fname)
 {
 	char buffer[ _MAX_PATH ];
 	GetModuleFileName( nullptr, buffer, sizeof( buffer ) );
-	if (char *pEnd = strrchr(buffer, '\\'))
+	if (char *pEnd = getLastPathSeparator(buffer))
 	{
 		*pEnd = 0;
 	}
@@ -152,7 +156,7 @@ void LogClass::log(const char *fmt, ...)
 void LogClass::dumpMatrix3D(const Matrix3D *m, AsciiString name, AsciiString fname, Int line)
 {
 	fname.toLower();
-	fname = fname.reverseFind('\\') + 1;
+	fname = getFileName(fname.str());
 	const Real *matrix = (const Real *)m;
 	log("dumpMatrix3D() %s:%d %s",
 		fname.str(), line, name.str());
@@ -166,7 +170,7 @@ void LogClass::dumpReal(Real r, AsciiString name, AsciiString fname, Int line)
 	if (!m_fp || !isValidTimeToCalcLogicStuff())
 		return;
 	fname.toLower();
-	fname = fname.reverseFind('\\') + 1;
+	fname = getFileName(fname.str());
 	log("dumpReal() %s:%d %s %8.8X (%f)",
 		fname.str(), line, name.str(), AS_INT(r), r);
 }
@@ -181,11 +185,11 @@ LogClass BonePosLog("bonePositions.txt");
 
 #else // DEBUG_CRC
 
-#define BONEPOS_LOG(x) {}
-#define BONEPOS_DUMPMATRIX3D(x) {}
-#define BONEPOS_DUMPMATRIX3DNAMED(x, y) {}
-#define BONEPOS_DUMPREAL(x) {}
-#define BONEPOS_DUMPREALNAMED(x, y) {}
+#define BONEPOS_LOG(x)
+#define BONEPOS_DUMPMATRIX3D(x)
+#define BONEPOS_DUMPMATRIX3DNAMED(x, y)
+#define BONEPOS_DUMPREAL(x)
+#define BONEPOS_DUMPREALNAMED(x, y)
 
 #endif // DEBUG_CRC
 
@@ -266,7 +270,7 @@ inline Bool isCommonMaintainFrameFlagSet(Int a, Int b)
 // Note: these values are saved in save files, so you MUST NOT REMOVE OR CHANGE
 // existing values!
 //
-static const char *TerrainDecalTextureName[TERRAIN_DECAL_MAX]=
+static const char *TerrainDecalTextureName[]=
 {
 #ifdef ALLOW_DEMORALIZE
 	"DM_RING",//demoralized
@@ -289,6 +293,7 @@ static const char *TerrainDecalTextureName[TERRAIN_DECAL_MAX]=
 #endif
 	"" //dummy entry for TERRAIN_DECAL_SHADOW_TEXTURE
 };
+static_assert(ARRAY_SIZE(TerrainDecalTextureName) == TERRAIN_DECAL_MAX, "Incorrect array size");
 
 const UnsignedInt NO_NEXT_DURATION = 0xffffffff;
 
@@ -1034,10 +1039,10 @@ W3DModelDrawModuleData::W3DModelDrawModuleData() :
 	const Real SETTLE_RATE = 0.065f;
 
 	m_projectileBoneFeedbackEnabledSlots = 0;
-	m_initialRecoil = INITIAL_RECOIL_RATE;
+	m_initialRecoil.setFixedValue(INITIAL_RECOIL_RATE);
 	m_maxRecoil = MAX_SHIFT;
 	m_recoilDamping = RECOIL_DAMPING;
-	m_recoilSettle = SETTLE_RATE;
+	m_recoilSettle.setFixedValue(SETTLE_RATE);
 
 
   m_receivesDynamicLights = TRUE;
@@ -1233,7 +1238,6 @@ enum AnimParseType CPP_11(: Int)
 //-------------------------------------------------------------------------------------------------
 static void parseAnimation(INI* ini, void *instance, void * /*store*/, const void* userData)
 {
-	// GeneralsX @bugfix BenderAI 13/02/2026 Use uintptr_t for pointer cast (fighter19 64-bit pattern)
 	AnimParseType animType = (AnimParseType)(uintptr_t)userData;
 
 	AsciiString animName = ini->getNextAsciiString();
@@ -1448,7 +1452,6 @@ void W3DModelDrawModuleData::parseConditionState(INI* ini, void *instance, void 
 
 	ModelConditionInfo info;
 	W3DModelDrawModuleData* self = (W3DModelDrawModuleData*)instance;
-	// GeneralsX @bugfix BenderAI 13/02/2026 Use uintptr_t for pointer cast (fighter19 64-bit pattern)
 	ParseCondStateType cst = (ParseCondStateType)(uintptr_t)userData;
 	switch (cst)
 	{
@@ -1697,19 +1700,6 @@ void W3DModelDrawModuleData::parseConditionState(INI* ini, void *instance, void 
 }
 
 //-------------------------------------------------------------------------------------------------
-static Int countOnBits(UnsignedInt val)
-{
-	Int count = 0;
-	for (Int i = 0; i < 32; ++i)
-	{
-		if (val & 1)
-			++count;
-		val >>= 1;
-	}
-	return count;
-}
-
-//-------------------------------------------------------------------------------------------------
 const ModelConditionInfo* W3DModelDrawModuleData::findBestInfo(const ModelConditionFlags& c) const
 {
 	ModelConditionFlags bits = c;
@@ -1727,13 +1717,17 @@ W3DModelDraw::W3DModelDraw(Thing *thing, const ModuleData* moduleData) : DrawMod
 	int i;
 	m_animationMode = RenderObjClass::ANIM_MODE_LOOP;
 	m_hideHeadlights = true;
+	m_hasHeadlights = false;
+	m_headlightDynamicLight = nullptr;
 	m_pauseAnimation = false;
 	m_curState = nullptr;
 	m_hexColor = 0;
 	m_renderObject = nullptr;
 	m_shadow = nullptr;
 	m_shadowEnabled = TRUE;
+	m_hasModelShadow = FALSE;
 	m_terrainDecal = nullptr;
+	m_airGroundIndicator = nullptr;
 	m_trackRenderObject = nullptr;
 	m_whichAnimInCurState = -1;
 	m_nextState = nullptr;
@@ -1838,6 +1832,9 @@ void W3DModelDraw::setHidden(Bool hidden)
 	if (m_terrainDecal)
 		m_terrainDecal->enableShadowRender(!hidden);
 
+	if (m_airGroundIndicator)
+		m_airGroundIndicator->enableShadowRender(!hidden);
+
 	if (m_trackRenderObject && hidden)
 	{	const Coord3D* pos = getDrawable()->getPosition();
 		m_trackRenderObject->addCapEdgeToTrack(pos->x,pos->y);
@@ -1849,30 +1846,190 @@ void W3DModelDraw::setHidden(Bool hidden)
 /**Free all data used by this model's shadow.  This is used to dynamically enable/disable shadows by the options screen*/
 void W3DModelDraw::releaseShadows()	///< frees all shadow resources used by this module - used by Options screen.
 {
+	unregisterModelShadow();
 	if (m_shadow)
 		m_shadow->release();
 	m_shadow = nullptr;
+	if (m_airGroundIndicator)
+		m_airGroundIndicator->release();
+	m_airGroundIndicator = nullptr;
+}
+
+// GeneralsX @feature Olcay Seygan / Ilyas Akin 08/10/2026 Skinned mesh shadow promotion and projectile decal shadows
+/** Does this model contain any skinned (bone-deformed) geometry? Infantry and other animated
+characters do; vehicles and structures are built from rigid sub-meshes. Only LOD 0 is checked - that
+is the LOD the shadow system fetches its live meshes from. */
+static Bool hasSkinnedGeometry(RenderObjClass *robj)
+{
+	if (robj == nullptr || robj->Class_ID() != RenderObjClass::CLASSID_HLOD)
+		return FALSE;
+
+	HLodClass *hlod = (HLodClass *)robj;
+
+	for (Int i = 0; i < hlod->Get_Lod_Model_Count(0); i++)
+	{
+		RenderObjClass *lodModel = hlod->Peek_Lod_Model(0, i);
+
+		if (lodModel && lodModel->Class_ID() == RenderObjClass::CLASSID_MESH &&
+				((MeshClass *)lodModel)->Peek_Model()->Get_Flag(MeshGeometryClass::SKIN))
+			return TRUE;
+	}
+
+	return FALSE;
+}
+
+/** Infantry ship with a flat blob decal because the old shadow system refused to build a volume out
+of a skinned mesh. It can now, so give them a real cast shadow that follows the pose. Returns TRUE
+when the type was changed, so the caller can fall back if no volume geometry could be built. */
+static Bool promoteSkinShadowToVolume(RenderObjClass *robj, Shadow::ShadowTypeInfo *shadowInfo)
+{
+	if (shadowInfo->m_type != SHADOW_DECAL ||
+			!TheGlobalData || !TheGlobalData->m_useShadowVolumes || !TheGlobalData->isUseShadowVolumesForSkins() ||
+			!hasSkinnedGeometry(robj))
+		return FALSE;
+
+	shadowInfo->m_type = SHADOW_VOLUME;
+	// m_sizeX is the decal's width for a decal but the sun's elevation angle for a volume -
+	// feeding the decal size through would clamp the shadow to a nonsense length.
+	shadowInfo->m_sizeX = 0.0f;
+	shadowInfo->m_sizeY = 0.0f;
+	return TRUE;
+}
+
+/** Fill in the shadow this template asks for. A template that asks for nothing still gets one if it
+is a projectile: a missile or a bomb with no shadow slides over the ground with nothing tying it to
+the terrain. There can be dozens in the air at once, so it is always the cheap projected blob and
+never a volume; a zero decal size makes addShadow take the size from the model's own bounding box.
+Returns FALSE when this drawable gets no shadow at all. */
+// GeneralsX @feature Olcay Seygan / Ilyas Akin 08/10/2026 Object-tree model shadow casting via W3DTreeBuffer
+/** Maps place trees in two ways: the map's own terrain data puts thousands of them into the tree
+	buffer, batched together and drawn in one go.  A map designer who wanted one tree somewhere by
+	itself dropped an object there instead: a palm in the desert, an oak in a town, a shrub in a yard.
+	Those are full game objects, and Golden Oasis has 278 palms placed that way.  The code that lays a
+	tree's triangles on the ground has nothing of theirs to lay, and all they ever had was the round
+	decal their template asks for.  The tree buffer takes their meshes over instead.
+
+	The test is the template's own words: shrubbery, fixed in place, asking for a decal. */
+static Bool wantsModelShadow(const ThingTemplate *tmplate)
+{
+	return tmplate->getShadowType() == SHADOW_DECAL &&
+			TheGlobalData &&
+			TheGlobalData->isShadowsForProps() &&
+			(TheGlobalData->m_useShadowDecals || TheGlobalData->m_useShadowVolumes) &&
+			tmplate->isKindOf(KINDOF_SHRUBBERY) &&
+			tmplate->isKindOf(KINDOF_IMMOBILE);
+}
+
+/** Hand this model's shadow to the tree buffer, and say whether it took it. */
+Bool W3DModelDraw::registerModelShadow(void)
+{
+	unregisterModelShadow();
+
+	Drawable *draw = getDrawable();
+	if (draw == nullptr || m_renderObject == nullptr || TheTerrainRenderObject == nullptr)
+		return FALSE;
+
+	const ThingTemplate *tmplate = draw->getTemplate();
+	if (tmplate == nullptr || !wantsModelShadow(tmplate))
+		return FALSE;
+
+	m_hasModelShadow = TheTerrainRenderObject->addModelShadow(draw->getID(), m_renderObject);
+	return m_hasModelShadow;
+}
+
+/** Take it back: the model is changing, or the drawable is going away. */
+void W3DModelDraw::unregisterModelShadow(void)
+{
+	if (!m_hasModelShadow)
+		return;
+	m_hasModelShadow = FALSE;
+	Drawable *draw = getDrawable();
+	if (draw && TheTerrainRenderObject)
+		TheTerrainRenderObject->removeModelShadow(draw->getID());
+}
+
+/** Fill in the shadow this template asks for. A template that asks for nothing still gets one if it
+is a projectile: a missile or a bomb with no shadow slides over the ground with nothing tying it to
+the terrain. There can be dozens in the air at once, so it is always the cheap projected blob and
+never a volume; a zero decal size makes addShadow take the size from the model's own bounding box.
+Props with no shadows (fences, rubbish, shrubbery) get volume shadows (or decal fallback).
+Returns FALSE when this drawable gets no shadow at all. */
+static Bool fillShadowInfoFromTemplate(const ThingTemplate *tmplate, Shadow::ShadowTypeInfo *shadowInfo, Bool allowPropVolume = TRUE)
+{
+	if (tmplate->getShadowType() == SHADOW_NONE)
+	{
+		const Bool prop = TheGlobalData && TheGlobalData->m_shadowsForProps && tmplate->isKindOf(KINDOF_IMMOBILE) &&
+							!tmplate->isKindOf(KINDOF_PROJECTILE);
+
+		if (prop && allowPropVolume && TheGlobalData->m_useShadowVolumes)
+		{
+			shadowInfo->m_ShadowName[0] = 0;
+			shadowInfo->allowUpdates = FALSE;
+			shadowInfo->allowWorldAlign = TRUE;
+			shadowInfo->m_type = SHADOW_VOLUME;
+			shadowInfo->m_sizeX = 0.0f;
+			shadowInfo->m_sizeY = 0.0f;
+			shadowInfo->m_offsetX = 0.0f;
+			shadowInfo->m_offsetY = 0.0f;
+			return TRUE;
+		}
+
+		if (!prop && (!TheGlobalData || !TheGlobalData->isShadowsForProjectiles() || !tmplate->isKindOf(KINDOF_PROJECTILE)))
+			return FALSE;
+
+		// Most of these name no texture of their own, so ask for the round blob a sphere gets
+		strlcpy(shadowInfo->m_ShadowName, tmplate->getShadowTextureName().isEmpty() ? "shadow" : tmplate->getShadowTextureName().str(), ARRAY_SIZE(shadowInfo->m_ShadowName));
+		shadowInfo->allowUpdates = FALSE;
+		shadowInfo->allowWorldAlign = TRUE;
+		shadowInfo->m_type = SHADOW_DECAL;
+		shadowInfo->m_sizeX = 0.0f;
+		shadowInfo->m_sizeY = 0.0f;
+		shadowInfo->m_offsetX = 0.0f;
+		shadowInfo->m_offsetY = 0.0f;
+		return TRUE;
+	}
+
+	strlcpy(shadowInfo->m_ShadowName, tmplate->getShadowTextureName().str(), ARRAY_SIZE(shadowInfo->m_ShadowName));
+	DEBUG_ASSERTCRASH(shadowInfo->m_ShadowName[0] != '\0', ("this should be validated in ThingTemplate now"));
+	shadowInfo->allowUpdates = FALSE;
+	shadowInfo->allowWorldAlign = TRUE;
+	shadowInfo->m_type = (ShadowType)tmplate->getShadowType();
+	shadowInfo->m_sizeX = tmplate->getShadowSizeX();
+	shadowInfo->m_sizeY = tmplate->getShadowSizeY();
+	shadowInfo->m_offsetX = tmplate->getShadowOffsetX();
+	shadowInfo->m_offsetY = tmplate->getShadowOffsetY();
+	return TRUE;
 }
 
 /** Create shadow resources if not already present. This is used to dynamically enable/disable shadows by the options screen*/
 void W3DModelDraw::allocateShadows()
 {
-	const ThingTemplate *tmplate=getDrawable()->getTemplate();
+	Drawable *draw = getDrawable();
+	const ThingTemplate *tmplate = draw ? draw->getTemplate() : nullptr;
+	if (!tmplate)
+		return;
 
-	//Check if we don't already have a shadow but need one for this type of model.
-	if (m_shadow == nullptr && m_renderObject && TheW3DShadowManager && tmplate->getShadowType() != SHADOW_NONE)
+	// Check if we don't already have a shadow but need one for this type of model.
+	// A tree the buffer casts for us wants no decal of its own under it.
+	Shadow::ShadowTypeInfo shadowInfo;
+	if (!registerModelShadow() &&
+			m_shadow == nullptr && m_renderObject && TheW3DShadowManager && fillShadowInfoFromTemplate(tmplate, &shadowInfo))
 	{
-		Shadow::ShadowTypeInfo shadowInfo;
-		strlcpy(shadowInfo.m_ShadowName, tmplate->getShadowTextureName().str(), ARRAY_SIZE(shadowInfo.m_ShadowName));
-		DEBUG_ASSERTCRASH(shadowInfo.m_ShadowName[0] != '\0', ("this should be validated in ThingTemplate now"));
-		shadowInfo.allowUpdates			= FALSE;		//shadow image will never update
-		shadowInfo.allowWorldAlign	= TRUE;	//shadow image will wrap around world objects
-		shadowInfo.m_type						= (ShadowType)tmplate->getShadowType();
-		shadowInfo.m_sizeX					= tmplate->getShadowSizeX();
-		shadowInfo.m_sizeY					= tmplate->getShadowSizeY();
-		shadowInfo.m_offsetX				= tmplate->getShadowOffsetX();
-		shadowInfo.m_offsetY				= tmplate->getShadowOffsetY();
-  		m_shadow = TheW3DShadowManager->addShadow(m_renderObject, &shadowInfo);
+		// a projectile's decal is ours rather than the template's - never trade it for a volume
+		Bool promotedToVolume = tmplate->getShadowType() != SHADOW_NONE &&
+								promoteSkinShadowToVolume(m_renderObject, &shadowInfo);
+		// a prop we handed a volume the template never asked for falls back the same way
+		if (tmplate->getShadowType() == SHADOW_NONE && shadowInfo.m_type == SHADOW_VOLUME)
+			promotedToVolume = TRUE;
+
+		m_shadow = TheW3DShadowManager->addShadow(m_renderObject, &shadowInfo, draw);
+
+		if (m_shadow == nullptr && promotedToVolume)
+		{	// no usable shadow geometry in this model - fall back to the decal the template asked for
+			fillShadowInfoFromTemplate(tmplate, &shadowInfo, FALSE);
+			m_shadow = TheW3DShadowManager->addShadow(m_renderObject, &shadowInfo, draw);
+		}
+
 		if (m_shadow)
 		{	m_shadow->enableShadowInvisible(m_fullyObscuredByShroud);
 			if (m_renderObject->Is_Hidden() || !m_shadowEnabled)
@@ -1951,6 +2108,8 @@ void W3DModelDraw::setFullyObscuredByShroud(Bool fullyObscured)
 			m_shadow->enableShadowInvisible(m_fullyObscuredByShroud);
 		if (m_terrainDecal)
 			m_terrainDecal->enableShadowInvisible(m_fullyObscuredByShroud);
+		if (m_airGroundIndicator)
+			m_airGroundIndicator->enableShadowInvisible(m_fullyObscuredByShroud);
 
 		doStartOrStopParticleSys();
 	}
@@ -2114,6 +2273,9 @@ void W3DModelDraw::doDrawModule(const Matrix3D* transformMtx)
 
   handleClientRecoil();
 
+  updateHeadlightDynamicLight();
+  updateAirGroundIndicator();
+
 }
 
 //-------------------------------------------------------------------------------------------------
@@ -2131,10 +2293,10 @@ const ModelConditionInfo* W3DModelDraw::findTransitionForSig(TransitionSig sig) 
 //-------------------------------------------------------------------------------------------------
 Real W3DModelDraw::getCurrentAnimFraction() const
 {
-	if (m_curState != nullptr
-			&& isAnyMaintainFrameFlagSet(m_curState->m_flags)
-			&& m_renderObject != nullptr
-			&& m_renderObject->Class_ID() == RenderObjClass::CLASSID_HLOD)
+	if (m_curState != nullptr &&
+			isAnyMaintainFrameFlagSet(m_curState->m_flags) &&
+			m_renderObject != nullptr &&
+			m_renderObject->Class_ID() == RenderObjClass::CLASSID_HLOD)
 	{
 		float framenum, dummy;
 		int mode, numFrames;
@@ -2497,11 +2659,12 @@ void W3DModelDraw::handleClientTurretPositioning()
 */
 void W3DModelDraw::handleClientRecoil()
 {
-	const W3DModelDrawModuleData* d = getW3DModelDrawModuleData();
-	if (!(m_curState->m_validStuff & ModelConditionInfo::BARRELS_VALID))
+	if (!m_curState || !(m_curState->m_validStuff & ModelConditionInfo::BARRELS_VALID))
 	{
 		return;
 	}
+
+	const W3DModelDrawModuleData* d = getW3DModelDrawModuleData();
 
 	// do recoil, if any
 	for (int wslot = 0; wslot < WEAPONSLOT_COUNT; ++wslot)
@@ -2511,6 +2674,12 @@ void W3DModelDraw::handleClientRecoil()
 
 		const ModelConditionInfo::WeaponBarrelInfoVec& barrels = m_curState->m_weaponBarrelInfoVec[wslot];
 		WeaponRecoilInfoVec& recoils = m_weaponRecoilInfoVec[wslot];
+		// GeneralsX @bugfix Moortu 02/11/2026 Synchronize recoil list if barrels were validated late (#379)
+		if (recoils.size() < barrels.size())
+		{
+			WeaponRecoilInfo tmp;
+			recoils.resize(barrels.size(), tmp);
+		}
 		Int count = barrels.size();
 		Int recoilCount = recoils.size();
 		DEBUG_ASSERTCRASH(count == recoilCount, ("Barrel count != recoil count!"));
@@ -2520,7 +2689,6 @@ void W3DModelDraw::handleClientRecoil()
 			if (barrels[i].m_muzzleFlashBone != 0)
 			{
 				Bool hidden = recoils[i].m_state != WeaponRecoilInfo::RECOIL_START;
-				//DEBUG_LOG(("adjust muzzleflash %08lx for Draw %08lx state %s to %d at frame %d",subObjToHide,this,m_curState->m_description.str(),hidden?1:0,TheGameLogic->getFrame()));
 				barrels[i].setMuzzleFlashHidden(m_renderObject, hidden);
 			}
 
@@ -2621,7 +2789,7 @@ void W3DModelDraw::recalcBonesForClientParticleSystems()
 							tmp.Scale(getDrawable()->getScale());
 							m_renderObject->Set_Transform(tmp);					// set to identity transform
 
-							const Matrix3D boneTransform = m_renderObject->Get_Bone_Transform(boneIndex);
+							const Matrix3D& boneTransform = m_renderObject->Get_Bone_Transform(boneIndex);
 							Vector3 vpos = boneTransform.Get_Translation();
 							rotation = boneTransform.Get_Z_Rotation();
 
@@ -2692,7 +2860,7 @@ Bool W3DModelDraw::updateBonesForClientParticleSystems()
 			Int boneIndex = (*it).boneIndex;
 			if ( (sys != nullptr) && (boneIndex != 0)  )
 			{
-    		const Matrix3D boneTransform = m_renderObject->Get_Bone_Transform(boneIndex);// just a little worried about state changes
+    		const Matrix3D& boneTransform = m_renderObject->Get_Bone_Transform(boneIndex);// just a little worried about state changes
 
         Vector3 vpos = boneTransform.Get_Translation();
 
@@ -2784,6 +2952,7 @@ void W3DModelDraw::nukeCurrentRender(Matrix3D* xform)
 	m_pauseAnimation = false;
 
 	// changing geometry, so we need to remove shadow if present
+	unregisterModelShadow();
 	if (m_shadow)
 		m_shadow->release();
 	m_shadow = nullptr;
@@ -2791,6 +2960,16 @@ void W3DModelDraw::nukeCurrentRender(Matrix3D* xform)
 	if(m_terrainDecal)
 		m_terrainDecal->release();
 	m_terrainDecal = nullptr;
+
+	if (m_airGroundIndicator)
+		m_airGroundIndicator->release();
+	m_airGroundIndicator = nullptr;
+
+	if (m_headlightDynamicLight)
+	{
+		m_headlightDynamicLight->setEnabled(false);
+		m_headlightDynamicLight = nullptr;
+	}
 
 	// remove existing render object from the scene
 	if (m_renderObject)
@@ -2841,8 +3020,10 @@ void W3DModelDraw::hideGarrisonFlags(Bool hide)
 
 //-------------------------------------------------------------------------------------------------
 /** Hides all subobjects which are headlights.  Used to disable lights on models during the day.*/
+// GeneralsX @feature fbraz3 08/10/2026 Vehicle headlight dynamic light support
 void W3DModelDraw::hideAllHeadlights(Bool hide)
 {
+	m_hasHeadlights = false;
 	if (m_renderObject)
 	{
 		for (Int subObj = 0; subObj < m_renderObject->Get_Num_Sub_Objects(); subObj++)
@@ -2851,9 +3032,281 @@ void W3DModelDraw::hideAllHeadlights(Bool hide)
 			if (strstr(test->Get_Name(),"HEADLIGHT"))
 			{
 				test->Set_Hidden(hide);
+				m_hasHeadlights = true;
 			}
 			test->Release_Ref();
 		}
+	}
+	if (hide && m_headlightDynamicLight)
+	{
+		m_headlightDynamicLight->setEnabled(false);
+		m_headlightDynamicLight = nullptr;
+	}
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Where this model's headlights shine from and which way, out of its visible HEADLIGHT beam meshes:
+ * the beam starts at the mesh's pivot and runs along whichever of its own axes reaches furthest
+ * from it, +Y on 84 of the 95 beams in W3DZH.big and +X on the Avenger and the train. The origin
+ * is the middle of the mesh across that axis, so a mesh holding both lamps puts one light between
+ * them. Several meshes are averaged into one light. FALSE when no beam is showing. */
+Bool W3DModelDraw::headlightBeam(Vector3& origin, Vector3& direction, Real& reach) const
+{
+	origin.Set(0.0f, 0.0f, 0.0f);
+	direction.Set(0.0f, 0.0f, 0.0f);
+	reach = 0.0f;
+	if (m_renderObject == nullptr)
+		return false;
+
+	Int beams = 0;
+	for (Int subObj = 0; subObj < m_renderObject->Get_Num_Sub_Objects(); subObj++)
+	{
+		RenderObjClass* test = m_renderObject->Get_Sub_Object(subObj);
+		if (!test->Is_Hidden() && strstr(test->Get_Name(), "HEADLIGHT"))
+		{
+			AABoxClass box;
+			test->Get_Obj_Space_Bounding_Box(box);
+			const Vector3 lo = box.Center - box.Extent;
+			const Vector3 hi = box.Center + box.Extent;
+			Int axis = 0;
+			Real length = 0.0f;
+			Real sign = 1.0f;
+			for (Int a = 0; a < 3; ++a)
+			{
+				if (hi[a] > length) { length = hi[a]; axis = a; sign = 1.0f; }
+				if (-lo[a] > length) { length = -lo[a]; axis = a; sign = -1.0f; }
+			}
+			// a lamp lens a unit long lights nothing
+			if (length > 5.0f)
+			{
+				Vector3 start = box.Center;
+				start[axis] = (sign > 0.0f) ? lo[axis] : hi[axis];
+				Vector3 local(0.0f, 0.0f, 0.0f);
+				local[axis] = sign;
+				const Matrix3D& tm = test->Get_Transform();
+				Vector3 worldStart, worldWay;
+				Matrix3D::Transform_Vector(tm, start, &worldStart);
+				Matrix3D::Rotate_Vector(tm, local, &worldWay);
+				origin += worldStart;
+				direction += worldWay;
+				if (length > reach)
+					reach = length;
+				++beams;
+			}
+		}
+		test->Release_Ref();
+	}
+	if (beams == 0 || direction.Length2() < 1e-6f)
+		return false;
+
+	origin /= (Real)beams;
+	direction.Normalize();
+	return true;
+}
+
+//-------------------------------------------------------------------------------------------------
+void W3DModelDraw::updateHeadlightDynamicLight()
+{
+	if (m_hideHeadlights || !m_hasHeadlights || getDrawable() == nullptr || m_renderObject == nullptr ||
+		(TheGlobalData && !TheGlobalData->isVehicleHeadlights()))
+	{
+		if (m_headlightDynamicLight)
+		{
+			m_headlightDynamicLight->setEnabled(false);
+			m_headlightDynamicLight = nullptr;
+		}
+		return;
+	}
+
+	if (getDrawable()->isDrawableEffectivelyHidden() || m_fullyObscuredByShroud)
+	{
+		if (m_headlightDynamicLight)
+		{
+			m_headlightDynamicLight->setEnabled(false);
+			m_headlightDynamicLight = nullptr;
+		}
+		return;
+	}
+
+	Vector3 origin, direction;
+	Real reach = 0.0f;
+	if (!headlightBeam(origin, direction, reach))
+	{
+		if (m_headlightDynamicLight)
+		{
+			m_headlightDynamicLight->setEnabled(false);
+			m_headlightDynamicLight = nullptr;
+		}
+		return;
+	}
+
+	direction.Z = 0.0f;
+	if (direction.Length2() < 1e-4f)
+	{
+		if (m_headlightDynamicLight)
+		{
+			m_headlightDynamicLight->setEnabled(false);
+			m_headlightDynamicLight = nullptr;
+		}
+		return;
+	}
+	direction.Normalize();
+	direction.Z = -0.2f; // tilt down 11 degrees towards ground
+	direction.Normalize();
+
+	Real clampedReach = WWMath::Clamp(reach * 2.5f, 60.0f, 180.0f);
+	Vector3 lightPos = origin + direction * (clampedReach * 0.45f);
+	lightPos.Z += 6.0f;
+
+	if (m_headlightDynamicLight == nullptr && W3DDisplay::m_3DScene != nullptr)
+	{
+		m_headlightDynamicLight = W3DDisplay::m_3DScene->getADynamicLight();
+	}
+
+	if (m_headlightDynamicLight)
+	{
+		m_headlightDynamicLight->setEnabled(true);
+		m_headlightDynamicLight->Set_Ambient(Vector3(0.35f, 0.33f, 0.28f));
+		m_headlightDynamicLight->Set_Diffuse(Vector3(0.95f, 0.90f, 0.75f));
+		m_headlightDynamicLight->Set_Far_Attenuation_Range(clampedReach * 0.2f, clampedReach);
+		m_headlightDynamicLight->Set_Position(lightPos);
+		m_headlightDynamicLight->Set_Flag(LightClass::FAR_ATTENUATION, true);
+	}
+}
+
+//-------------------------------------------------------------------------------------------------
+// GeneralsX @feature felipebraz 17/10/2026 Unified sizing calculation for tactical ground indicator and picking
+Real W3DModelDraw::calculateAirGroundIndicatorSize(const ThingTemplate *tmplate)
+{
+	Real size = tmplate ? tmplate->getShadowSizeX() : 0.0f;
+	if (size <= 0.0f && tmplate)
+	{
+		size = tmplate->getShadowSizeY();
+	}
+	if (size <= 0.0f)
+	{
+		size = DEFAULT_AIR_GROUND_INDICATOR_SIZE;
+	}
+	// GeneralsX @tweak felipebraz 16/10/2026 Reduce indicator size by 20% for cleaner visual footprint
+	size *= 0.80f;
+	if (size < 20.0f)
+	{
+		size = 20.0f;
+	}
+	return size;
+}
+
+//-------------------------------------------------------------------------------------------------
+// GeneralsX @feature Mr. Meeseeks 16/10/2026 Tactical ground indicator for airborne units (C&C3 style ground ring)
+void W3DModelDraw::updateAirGroundIndicator()
+{
+	Drawable *draw = getDrawable();
+	if (draw == nullptr || m_renderObject == nullptr || !draw->isKindOf(KINDOF_AIRCRAFT) ||
+		(TheGlobalData && !TheGlobalData->isAirUnitGroundIndicator()))
+	{
+		if (m_airGroundIndicator)
+		{
+			m_airGroundIndicator->release();
+			m_airGroundIndicator = nullptr;
+		}
+		return;
+	}
+
+	// Tactical ground indicator is exclusive to the local human player's airborne units
+	const Object *obj = draw->getObject();
+	if (obj && obj->isEffectivelyDead())
+	{
+		if (m_airGroundIndicator)
+		{
+			m_airGroundIndicator->release();
+			m_airGroundIndicator = nullptr;
+		}
+		return;
+	}
+
+	// GeneralsX @feature felipebraz 16/10/2026 Restrict tactical ground indicator to aircraft controlled by the local player
+	if (ThePlayerList && ThePlayerList->getLocalPlayer())
+	{
+		if (obj == nullptr || obj->getControllingPlayer() != ThePlayerList->getLocalPlayer())
+		{
+			if (m_airGroundIndicator)
+			{
+				m_airGroundIndicator->release();
+				m_airGroundIndicator = nullptr;
+			}
+			return;
+		}
+	}
+
+	// GeneralsX @tweak felipebraz 16/10/2026 Restrict indicator to controllable combat/utility aircraft,
+	// excluding automated support planes (e.g. supply cargo planes, carpet bombers, airstrikes)
+	if (!draw->isSelectable() || !draw->isKindOf(KINDOF_SELECTABLE) || draw->isKindOf(KINDOF_IGNORED_IN_GUI))
+	{
+		if (m_airGroundIndicator)
+		{
+			m_airGroundIndicator->release();
+			m_airGroundIndicator = nullptr;
+		}
+		return;
+	}
+
+	// GeneralsX @bugfix Mr. Meeseeks 08/11/2026 Allow ground indicator for friendly stealthed aircraft; only suppress if fully invisible or hidden
+	if (draw->getStealthLook() == STEALTHLOOK_INVISIBLE || draw->isDrawableEffectivelyHidden() || m_fullyObscuredByShroud || m_renderObject->Is_Hidden())
+	{
+		if (m_airGroundIndicator)
+			m_airGroundIndicator->enableShadowRender(FALSE);
+		return;
+	}
+
+	Real heightAboveGround = draw->getHeightAboveTerrain();
+	if (!WWMath::Is_Valid_Float(heightAboveGround) || heightAboveGround < MIN_AIR_GROUND_INDICATOR_HEIGHT)
+	{
+		if (m_airGroundIndicator)
+			m_airGroundIndicator->enableShadowRender(FALSE);
+		return;
+	}
+
+	if (m_airGroundIndicator == nullptr && TheProjectedShadowManager != nullptr)
+	{
+		Shadow::ShadowTypeInfo indicatorInfo;
+		indicatorInfo.allowUpdates = FALSE;
+		indicatorInfo.allowWorldAlign = TRUE;
+		indicatorInfo.m_type = SHADOW_ALPHA_DECAL;
+		strlcpy(indicatorInfo.m_ShadowName, "extargeteralpha", ARRAY_SIZE(indicatorInfo.m_ShadowName));
+
+		Real size = calculateAirGroundIndicatorSize(draw->getTemplate());
+
+		indicatorInfo.m_sizeX = size;
+		indicatorInfo.m_sizeY = size;
+		indicatorInfo.m_offsetX = 0.0f;
+		indicatorInfo.m_offsetY = 0.0f;
+
+		m_airGroundIndicator = TheProjectedShadowManager->addDecal(m_renderObject, &indicatorInfo);
+	}
+
+	if (m_airGroundIndicator)
+	{
+		m_airGroundIndicator->enableShadowRender(TRUE);
+		m_airGroundIndicator->enableShadowInvisible(m_fullyObscuredByShroud);
+
+		Real rawLift = (heightAboveGround - MIN_AIR_GROUND_INDICATOR_HEIGHT) / BLEND_AIR_GROUND_INDICATOR_HEIGHT;
+		Real liftFactor = WWMath::Is_Valid_Float(rawLift) ? WWMath::Clamp(rawLift, 0.0f, 1.0f) : 0.0f;
+
+		Bool isSelected = draw->isSelected();
+		Real baseOpacity = isSelected ? 180.0f : 75.0f; // ~70% when selected, ~30% subtle in normal flight
+		Real rawOpacity = baseOpacity * liftFactor;
+		Int opacity = WWMath::Is_Valid_Float(rawOpacity) ? (Int)WWMath::Clamp(rawOpacity, 0.0f, 255.0f) : 0;
+
+		Color playerColor = 0x00FFFFFF;
+		if (obj)
+		{
+			Color c = obj->getIndicatorColor();
+			if ((c & 0x00FFFFFF) != 0)
+				playerColor = c;
+		}
+
+		m_airGroundIndicator->setColor(playerColor);
+		m_airGroundIndicator->setOpacity(opacity);
 	}
 }
 
@@ -3059,21 +3512,27 @@ void W3DModelDraw::setModelState(const ModelConditionInfo* newState)
 		}
 
 		// set up shadows
-		if (m_renderObject && TheW3DShadowManager && tmplate->getShadowType() != SHADOW_NONE)
+		Shadow::ShadowTypeInfo shadowInfo;
+		// a tree the buffer casts for us wants no decal of its own under it
+		if (!registerModelShadow() &&
+				m_renderObject && TheW3DShadowManager && fillShadowInfoFromTemplate(tmplate, &shadowInfo))
 		{
-			Shadow::ShadowTypeInfo shadowInfo;
-			strlcpy(shadowInfo.m_ShadowName, tmplate->getShadowTextureName().str(), ARRAY_SIZE(shadowInfo.m_ShadowName));
-			DEBUG_ASSERTCRASH(shadowInfo.m_ShadowName[0] != '\0', ("this should be validated in ThingTemplate now"));
-			shadowInfo.allowUpdates			= FALSE;		//shadow image will never update
-			shadowInfo.allowWorldAlign	= TRUE;	//shadow image will wrap around world objects
-			shadowInfo.m_type						= (ShadowType)tmplate->getShadowType();
-			shadowInfo.m_sizeX					= tmplate->getShadowSizeX();
-			shadowInfo.m_sizeY					= tmplate->getShadowSizeY();
-			shadowInfo.m_offsetX				= tmplate->getShadowOffsetX();
-			shadowInfo.m_offsetY				= tmplate->getShadowOffsetY();
+			// a projectile's decal is ours rather than the template's - never trade it for a volume
+			Bool promotedToVolume = tmplate->getShadowType() != SHADOW_NONE &&
+									promoteSkinShadowToVolume(m_renderObject, &shadowInfo);
+			// a prop we handed a volume the template never asked for falls back the same way
+			if (tmplate->getShadowType() == SHADOW_NONE && shadowInfo.m_type == SHADOW_VOLUME)
+				promotedToVolume = TRUE;
 
 			DEBUG_ASSERTCRASH(m_shadow == nullptr, ("m_shadow is not null"));
 			m_shadow = TheW3DShadowManager->addShadow(m_renderObject, &shadowInfo, draw);
+
+			if (m_shadow == nullptr && promotedToVolume)
+			{	// no usable shadow geometry in this model - fall back to the decal the template asked for
+				fillShadowInfoFromTemplate(tmplate, &shadowInfo, FALSE);
+				m_shadow = TheW3DShadowManager->addShadow(m_renderObject, &shadowInfo, draw);
+			}
+
 			if (m_shadow)
 			{	m_shadow->enableShadowInvisible(m_fullyObscuredByShroud);
 				m_shadow->enableShadowRender(m_shadowEnabled);
@@ -3514,7 +3973,7 @@ Bool W3DModelDraw::clientOnly_getRenderObjBoundBox(OBBoxClass * boundbox) const
 	AABoxClass aabox;
 	m_renderObject->Get_Obj_Space_Bounding_Box(aabox);
 
-	Matrix3D tm = m_renderObject->Get_Transform();
+	const Matrix3D& tm = m_renderObject->Get_Transform();
 
 	// build an OBB for this AAB,transform
 	OBBoxClass box0(aabox.Center,aabox.Extent);
@@ -3705,7 +4164,8 @@ Bool W3DModelDraw::handleWeaponFireFX(WeaponSlotType wslot, Int specificBarrelTo
 
 	Bool handled = false;
 
-	if (specificBarrelToUse < 0 || specificBarrelToUse > wbvec.size())
+	// GeneralsX @bugfix Moortu 02/11/2026 Reject barrel indices equal to the barrel count (#379)
+	if (specificBarrelToUse < 0 || specificBarrelToUse >= (Int)wbvec.size())
 		specificBarrelToUse = 0;
 
 	const ModelConditionInfo::WeaponBarrelInfo& info = wbvec[specificBarrelToUse];
@@ -3718,7 +4178,7 @@ Bool W3DModelDraw::handleWeaponFireFX(WeaponSlotType wslot, Int specificBarrelTo
 			if( ! m_renderObject->Is_Hidden() || (logicObject == nullptr) )
 			{
 				// I can ask the drawable's bone position if I am not hidden (if I have no object I have no choice)
-				Matrix3D mtx = m_renderObject->Get_Bone_Transform(info.m_fxBone);
+				const Matrix3D& mtx = m_renderObject->Get_Bone_Transform(info.m_fxBone);
 				Coord3D pos;
 				pos.x = mtx.Get_X_Translation();
 				pos.y = mtx.Get_Y_Translation();
@@ -3752,6 +4212,20 @@ Bool W3DModelDraw::handleWeaponFireFX(WeaponSlotType wslot, Int specificBarrelTo
 	if (info.m_recoilBone || info.m_muzzleFlashBone)
 	{
 		//DEBUG_LOG(("START muzzleflash %08lx for Draw %08lx state %s at frame %d",info.m_muzzleFlashBone,this,m_curState->m_description.str(),TheGameLogic->getFrame()));
+		// GeneralsX @bugfix Moortu 02/11/2026 Guard recoil info indexing and resize when barrels validated late (#379)
+		// The recoil list is sized when the model state is set. If that happened before the shared
+		// barrel info of the state was validated (it is only built during a logic update), the list
+		// is still empty here. Size all slots to their barrel list now, instead of indexing past its end.
+		for (int s = 0; s < WEAPONSLOT_COUNT; ++s)
+		{
+			const ModelConditionInfo::WeaponBarrelInfoVec& bvec = m_curState->m_weaponBarrelInfoVec[s];
+			WeaponRecoilInfoVec& rvec = m_weaponRecoilInfoVec[s];
+			if (rvec.size() < bvec.size())
+			{
+				WeaponRecoilInfo tmp;
+				rvec.resize(bvec.size(), tmp);
+			}
+		}
 		WeaponRecoilInfo& recoil = m_weaponRecoilInfoVec[wslot][specificBarrelToUse];
 		recoil.m_state = WeaponRecoilInfo::RECOIL_START;
 		recoil.m_recoilRate = getW3DModelDrawModuleData()->m_initialRecoil;
@@ -4144,10 +4618,10 @@ void W3DModelDraw::xfer( Xfer *xfer )
 		{
 				// srj sez: don't save info for transition states, since we can't really
 				// restore them effectively.
-			if ( m_renderObject
-					&& m_renderObject->Class_ID() == RenderObjClass::CLASSID_HLOD
-					&& m_curState
-					&& m_curState->m_transitionSig == NO_TRANSITION )
+			if ( m_renderObject &&
+					m_renderObject->Class_ID() == RenderObjClass::CLASSID_HLOD &&
+					m_curState &&
+					m_curState->m_transitionSig == NO_TRANSITION )
 			{
 
 				// cast to HLod

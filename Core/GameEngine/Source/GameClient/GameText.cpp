@@ -170,6 +170,10 @@ class GameTextManager : public GameTextInterface
 		StringInfo			*m_fallbackStringInfo;
 		StringLookUp		*m_fallbackStringLUT;
 		Int						m_fallbackTextCount;
+		// GeneralsX @bugfix UnicodeApocalypse 10/09/2026 Overlay strings shipped by the official retail patch (Data\Patch.str) that the base CSF never got updated with.
+		StringInfo			*m_patchStringInfo;
+		StringLookUp		*m_patchStringLUT;
+		Int						m_patchTextCount;
 		Bool						m_initialized;
 #if defined(RTS_DEBUG)
 		Bool						m_jabberWockie;
@@ -196,13 +200,19 @@ class GameTextManager : public GameTextInterface
 		Bool						getStringCount( const Char *filename, Int& textCount );
 		Bool						getCSFInfo ( const Char *filename, Int& textCount, LanguageID& language, FileInstance instance = 0 );
 		Bool						parseCSF(  const Char *filename, StringInfo *stringInfo, Int textCount, Int& maxLabelLen, FileInstance instance = 0 );
-		Bool						parseStringFile( const char *filename );
+		Bool						parseStringFile( const char *filename, StringInfo *outStringInfo = nullptr, Int *outTextCount = nullptr );
 		Bool						parseMapStringFile( const char *filename );
 		Bool						readLine( char *buffer, Int max, File *file );
 		Char						readChar( File *file );
 };
 
 static int __cdecl			compareLUT ( const void *,  const void*);
+
+// GeneralsX @bugfix UnicodeApocalypse 10/09/2026 Builds a sorted StringLookUp[] over a StringInfo[].
+static StringLookUp*		buildSortedLUT( StringInfo *info, Int count );
+
+// GeneralsX @bugfix UnicodeApocalypse 10/09/2026 True if a sorted StringLookUp[] has an exact-match label.
+static Bool						lutContainsLabel( StringLookUp *lut, Int count, const AsciiString &label );
 //----------------------------------------------------------------------------
 //         Private Data
 //----------------------------------------------------------------------------
@@ -253,6 +263,9 @@ GameTextManager::GameTextManager()
 	m_fallbackStringInfo(nullptr),
 	m_fallbackStringLUT(nullptr),
 	m_fallbackTextCount(0),
+	m_patchStringInfo(nullptr),
+	m_patchStringLUT(nullptr),
+	m_patchTextCount(0),
 	m_initialized(FALSE),
 	m_noStringList(nullptr),
 #if defined(RTS_DEBUG)
@@ -396,7 +409,7 @@ void GameTextManager::init()
 				if ( parseCSF(csfFile.str(), m_fallbackStringInfo, fallbackCount, fallbackMaxLabelLen, 1) )
 				{
 					m_fallbackTextCount = fallbackCount;
-					m_maxLabelLen = max(m_maxLabelLen, fallbackMaxLabelLen);
+					m_maxLabelLen = std::max(m_maxLabelLen, fallbackMaxLabelLen);
 
 					m_fallbackStringLUT = NEW StringLookUp[m_fallbackTextCount];
 
@@ -433,6 +446,42 @@ void GameTextManager::init()
 		m_language = originalLanguage;
 	}
 
+	// GeneralsX @bugfix UnicodeApocalypse 10/09/2026 Merge data/patch.str, the retail patch's plain-text
+	// string overlay (e.g. Custom Missions, v1.05) that never got folded into generals.csf. Missing on
+	// unpatched installs, and expected to be absent then.
+	{
+		const Char *PATCH_STR_FILE = "data/patch.str";
+
+		// GeneralsX @bugfix UnicodeApocalypse 10/09/2026 getStringCount() pads by 500; actualPatchCount below is the real check.
+		Int patchCount = 0;
+		if ( getStringCount( PATCH_STR_FILE, patchCount ) )
+		{
+			m_patchStringInfo = NEW StringInfo[patchCount];
+
+			if ( m_patchStringInfo != nullptr )
+			{
+				Int actualPatchCount = 0;
+				if ( parseStringFile( PATCH_STR_FILE, m_patchStringInfo, &actualPatchCount ) && actualPatchCount > 0 )
+				{
+					m_patchTextCount = actualPatchCount;
+					m_patchStringLUT = buildSortedLUT( m_patchStringInfo, m_patchTextCount );
+
+					if ( m_patchStringLUT == nullptr )
+					{
+						delete [] m_patchStringInfo;
+						m_patchStringInfo = nullptr;
+						m_patchTextCount = 0;
+					}
+				}
+				else
+				{
+					delete [] m_patchStringInfo;
+					m_patchStringInfo = nullptr;
+				}
+			}
+		}
+	}
+
 }
 
 //============================================================================
@@ -454,8 +503,15 @@ void GameTextManager::deinit()
 	delete [] m_fallbackStringLUT;
 	m_fallbackStringLUT = nullptr;
 
+	delete [] m_patchStringInfo;
+	m_patchStringInfo = nullptr;
+
+	delete [] m_patchStringLUT;
+	m_patchStringLUT = nullptr;
+
 	m_textCount = 0;
 	m_fallbackTextCount = 0;
+	m_patchTextCount = 0;
 
 	NoString *noString = m_noStringList;
 
@@ -706,7 +762,7 @@ void GameTextManager::reverseWord ( Char *file, Char *lp )
 {
 	Int first = TRUE;
 	Char f, l;
-	Int ok = TRUE	;
+	Bool ok = TRUE;
 
 	while ( ok )
 	{
@@ -872,7 +928,7 @@ void GameTextManager::translateCopy( WideChar *outbuf, Char *inbuf )
 
 Bool GameTextManager::getStringCount( const char *filename, Int& textCount )
 {
-	Int ok = TRUE;
+	Bool ok = TRUE;
 
 	textCount = 0;
 
@@ -917,7 +973,7 @@ Bool GameTextManager::getStringCount( const char *filename, Int& textCount )
 Bool GameTextManager::getCSFInfo ( const Char *filename, Int& textCount, LanguageID& language, FileInstance instance )
 {
 	CSFHeader header;
-	Int ok = FALSE;
+	Bool ok = FALSE;
 	File *file = TheFileSystem->openFile(filename, File::READ | File::BINARY, File::BUFFERSIZE, instance);
 	DEBUG_LOG(("Looking in %s for compiled string file", filename));
 
@@ -1129,10 +1185,13 @@ quit:
 // GameTextManager::parseStringFile
 //============================================================================
 
-Bool GameTextManager::parseStringFile( const char *filename )
+Bool GameTextManager::parseStringFile( const char *filename, StringInfo *outStringInfo, Int *outTextCount )
 {
+	// GeneralsX @bugfix UnicodeApocalypse 10/09/2026 Allow parsing into a caller-supplied array (e.g. the Data\Patch.str overlay) instead of always writing to m_stringInfo.
+	StringInfo *dest = outStringInfo ? outStringInfo : m_stringInfo;
+
 	Int listCount = 0;
-	Int ok = TRUE;
+	Bool ok = TRUE;
 
 	File *file = TheFileSystem->openFile(filename, File::READ | File::TEXT);
 
@@ -1158,13 +1217,13 @@ Bool GameTextManager::parseStringFile( const char *filename )
 
 		for ( Int i = 0; i < listCount; i++ )
 		{
-			if ( stricmp ( m_stringInfo[i].label.str(), m_buffer ) == 0)
+			if ( stricmp ( dest[i].label.str(), m_buffer ) == 0)
 			{
 				DEBUG_CRASH ( ("String label '%s' multiply defined!", m_buffer ));
 			}
 		}
 
-		m_stringInfo[listCount].label = m_buffer;
+		dest[listCount].label = m_buffer;
 		len = strlen ( m_buffer );
 
 
@@ -1196,7 +1255,7 @@ Bool GameTextManager::parseStringFile( const char *filename )
 				if ( readString )
 				{
 					// only one string per label allows
-						DEBUG_CRASH ( ("String label '%s' has more than one string defined!", m_stringInfo[listCount].label.str()));
+						DEBUG_CRASH ( ("String label '%s' has more than one string defined!", dest[listCount].label.str()));
 				}
 				else
 				{
@@ -1204,8 +1263,8 @@ Bool GameTextManager::parseStringFile( const char *filename )
 					translateCopy( m_tbuffer, m_buffer2 );
 					stripSpaces ( m_tbuffer );
 
-					m_stringInfo[listCount].text = m_tbuffer ;
-					m_stringInfo[listCount].speech = m_buffer3;
+					dest[listCount].text = m_tbuffer ;
+					dest[listCount].speech = m_buffer3;
 					readString = TRUE;
 				}
 			}
@@ -1219,6 +1278,11 @@ Bool GameTextManager::parseStringFile( const char *filename )
 	}
 
 quit:
+
+	if ( outTextCount )
+	{
+		*outTextCount = listCount;
+	}
 
 	file->close();
 	file = nullptr;
@@ -1262,7 +1326,7 @@ void GameTextManager::initMapStringFile( const AsciiString& filename )
 Bool GameTextManager::parseMapStringFile( const char *filename )
 {
 	Int listCount = 0;
-	Int ok = TRUE;
+	Bool ok = TRUE;
 
 	File *file;
 
@@ -1383,7 +1447,21 @@ UnicodeString GameTextManager::fetch( const Char *label, Bool *exists )
 	key.info = nullptr;
 	key.label = &lb;
 
-	lookUp = (StringLookUp *) bsearch( &key, (void*) m_stringLUT, m_textCount, sizeof(StringLookUp), compareLUT );
+	// GeneralsX @bugfix UnicodeApocalypse 10/09/2026 Data\Patch.str is an override patch: it must win over the base
+	// CSF for any key it redefines, not just fill in keys the CSF is missing. Check it before the base table.
+	if ( m_patchStringLUT && m_patchTextCount )
+	{
+		lookUp = (StringLookUp *) bsearch( &key, (void*) m_patchStringLUT, m_patchTextCount, sizeof(StringLookUp), compareLUT );
+	}
+	else
+	{
+		lookUp = nullptr;
+	}
+
+	if ( lookUp == nullptr )
+	{
+		lookUp = (StringLookUp *) bsearch( &key, (void*) m_stringLUT, m_textCount, sizeof(StringLookUp), compareLUT );
+	}
 
 	if ( lookUp == nullptr && m_mapStringLUT && m_mapTextCount )
 	{
@@ -1398,14 +1476,288 @@ UnicodeString GameTextManager::fetch( const Char *label, Bool *exists )
 
 	if( lookUp == nullptr )
 	{
+		// GeneralsX @feature fbraz3 14/10/2026 Fallback strings for GeneralsX GUI
+		if ( stricmp(label, "GUI:GeneralsXOptions") == 0 ||
+		     stricmp(label, "GUI:GeneralsX") == 0 ||
+		     stricmp(label, "GeneralsX Options") == 0 )
+		{
+			if ( exists )
+				*exists = TRUE;
+			static UnicodeString s_gxOptions(L"GENERALSX");
+			return s_gxOptions;
+		}
+
+		if ( stricmp(label, "GUI:GeneralsXTitle") == 0 ||
+		     stricmp(label, "GeneralsX Title") == 0 )
+		{
+			if ( exists )
+				*exists = TRUE;
+			static UnicodeString s_gxTitle(L"GENERALSX OPTIONS");
+			return s_gxTitle;
+		}
+
+		if ( stricmp(label, "GUI:SagePatchOptions") == 0 )
+		{
+			if ( exists )
+				*exists = TRUE;
+			static UnicodeString s_spTitle(L"CAMERA & VISION OPTIONS");
+			return s_spTitle;
+		}
+
+		if ( stricmp(label, "GUI:DrawDistance") == 0 )
+		{
+			if ( exists )
+				*exists = TRUE;
+			static UnicodeString s_drawDist(L"TERRAIN DRAW DISTANCE");
+			return s_drawDist;
+		}
+
+		if ( stricmp(label, "GUI:MaxCameraHeight") == 0 )
+		{
+			if ( exists )
+				*exists = TRUE;
+			static UnicodeString s_zoomOut(L"MAXIMUM CAMERA HEIGHT (ZOOM OUT)");
+			return s_zoomOut;
+		}
+
+		if ( stricmp(label, "GUI:EnhancedGraphics") == 0 )
+		{
+			if ( exists )
+				*exists = TRUE;
+			static UnicodeString s_gfxTitle(L"LIGHTING & GRAPHICS OPTIONS");
+			return s_gfxTitle;
+		}
+
+		if ( stricmp(label, "GUI:AdvancedShadows") == 0 )
+		{
+			if ( exists )
+				*exists = TRUE;
+			static UnicodeString s_advShadows(L"Advanced Shadows (Skins, Projectiles, Props, Bridges)");
+			return s_advShadows;
+		}
+
+		if ( stricmp(label, "GUI:AdvancedLighting") == 0 )
+		{
+			if ( exists )
+				*exists = TRUE;
+			static UnicodeString s_advLighting(L"Dynamic Lighting (Explosions, Vehicle Headlights)");
+			return s_advLighting;
+		}
+
+		if ( stricmp(label, "GUI:EnablePostProcessing") == 0 )
+		{
+			if ( exists )
+				*exists = TRUE;
+			static UnicodeString s_postProc(L"Post-Processing (Bloom & HDR Effects)");
+			return s_postProc;
+		}
+
+		if ( stricmp(label, "GUI:ShowFPS") == 0 )
+		{
+			if ( exists )
+				*exists = TRUE;
+			static UnicodeString s_showFps(L"Show FPS & Performance Overlay");
+			return s_showFps;
+		}
+
+		if ( stricmp(label, "GUI:PerformancePreset") == 0 )
+		{
+			if ( exists )
+				*exists = TRUE;
+			static UnicodeString s_perfPreset(L"Low-End Hardware Preset");
+			return s_perfPreset;
+		}
+
+		// GeneralsX @feature fbraz3 20/11/2026 Label for Command+Left-Click-Drag map panning option
+		if ( stricmp(label, "GUI:CommandDragScroll") == 0 )
+		{
+			if ( exists )
+				*exists = TRUE;
+			static UnicodeString s_cmdDragScroll(L"Command + Left-Click Drag to Pan Map (macOS)");
+			return s_cmdDragScroll;
+		}
+
+		// GeneralsX @feature ClaudeCode 22/11/2026 Labels for the ultrawide options in the GeneralsX menu
+		if ( stricmp(label, "GUI:UltrawideHorPlus") == 0 )
+		{
+			if ( exists )
+				*exists = TRUE;
+			static UnicodeString s_ultrawideHorPlus(L"Ultrawide Hor+ Camera");
+			return s_ultrawideHorPlus;
+		}
+
+		if ( stricmp(label, "GUI:UltrawideMaxFOV") == 0 )
+		{
+			if ( exists )
+				*exists = TRUE;
+			static UnicodeString s_ultrawideMaxFOV(L"HOR+ MAX HORIZONTAL FOV");
+			return s_ultrawideMaxFOV;
+		}
+
+		if ( stricmp(label, "GUI:UltrawideUI") == 0 )
+		{
+			if ( exists )
+				*exists = TRUE;
+			static UnicodeString s_ultrawideUI(L"Centered 16:9 Menus and HUD on Ultrawide (Requires Restart)");
+			return s_ultrawideUI;
+		}
+
+		// GeneralsX @feature Mr. Meeseeks 12/06/2026 Tabbed GeneralsX menu & Audio Driver selector labels
+		if ( stricmp(label, "GUI:GeneralsXTabCamera") == 0 )
+		{
+			if ( exists )
+				*exists = TRUE;
+			static UnicodeString s_tabCamera(L"CAMERA");
+			return s_tabCamera;
+		}
+
+		if ( stricmp(label, "GUI:GeneralsXTabGraphics") == 0 )
+		{
+			if ( exists )
+				*exists = TRUE;
+			static UnicodeString s_tabGraphics(L"GRAPHICS");
+			return s_tabGraphics;
+		}
+
+		if ( stricmp(label, "GUI:GeneralsXTabAudio") == 0 )
+		{
+			if ( exists )
+				*exists = TRUE;
+			static UnicodeString s_tabAudio(L"AUDIO");
+			return s_tabAudio;
+		}
+
+		if ( stricmp(label, "GUI:GeneralsXTabControls") == 0 )
+		{
+			if ( exists )
+				*exists = TRUE;
+			static UnicodeString s_tabControls(L"CONTROLS");
+			return s_tabControls;
+		}
+
+		if ( stricmp(label, "GUI:AudioDriverOptions") == 0 )
+		{
+			if ( exists )
+				*exists = TRUE;
+			static UnicodeString s_audioDriverOptions(L"AUDIO BACKEND OPTIONS");
+			return s_audioDriverOptions;
+		}
+
+		if ( stricmp(label, "GUI:AudioDriverLabel") == 0 )
+		{
+			if ( exists )
+				*exists = TRUE;
+			static UnicodeString s_audioDriverLabel(L"AUDIO DRIVER");
+			return s_audioDriverLabel;
+		}
+
+		if ( stricmp(label, "GUI:AudioDriverActive") == 0 )
+		{
+			if ( exists )
+				*exists = TRUE;
+			static UnicodeString s_audioDriverActive(L"Active Driver");
+			return s_audioDriverActive;
+		}
+
+		if ( stricmp(label, "GUI:AudioDriverRestartNote") == 0 )
+		{
+			if ( exists )
+				*exists = TRUE;
+			static UnicodeString s_audioDriverNote(L"Changing the audio driver requires restarting the game.");
+			return s_audioDriverNote;
+		}
+
+		if ( stricmp(label, "GUI:GraphicsDriverLabel") == 0 )
+		{
+			if ( exists )
+				*exists = TRUE;
+			static UnicodeString s_graphicsDriverLabel(L"GRAPHICS DRIVER");
+			return s_graphicsDriverLabel;
+		}
+
+		if ( stricmp(label, "GUI:GraphicsDriverActive") == 0 )
+		{
+			if ( exists )
+				*exists = TRUE;
+			static UnicodeString s_graphicsDriverActive(L"Active Driver");
+			return s_graphicsDriverActive;
+		}
+
+		if ( stricmp(label, "GUI:GraphicsDriverRestartNote") == 0 )
+		{
+			if ( exists )
+				*exists = TRUE;
+			static UnicodeString s_graphicsDriverNote(L"Changing the graphics driver requires restarting the game.");
+			return s_graphicsDriverNote;
+		}
+
+		if ( stricmp(label, "GUI:ControlsOptions") == 0 )
+		{
+			if ( exists )
+				*exists = TRUE;
+			static UnicodeString s_controlsOptions(L"CONTROLS & INPUT OPTIONS");
+			return s_controlsOptions;
+		}
+
+		if ( stricmp(label, "GUI:ControlsNoPlatformOptions") == 0 )
+		{
+			if ( exists )
+				*exists = TRUE;
+			static UnicodeString s_controlsEmpty(L"No platform-specific control options are available on this OS.");
+			return s_controlsEmpty;
+		}
+
+		// GeneralsX @feature Captain97r 12/12/2026 Supply labels for the single-player simulation rate selector.
+		if ( stricmp(label, "GUI:GeneralsXTabGameplay") == 0 )
+		{
+			if ( exists )
+				*exists = TRUE;
+			static UnicodeString s_tabGameplay(L"GAMEPLAY");
+			return s_tabGameplay;
+		}
+
+		if ( stricmp(label, "GUI:SimulationSettings") == 0 )
+		{
+			if ( exists )
+				*exists = TRUE;
+			static UnicodeString s_simulationSettings(L"SIMULATION SETTINGS");
+			return s_simulationSettings;
+		}
+
+		if ( stricmp(label, "GUI:SimulationRate") == 0 )
+		{
+			if ( exists )
+				*exists = TRUE;
+			static UnicodeString s_simulationRate(L"SIMULATION RATE");
+			return s_simulationRate;
+		}
+
+		// GeneralsX @bugfix Captain97r 20/12/2026 Explain why the selected rate could not be saved.
+		if ( stricmp(label, "GUI:ErrorSavingSettings") == 0 )
+		{
+			if ( exists )
+				*exists = TRUE;
+			static UnicodeString s_errorSavingSettings(L"Could not save your settings. Check that the game can write to Options.ini and try again.");
+			return s_errorSavingSettings;
+		}
+
+		if ( stricmp(label, "GUI:SimulationRateNote") == 0 )
+		{
+			if ( exists )
+				*exists = TRUE;
+			static UnicodeString s_simulationRateNote(L"Applies to new single-player games and LAN games you host.");
+			return s_simulationRateNote;
+		}
 
 		// string not found
 		if( exists )
 			*exists = FALSE;
 
 		// See if we already have the missing string
+		AsciiString missingLabel;
+		missingLabel.format("MISSING: '%s'", label);
 		UnicodeString missingString;
-		missingString.format(L"MISSING: '%hs'", label);
+		missingString.translate(missingLabel);
 
 		NoString *noString = m_noStringList;
 
@@ -1520,6 +1872,10 @@ AsciiStringVec& GameTextManager::getStringsWithLabelPrefix(AsciiString label)
 	if (m_stringLUT) {
 		for (int i = 0; i < m_textCount; ++i) {
 			if (strstr(m_stringLUT[i].label->str(), label.str()) == m_stringLUT[i].label->str()) {
+				// GeneralsX @bugfix UnicodeApocalypse 10/09/2026 Skip labels the patch overrides; the patch loop below adds them instead, so each label is returned once.
+				if (lutContainsLabel(m_patchStringLUT, m_patchTextCount, *m_stringLUT[i].label)) {
+					continue;
+				}
 				m_asciiStringVec.push_back(*m_stringLUT[i].label);
 			}
 		}
@@ -1528,6 +1884,14 @@ AsciiStringVec& GameTextManager::getStringsWithLabelPrefix(AsciiString label)
 		for (int i = 0; i < m_mapTextCount; ++i) {
 			if (strstr(m_mapStringLUT[i].label->str(), label.str()) == m_mapStringLUT[i].label->str()) {
 				m_asciiStringVec.push_back(*m_mapStringLUT[i].label);
+			}
+		}
+	}
+	// GeneralsX @bugfix UnicodeApocalypse 10/09/2026 Include patch-only labels so consumers like WorldBuilder can discover them.
+	if (m_patchStringLUT) {
+		for (int i = 0; i < m_patchTextCount; ++i) {
+			if (strstr(m_patchStringLUT[i].label->str(), label.str()) == m_patchStringLUT[i].label->str()) {
+				m_asciiStringVec.push_back(*m_patchStringLUT[i].label);
 			}
 		}
 	}
@@ -1540,7 +1904,7 @@ AsciiStringVec& GameTextManager::getStringsWithLabelPrefix(AsciiString label)
 
 Bool	GameTextManager::readLine( char *buffer, Int max, File *file )
 {
-	Int ok = FALSE;
+	Bool ok = FALSE;
 
 	while ( max && file->read( buffer, 1 ) == 1 )
 	{
@@ -1586,4 +1950,52 @@ static int __cdecl compareLUT ( const void *i1,  const void*i2)
 	StringLookUp *lut2 = (StringLookUp*) i2;
 
 	return stricmp( lut1->label->str(), lut2->label->str());
+}
+
+//============================================================================
+// buildSortedLUT
+//============================================================================
+
+static StringLookUp* buildSortedLUT( StringInfo *info, Int count )
+{
+	if ( count <= 0 )
+	{
+		return nullptr;
+	}
+
+	StringLookUp *lut = NEW StringLookUp[count];
+
+	if ( lut == nullptr )
+	{
+		return nullptr;
+	}
+
+	for ( Int i = 0; i < count; i++ )
+	{
+		lut[i].info = &info[i];
+		lut[i].label = &info[i].label;
+	}
+
+	qsort( lut, count, sizeof(StringLookUp), compareLUT );
+
+	return lut;
+}
+
+//============================================================================
+// lutContainsLabel
+//============================================================================
+
+static Bool lutContainsLabel( StringLookUp *lut, Int count, const AsciiString &label )
+{
+	if ( !lut || count <= 0 )
+	{
+		return FALSE;
+	}
+
+	StringLookUp key;
+	AsciiString lb = label;
+	key.info = nullptr;
+	key.label = &lb;
+
+	return bsearch( &key, (void*) lut, count, sizeof(StringLookUp), compareLUT ) != nullptr;
 }

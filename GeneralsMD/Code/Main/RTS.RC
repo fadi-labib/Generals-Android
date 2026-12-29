@@ -1,3 +1,5 @@
+#include "FileInfo.rc"
+
 //Microsoft Developer Studio generated resource script.
 //
 #include "resource.h"
@@ -7,7 +9,8 @@
 //
 // Generated from the TEXTINCLUDE 2 resource.
 //
-#include "afxres.h"
+// GeneralsX @build fbraz 25/11/2026 Use Windows SDK winres.h instead of MFC afxres.h
+#include <winres.h>
 
 /////////////////////////////////////////////////////////////////////////////
 #undef APSTUDIO_READONLY_SYMBOLS
@@ -34,7 +37,7 @@ END
 
 2 TEXTINCLUDE DISCARDABLE 
 BEGIN
-    "#include ""afxres.h""\r\n"
+    "#include <winres.h>\r\n"
     "\0"
 END
 
@@ -54,7 +57,7 @@ END
 
 // Icon with lowest ID value placed first to ensure application icon
 // remains consistent on all systems.
-IDI_ApplicationIcon     ICON    DISCARDABLE     "GENERALS.ICO"
+IDI_ApplicationIcon     ICON    DISCARDABLE     "Generals.ico"
 #endif    // English (U.S.) resources
 /////////////////////////////////////////////////////////////////////////////
 

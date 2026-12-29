@@ -36,9 +36,6 @@
  * 06/27/02 KM Render to shadow buffer texture support														*
  * 06/27/02 KM Shader system updates																				*
  * 08/05/02 KM Texture class redesign
- *---------------------------------------------------------------------------------------------*
- * Functions:                                                                                  *
- *   DX8Wrapper::_Update_Texture -- Copies a texture from system memory to video memory        *
  * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - */
 
 //#define CREATE_DX8_MULTI_THREADED
@@ -51,32 +48,21 @@
 #endif
 
 #include "dx8wrapper.h"
-#if defined(__APPLE__)
-#include <TargetConditionals.h>
-#endif
-// GeneralsX @build BenderAI 10/02/2026 - Need LoadLibrary/GetProcAddress/FreeLibrary for dynamic loading
-#include "module_compat.h"
-// GeneralsX @build felipebraz 16/02/2026 - Need dlerror() for dlopen() error reporting on Linux
-#ifndef _WIN32
-#include <dlfcn.h>
-#endif
-// GeneralsX @build BenderAI 10/02/2026 - Embedded browser Windows-only (requires COM LPDISPATCH)
-#ifdef _WIN32
-#include "dx8webbrowser.h"
-#endif
+#include "GeneralsX/Diagnostics/PerfStats.h"
+#include "GraphicsDriver/GraphicsDriver.h"
 #include "dx8fvf.h"
 #include "dx8vertexbuffer.h"
 #include "dx8indexbuffer.h"
 #include "dx8renderer.h"
 #include "ww3d.h"
 #include "camera.h"
-#include "wwstring.h"
-#include "matrix4.h"
+#include "WWLib/wwstring.h"
+#include "WWMath/matrix4.h"
 #include "vertmaterial.h"
 #include "rddesc.h"
 #include "lightenvironment.h"
 #include "statistics.h"
-#include "registry.h"
+#include "WWLib/registry.h"
 #include "boxrobj.h"
 #include "pointgr.h"
 #include "render2d.h"
@@ -86,18 +72,20 @@
 #include "assetmgr.h"
 #include "textureloader.h"
 #include "missingtexture.h"
-#include "thread.h"
+#include "WWLib/thread.h"
 #include <d3dx8core.h>
-#include "pot.h"
-#include "wwprofile.h"
-#include "ffactory.h"
+#include "WWDebug/wwprofile.h"
+#include "WWLib/ffactory.h"
 #include "dx8caps.h"
+#include "dx8convert.h"
 #include "formconv.h"
 #include "dx8texman.h"
-#include "bound.h"
 #include "DbgHelpGuard.h"
+#include <Utility/bit_adapter.h>
 
 #include "shdlib.h"
+#include <vector>
+#include <Utility/algorithm_adapter.h>
 
 const int DEFAULT_RESOLUTION_WIDTH = 640;
 const int DEFAULT_RESOLUTION_HEIGHT = 480;
@@ -106,6 +94,58 @@ const int DEFAULT_TEXTURE_BIT_DEPTH = 16;
 const D3DMULTISAMPLE_TYPE DEFAULT_MSAA = D3DMULTISAMPLE_NONE;
 
 static D3DPRESENT_PARAMETERS _PresentParameters;
+
+// GeneralsX @bugfix Copilot 24/08/2026 Fall back through supported MSAA sample counts instead of disabling AA immediately.
+static D3DMULTISAMPLE_TYPE Normalize_MSAA_Mode(D3DMULTISAMPLE_TYPE mode)
+{
+	if (mode >= D3DMULTISAMPLE_8_SAMPLES)
+		return D3DMULTISAMPLE_8_SAMPLES;
+	if (mode >= D3DMULTISAMPLE_4_SAMPLES)
+		return D3DMULTISAMPLE_4_SAMPLES;
+	if (mode >= D3DMULTISAMPLE_2_SAMPLES)
+		return D3DMULTISAMPLE_2_SAMPLES;
+
+	return D3DMULTISAMPLE_NONE;
+}
+
+static D3DMULTISAMPLE_TYPE Get_Lower_MSAA_Mode(D3DMULTISAMPLE_TYPE mode)
+{
+	switch (mode)
+	{
+	case D3DMULTISAMPLE_8_SAMPLES:
+		return D3DMULTISAMPLE_4_SAMPLES;
+	case D3DMULTISAMPLE_4_SAMPLES:
+		return D3DMULTISAMPLE_2_SAMPLES;
+	case D3DMULTISAMPLE_2_SAMPLES:
+	default:
+		return D3DMULTISAMPLE_NONE;
+	}
+}
+
+static bool Is_MSAA_Mode_Supported(
+	IDirect3D8 *direct3D,
+	unsigned adapter,
+	D3DFORMAT backBufferFormat,
+	D3DFORMAT depthStencilFormat,
+	BOOL windowed,
+	D3DMULTISAMPLE_TYPE mode)
+{
+	if (mode == D3DMULTISAMPLE_NONE)
+		return true;
+
+	return SUCCEEDED(direct3D->CheckDeviceMultiSampleType(
+		adapter,
+		D3DDEVTYPE_HAL,
+		backBufferFormat,
+		windowed,
+		mode)) &&
+		SUCCEEDED(direct3D->CheckDeviceMultiSampleType(
+			adapter,
+			D3DDEVTYPE_HAL,
+			depthStencilFormat,
+			windowed,
+			mode));
+}
 
 // --- Pillarbox: render game to offscreen RT, blit centered onto backbuffer ---
 // GeneralsX @feature xxorza 15/04/2026 Unified pillarbox for fullscreen and windowed
@@ -171,6 +211,17 @@ bool DX8Wrapper::Pillarbox_Setup(int gameW, int gameH)
 				bbH = gameH;
 				density = 1.0f;
 			}
+		}
+	} else {
+		// GeneralsX @bugfix macOS HiDPI: the backbuffer size came from the present
+		// parameters (in physical pixels), so the density query above was skipped and
+		// s_pixelDensity would wrongly stay 1.0. Fetch it explicitly so Pillarbox_Get_Rect
+		// can convert the viewport rect back to logical points - SDL delivers mouse
+		// coordinates in points, so without this, clicks land at the wrong position.
+		int pointsW = 0, pointsH = 0;
+		float queriedDensity = 1.0f;
+		if (GetWindowSize(pointsW, pointsH, queriedDensity) && queriedDensity > 0.0f) {
+			density = queriedDensity;
 		}
 	}
 
@@ -309,7 +360,7 @@ static void Resolve_Present_BackBuffer_Size(int gameW, int gameH, bool isWindowe
 	outW = (UINT)gameW;
 	outH = (UINT)gameH;
 
-#ifndef _WIN32
+#if !defined(_WIN32) || defined(SAGE_USE_SDL3)
 	if (!isWindowed) {
 		int windowW = gameW;
 		int windowH = gameH;
@@ -418,12 +469,31 @@ static DynamicVectorClass<StringClass>					_RenderDeviceNameTable;
 static DynamicVectorClass<StringClass>					_RenderDeviceShortNameTable;
 static DynamicVectorClass<RenderDeviceDescClass>	_RenderDeviceDescriptionTable;
 
-
-typedef IDirect3D8* (WINAPI *Direct3DCreate8Type) (UINT SDKVersion);
-Direct3DCreate8Type	Direct3DCreate8Ptr = nullptr;
-HINSTANCE D3D8Lib = nullptr;
-
 DX8_CleanupHook	 *DX8Wrapper::m_pCleanupHook=nullptr;
+static std::vector<DX8_CleanupHook*> s_cleanupHooks;
+
+void DX8Wrapper::AddCleanupHook(DX8_CleanupHook *pCleanupHook)
+{
+	if (!pCleanupHook) return;
+	for (size_t i = 0; i < s_cleanupHooks.size(); ++i) {
+		if (s_cleanupHooks[i] == pCleanupHook) return;
+	}
+	s_cleanupHooks.push_back(pCleanupHook);
+}
+
+void DX8Wrapper::RemoveCleanupHook(DX8_CleanupHook *pCleanupHook)
+{
+	if (m_pCleanupHook == pCleanupHook) {
+		m_pCleanupHook = nullptr;
+	}
+	for (auto it = s_cleanupHooks.begin(); it != s_cleanupHooks.end(); ++it) {
+		if (*it == pCleanupHook) {
+			s_cleanupHooks.erase(it);
+			break;
+		}
+	}
+}
+
 #ifdef EXTENDED_STATS
 DX8_Stats	 DX8Wrapper::stats;
 #endif
@@ -472,34 +542,55 @@ void DX8Wrapper::Pillarbox_Process_Resize()
 **
 ***********************************************************************************/
 
+static const char* Get_DX8_Error_Code_Name(HRESULT res)
+{
+#define CASE_LABEL(x) case x: return #x;
+
+	switch (res)
+	{
+	CASE_LABEL(D3D_OK)
+	CASE_LABEL(D3DERR_WRONGTEXTUREFORMAT)
+	CASE_LABEL(D3DERR_UNSUPPORTEDCOLOROPERATION)
+	CASE_LABEL(D3DERR_UNSUPPORTEDCOLORARG)
+	CASE_LABEL(D3DERR_UNSUPPORTEDALPHAOPERATION)
+	CASE_LABEL(D3DERR_UNSUPPORTEDALPHAARG)
+	CASE_LABEL(D3DERR_TOOMANYOPERATIONS)
+	CASE_LABEL(D3DERR_CONFLICTINGTEXTUREFILTER)
+	CASE_LABEL(D3DERR_UNSUPPORTEDFACTORVALUE)
+	CASE_LABEL(D3DERR_CONFLICTINGRENDERSTATE)
+	CASE_LABEL(D3DERR_UNSUPPORTEDTEXTUREFILTER)
+	CASE_LABEL(D3DERR_CONFLICTINGTEXTUREPALETTE)
+	CASE_LABEL(D3DERR_DRIVERINTERNALERROR)
+	CASE_LABEL(D3DERR_NOTFOUND)
+	CASE_LABEL(D3DERR_MOREDATA)
+	CASE_LABEL(D3DERR_DEVICELOST)
+	CASE_LABEL(D3DERR_DEVICENOTRESET)
+	CASE_LABEL(D3DERR_NOTAVAILABLE)
+	CASE_LABEL(D3DERR_OUTOFVIDEOMEMORY)
+	CASE_LABEL(D3DERR_INVALIDDEVICE)
+	CASE_LABEL(D3DERR_INVALIDCALL)
+	CASE_LABEL(D3DERR_DRIVERINVALIDCALL)
+	CASE_LABEL(E_OUTOFMEMORY)
+	CASE_LABEL(E_INVALIDARG)
+	CASE_LABEL(E_NOTIMPL)
+	CASE_LABEL(E_FAIL)
+	}
+
+#undef CASE_LABEL
+
+	return "Unknown";
+}
+
 void Log_DX8_ErrorCode(unsigned res)
 {
-	char tmp[256]="";
-
-	HRESULT new_res=D3DXGetErrorStringA(
-		res,
-		tmp,
-		sizeof(tmp));
-
-	if (new_res==D3D_OK) {
-		WWDEBUG_SAY((tmp));
-	}
+	WWDEBUG_SAY(("DX8 Error: %s (0x%08X)",Get_DX8_Error_Code_Name(res),res));
 
 	WWASSERT(0);
 }
 
 void Non_Fatal_Log_DX8_ErrorCode(unsigned res,const char * file,int line)
 {
-	char tmp[256]="";
-
-	HRESULT new_res=D3DXGetErrorStringA(
-		res,
-		tmp,
-		sizeof(tmp));
-
-	if (new_res==D3D_OK) {
-		WWDEBUG_SAY(("DX8 Error: %s, File: %s, Line: %d",tmp,file,line));
-	}
+	WWDEBUG_SAY(("DX8 Error: %s (0x%08X), File: %s, Line: %d",Get_DX8_Error_Code_Name(res),res,file,line));
 }
 
 // TheSuperHackers @info helmutbuhler 14/04/2025
@@ -571,63 +662,15 @@ bool DX8Wrapper::Init(void * hwnd, bool lite)
 	Invalidate_Cached_Render_States();
 
 	if (!lite) {
-		// GeneralsX @build BenderAI 10/02/2026 - Platform-specific DLL/SO/DYLIB loading (Phase 5: macOS)
-#ifdef _WIN32
-		D3D8Lib = LoadLibrary("D3D8.DLL");
-#elif defined(__APPLE__)
-		fprintf(stderr, "DEBUG: DX8Wrapper::Init() - Loading libdxvk_d3d8.dylib (Apple)...\n");
-		// iOS confines dlopen to the app bundle; bare names don't resolve there, so
-		// load from the embedded Frameworks directory explicitly. macOS keeps the
-		// bare name (resolved via DYLD_LIBRARY_PATH set by run.sh).
-		#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
-		D3D8Lib = LoadLibrary("@executable_path/Frameworks/libdxvk_d3d8.0.dylib");
-		#else
-		D3D8Lib = LoadLibrary("libdxvk_d3d8.dylib");
-		#endif
-		fprintf(stderr, "DEBUG: DX8Wrapper::Init() - LoadLibrary result: %p\n", (void*)D3D8Lib);
-		if (D3D8Lib == nullptr) {
-			const char* error = dlerror();
-			fprintf(stderr, "ERROR: DX8Wrapper::Init() - dlerror(): %s\n", error ? error : "unknown");
-		}
-#else
-		fprintf(stderr, "DEBUG: DX8Wrapper::Init() - Loading libdxvk_d3d8.so (Linux)...\n");
-		D3D8Lib = LoadLibrary("libdxvk_d3d8.so");
-		fprintf(stderr, "DEBUG: DX8Wrapper::Init() - LoadLibrary result: %p\n", (void*)D3D8Lib);
-		if (D3D8Lib == nullptr) {
-			const char* error = dlerror();
-			fprintf(stderr, "ERROR: DX8Wrapper::Init() - dlerror(): %s\n", error ? error : "unknown");
-		}
-#endif
-
-		if (D3D8Lib == nullptr) {
-			fprintf(stderr, "ERROR: DX8Wrapper::Init() - Failed to load D3D8 library\n");
-			return false;	// Return false at this point if init failed
-		}
-
-		fprintf(stderr, "DEBUG: DX8Wrapper::Init() - Getting Direct3DCreate8 function pointer...\n");
-		Direct3DCreate8Ptr = (Direct3DCreate8Type) GetProcAddress(D3D8Lib, "Direct3DCreate8");
-		if (Direct3DCreate8Ptr == nullptr) {
-			fprintf(stderr, "ERROR: DX8Wrapper::Init() - Failed to get Direct3DCreate8 function\n");
-			return false;
-		}
-
-		/*
-		** Create the D3D interface object
-		*/
 		WWDEBUG_SAY(("Create Direct3D8"));
-		fprintf(stderr, "DEBUG: DX8Wrapper::Init() - About to call Direct3DCreate8(D3D_SDK_VERSION=%d)\n", D3D_SDK_VERSION);
-		fprintf(stderr, "DEBUG: DX8Wrapper::Init() - Window handle: %p\n", hwnd);
-		{
-			// TheSuperHackers @bugfix xezon 13/06/2025 Front load the system dbghelp.dll to prevent
-			// the graphics driver from potentially loading the old game dbghelp.dll and then crashing the game process.
-			DbgHelpGuard dbgHelpGuard;
+		fprintf(stderr, "DEBUG: DX8Wrapper::Init() - Creating Direct3D8 via graphics driver (%s), window=%p\n",
+			GeneralsX::Graphics::getActiveGraphicsDriverName(), hwnd);
 
-			D3DInterface = Direct3DCreate8Ptr(D3D_SDK_VERSION);		// TODO: handle failure cases...
-		}
-		fprintf(stderr, "DEBUG: DX8Wrapper::Init() - Direct3DCreate8 returned: %p\n", (void*)D3DInterface);
+		D3DInterface = GeneralsX::Graphics::createDirect3D8(D3D_SDK_VERSION);
 		if (D3DInterface == nullptr) {
-			fprintf(stderr, "ERROR: DX8Wrapper::Init() - Direct3DCreate8 returned NULL (DXVK failed to create D3D8 interface)\n");
-			return(false);
+			fprintf(stderr, "ERROR: DX8Wrapper::Init() - Graphics driver failed to create Direct3D8 interface\n");
+			Shutdown();
+			return false;
 		}
 		IsInitted = true;
 
@@ -650,29 +693,25 @@ void DX8Wrapper::Shutdown()
 		Release_Device();
 	}
 
+	m_pCleanupHook = nullptr;
+	s_cleanupHooks.clear();
+
 	if (D3DInterface) {
 		D3DInterface->Release();
 		D3DInterface=nullptr;
 
 	}
 
-	if (CurrentCaps)
+	for (size_t i = 0; i < ARRAY_SIZE(Textures); ++i)
 	{
-		int max=CurrentCaps->Get_Max_Textures_Per_Pass();
-		for (int i = 0; i < max; i++)
+		if (Textures[i])
 		{
-			if (Textures[i])
-			{
-				Textures[i]->Release();
-				Textures[i] = nullptr;
-			}
+			Textures[i]->Release();
+			Textures[i] = nullptr;
 		}
 	}
 
-	if (D3D8Lib) {
-		FreeLibrary(D3D8Lib);
-		D3D8Lib = nullptr;
-	}
+	GeneralsX::Graphics::shutdownActiveGraphicsDriver();
 
 	_RenderDeviceNameTable.Clear();		 // note - Delete_All() resizes the vector, causing a reallocation.  Clear is better. jba.
 	_RenderDeviceShortNameTable.Clear();
@@ -708,7 +747,6 @@ void DX8Wrapper::Do_Onetime_Device_Dependent_Inits()
 	Set_Default_Global_Render_States();
 }
 
-inline DWORD F2DW(float f) { return *((unsigned*)&f); }
 void DX8Wrapper::Set_Default_Global_Render_States()
 {
 	DX8_THREAD_ASSERT();
@@ -809,37 +847,32 @@ bool DX8Wrapper::Create_Device()
 	WWASSERT(D3DDevice==nullptr);	// for now, once you've created a device, you're stuck with it!
 
 	D3DCAPS8 caps;
-	if
+	HRESULT hr = D3DInterface->GetDeviceCaps
 	(
-		FAILED
-		(
-			D3DInterface->GetDeviceCaps
-			(
-				CurRenderDevice,
-				WW3D_DEVTYPE,
-				&caps
-			)
-		)
-	)
+		CurRenderDevice,
+		WW3D_DEVTYPE,
+		&caps
+	);
+	if (FAILED(hr))
 	{
+		// GeneralsX @feature fbraz 25/11/2026 Surface device-creation diagnostics in release builds
+		fprintf(stderr, "[GXGFX] Create_Device: GetDeviceCaps failed hr=0x%08lx (dev=%d)\n", (unsigned long)hr, CurRenderDevice);
+		fflush(stderr);
 		return false;
 	}
 
 	::ZeroMemory(&CurrentAdapterIdentifier, sizeof(D3DADAPTER_IDENTIFIER8));
 
-	if
+	hr = D3DInterface->GetAdapterIdentifier
 	(
-		FAILED
-		(
-			D3DInterface->GetAdapterIdentifier
-			(
-				CurRenderDevice,
-				D3DENUM_NO_WHQL_LEVEL,
-				&CurrentAdapterIdentifier
-			)
-			)
-	)
+		CurRenderDevice,
+		D3DENUM_NO_WHQL_LEVEL,
+		&CurrentAdapterIdentifier
+	);
+	if (FAILED(hr))
 	{
+		fprintf(stderr, "[GXGFX] Create_Device: GetAdapterIdentifier failed hr=0x%08lx (dev=%d)\n", (unsigned long)hr, CurRenderDevice);
+		fflush(stderr);
 		return false;
 	}
 
@@ -870,7 +903,7 @@ bool DX8Wrapper::Create_Device()
 	// the graphics driver from potentially loading the old game dbghelp.dll and then crashing the game process.
 	DbgHelpGuard dbgHelpGuard;
 
-	HRESULT hr=D3DInterface->CreateDevice
+	hr = D3DInterface->CreateDevice
 	(
 		CurRenderDevice,
 		WW3D_DEVTYPE,
@@ -882,6 +915,14 @@ bool DX8Wrapper::Create_Device()
 
 	if (FAILED(hr))
 	{
+		fprintf(stderr, "[GXGFX] Create_Device: CreateDevice failed hr=0x%08lx dev=%d %ux%u win=%d bbFmt=%d dsFmt=%d msaa=%d swap=%d behav=0x%lx hwnd=%p\n",
+			(unsigned long)hr, CurRenderDevice,
+			(unsigned)_PresentParameters.BackBufferWidth, (unsigned)_PresentParameters.BackBufferHeight,
+			(int)_PresentParameters.Windowed, (int)_PresentParameters.BackBufferFormat,
+			(int)_PresentParameters.AutoDepthStencilFormat, (int)_PresentParameters.MultiSampleType,
+			(int)_PresentParameters.SwapEffect, (unsigned long)Vertex_Processing_Behavior, (void*)_Hwnd);
+		fflush(stderr);
+
 		// The device selection may fail because the device lied that it supports 32 bit zbuffer with 16 bit
 		// display. This happens at least on Voodoo2.
 
@@ -905,6 +946,13 @@ bool DX8Wrapper::Create_Device()
 
 			if (FAILED(hr))
 			{
+				fprintf(stderr, "[GXGFX] Create_Device: CreateDevice 16-bit fallback failed hr=0x%08lx dev=%d %ux%u win=%d bbFmt=%d dsFmt=%d msaa=%d swap=%d behav=0x%lx hwnd=%p\n",
+					(unsigned long)hr, CurRenderDevice,
+					(unsigned)_PresentParameters.BackBufferWidth, (unsigned)_PresentParameters.BackBufferHeight,
+					(int)_PresentParameters.Windowed, (int)_PresentParameters.BackBufferFormat,
+					(int)_PresentParameters.AutoDepthStencilFormat, (int)_PresentParameters.MultiSampleType,
+					(int)_PresentParameters.SwapEffect, (unsigned long)Vertex_Processing_Behavior, (void*)_Hwnd);
+				fflush(stderr);
 				return false;
 			}
         }
@@ -931,13 +979,34 @@ bool DX8Wrapper::Reset_Device(bool reload_assets)
 		// Release all non-MANAGED stuff
 		WW3D::_Invalidate_Textures();
 
-		for (unsigned i=0;i<MAX_VERTEX_STREAMS;++i)
+		// GeneralsX @bugfix fbraz 26/11/2026 Unbind active D3D8 texture stages, vertex streams, and index buffer before Reset().
+		for (int a = 0; a < MAX_TEXTURE_STAGES; ++a)
 		{
-			Set_Vertex_Buffer (nullptr,i);
+			DX8CALL(SetTexture(a, nullptr));
+			if (Textures[a])
+			{
+				Textures[a]->Release();
+				Textures[a] = nullptr;
+			}
 		}
-		Set_Index_Buffer (nullptr, 0);
+		for (unsigned i = 0; i < MAX_VERTEX_STREAMS; ++i)
+		{
+			DX8CALL(SetStreamSource(i, nullptr, 0));
+			Set_Vertex_Buffer(nullptr, i);
+		}
+		DX8CALL(SetIndices(nullptr, 0));
+		Set_Index_Buffer(nullptr, 0);
+		// GeneralsX @bugfix fbraz3 12/10/2026 Ensure default render targets are restored and custom RTs unbound before reset
+		Set_Render_Target(static_cast<IDirect3DSurface8*>(nullptr));
+
+		// GeneralsX @bugfix fbraz3 12/10/2026 Release pillarbox offscreen surfaces before resetting device
+		Pillarbox_Cleanup();
+
 		if (m_pCleanupHook) {
 			m_pCleanupHook->ReleaseResources();
+		}
+		for (size_t i = 0; i < s_cleanupHooks.size(); ++i) {
+			if (s_cleanupHooks[i]) s_cleanupHooks[i]->ReleaseResources();
 		}
 		DynamicVBAccessClass::_Deinit();
 		DynamicIBAccessClass::_Deinit();
@@ -954,16 +1023,27 @@ bool DX8Wrapper::Reset_Device(bool reload_assets)
 		if (hr != D3DERR_DEVICELOST )
 		{	DX8CALL_HRES(Reset(&_PresentParameters),hr)
 			if (hr != D3D_OK)
+			{
+				fprintf(stderr, "[GXGFX] Reset_Device: Reset failed hr=0x%08X\n", (unsigned)hr);
+				fflush(stderr);
 				return false;	//reset failed.
+			}
 		}
 		else
+		{
+			fprintf(stderr, "[GXGFX] Reset_Device: TestCooperativeLevel=D3DERR_DEVICELOST\n");
+			fflush(stderr);
 			return false;	//device is lost and can't be reset.
+		}
 
 		if (reload_assets)
 		{
 			DX8TextureManagerClass::Recreate_Textures();
 			if (m_pCleanupHook) {
 				m_pCleanupHook->ReAcquireResources();
+			}
+			for (size_t i = 0; i < s_cleanupHooks.size(); ++i) {
+				if (s_cleanupHooks[i]) s_cleanupHooks[i]->ReAcquireResources();
 			}
 		}
 		Invalidate_Cached_Render_States();
@@ -980,10 +1060,18 @@ void DX8Wrapper::Release_Device()
 {
 	Pillarbox_Cleanup();
 
+	if (m_pCleanupHook) {
+		m_pCleanupHook->ReleaseResources();
+	}
+	for (size_t i = 0; i < s_cleanupHooks.size(); ++i) {
+		if (s_cleanupHooks[i]) s_cleanupHooks[i]->ReleaseResources();
+	}
+
 	if (D3DDevice) {
 
 		for (int a=0;a<MAX_TEXTURE_STAGES;++a)
-		{	//release references to any textures that were used in last rendering call
+		{
+			//release references to any textures that were used in last rendering call
 			DX8CALL(SetTexture(a,nullptr));
 		}
 
@@ -1218,7 +1306,7 @@ void DX8Wrapper::Resize_And_Position_Window()
 		// Resize the window to fit this resolution
 		if (!IsWindowed)
 		{
-			#ifdef _WIN32
+			#if defined(_WIN32) && !defined(SAGE_USE_SDL3)
 			::SetWindowPos(_Hwnd, HWND_TOPMOST, 0, 0, width, height, 0);
 
 			DEBUG_LOG(("Window resized to w:%d h:%d", width, height));
@@ -1319,9 +1407,8 @@ bool DX8Wrapper::Set_Render_Device(int dev, int width, int height, int bits, int
 	//I changed this to discard all the time (even when full-screen) since that the most efficient. 07-16-03 MW:
 	_PresentParameters.SwapEffect = D3DSWAPEFFECT_DISCARD;//IsWindowed ? D3DSWAPEFFECT_DISCARD : D3DSWAPEFFECT_FLIP;		// Shouldn't this be D3DSWAPEFFECT_FLIP?
 	_PresentParameters.hDeviceWindow = _Hwnd;
-	#ifndef _WIN32
-	// GeneralsX @bugfix xorza 14/04/2026 Force DXVK to use windowed presentation mode on Linux.
-	// DXVK's SDL3 WSI calls SDL_SetWindowPosition during fullscreen entry which Wayland rejects.
+	#if !defined(_WIN32) || defined(SAGE_USE_SDL3)
+	// GeneralsX @bugfix xorza 14/04/2026 Force DXVK to use windowed presentation mode on SDL3 platforms.
 	// SDL3 native fullscreen is applied separately after device creation (see W3DDisplay::init).
 	_PresentParameters.Windowed = TRUE;
 	#else
@@ -1332,6 +1419,17 @@ bool DX8Wrapper::Set_Render_Device(int dev, int width, int height, int bits, int
 	_PresentParameters.Flags=0;											// We're not going to lock the backbuffer
 
 	_PresentParameters.FullScreen_PresentationInterval = D3DPRESENT_INTERVAL_DEFAULT;
+	// GeneralsX @feature fbraz 25/11/2026 Allow backends to opt into immediate presentation without vsync throttling
+	if (GeneralsX::Graphics::getActiveGraphicsDriverCaps().preferImmediatePresent)
+	{
+		_PresentParameters.FullScreen_PresentationInterval = D3DPRESENT_INTERVAL_IMMEDIATE;
+	}
+	else if (strcmp(GeneralsX::Graphics::getActiveGraphicsDriverName(), "d3d8to9") == 0)
+	{
+		// GeneralsX @bugfix fbraz3 17/12/2026 d3d8to9 requires an explicit non-default interval when Windowed=TRUE to enable VSync.
+		// Native DXVK D3D8 rejects Windowed=TRUE with D3DPRESENT_INTERVAL_ONE and uses dxvk.conf (d3d9.presentInterval = 1) instead.
+		_PresentParameters.FullScreen_PresentationInterval = D3DPRESENT_INTERVAL_ONE;
+	}
 	_PresentParameters.FullScreen_RefreshRateInHz = D3DPRESENT_RATE_DEFAULT;
 
 	/*
@@ -1360,11 +1458,14 @@ bool DX8Wrapper::Set_Render_Device(int dev, int width, int height, int bits, int
 		case D3DFMT_P8: BitDepth=8; break;
 		default:
 			// Unknown backbuffer format probably means the device can't do windowed
+			fprintf(stderr, "[GXGFX] Set_Render_Device: unsupported windowed desktop format=%d (dev=%d)\n", (int)_PresentParameters.BackBufferFormat, CurRenderDevice);
+			fflush(stderr);
 			return false;
 		}
 
 		if (BitDepth==32 && D3DInterface->CheckDeviceType(0,D3DDEVTYPE_HAL,desktop_mode.Format,D3DFMT_A8R8G8B8, TRUE) == D3D_OK)
-		{	//promote 32-bit modes to include destination alpha
+		{
+			//promote 32-bit modes to include destination alpha
 			_PresentParameters.BackBufferFormat = D3DFMT_A8R8G8B8;
 		}
 
@@ -1391,8 +1492,30 @@ bool DX8Wrapper::Set_Render_Device(int dev, int width, int height, int bits, int
 		/*
 		** Try to find a mode that matches the user's desired bit-depth.
 		*/
-		Find_Color_And_Z_Mode(ResolutionWidth,ResolutionHeight,BitDepth,&DisplayFormat,
-			&_PresentParameters.BackBufferFormat,&_PresentParameters.AutoDepthStencilFormat);
+		if (!Find_Color_And_Z_Mode(ResolutionWidth,ResolutionHeight,BitDepth,&DisplayFormat,
+			&_PresentParameters.BackBufferFormat,&_PresentParameters.AutoDepthStencilFormat) ||
+			DisplayFormat == D3DFMT_UNKNOWN)
+		{
+			// GeneralsX @bugfix fbraz3 12/12/2026 Ensure fullscreen DisplayFormat and BackBufferFormat never remain D3DFMT_UNKNOWN on HiDPI/Pillarbox setups where logical game resolution differs from physical display modes.
+			D3DDISPLAYMODE desktop_mode;
+			::ZeroMemory(&desktop_mode, sizeof(D3DDISPLAYMODE));
+			if (SUCCEEDED(D3DInterface->GetAdapterDisplayMode(CurRenderDevice, &desktop_mode)) &&
+				desktop_mode.Format != D3DFMT_UNKNOWN)
+			{
+				DisplayFormat = _PresentParameters.BackBufferFormat = desktop_mode.Format;
+			}
+			else
+			{
+				DisplayFormat = _PresentParameters.BackBufferFormat =
+					(BitDepth == 16) ? D3DFMT_R5G6B5 : D3DFMT_X8R8G8B8;
+			}
+			if (BitDepth == 32 && DisplayFormat == D3DFMT_X8R8G8B8 &&
+				D3DInterface->CheckDeviceType(CurRenderDevice, D3DDEVTYPE_HAL, DisplayFormat, D3DFMT_A8R8G8B8, TRUE) == D3D_OK)
+			{
+				_PresentParameters.BackBufferFormat = D3DFMT_A8R8G8B8;
+			}
+			Find_Z_Mode(DisplayFormat, _PresentParameters.BackBufferFormat, &_PresentParameters.AutoDepthStencilFormat);
+		}
 	}
 
 	/*
@@ -1410,29 +1533,28 @@ bool DX8Wrapper::Set_Render_Device(int dev, int width, int height, int bits, int
 	/*
 	** Check the devices support for the requested MSAA mode then setup the multi sample type
 	*/
+	// GeneralsX @feature fbraz 25/11/2026 Backends without native MSAA render without MSAA
+	if (!GeneralsX::Graphics::getActiveGraphicsDriverCaps().supportsNativeMSAA)
+		MultiSampleAntiAliasing = D3DMULTISAMPLE_NONE;
 	if (MultiSampleAntiAliasing > D3DMULTISAMPLE_NONE) {
+		const D3DMULTISAMPLE_TYPE requestedMode = MultiSampleAntiAliasing;
+		MultiSampleAntiAliasing = Normalize_MSAA_Mode(MultiSampleAntiAliasing);
 
-		HRESULT hrBack = D3DInterface->CheckDeviceMultiSampleType(
+		while (!Is_MSAA_Mode_Supported(
+			D3DInterface,
 			CurRenderDevice,
-			D3DDEVTYPE_HAL,
 			_PresentParameters.BackBufferFormat,
-			IsWindowed,
-			MultiSampleAntiAliasing
-		);
-
-		HRESULT hrDepth = D3DInterface->CheckDeviceMultiSampleType(
-			CurRenderDevice,
-			D3DDEVTYPE_HAL,
 			_PresentParameters.AutoDepthStencilFormat,
 			IsWindowed,
-			MultiSampleAntiAliasing
-		);
+			MultiSampleAntiAliasing))
+		{
+			MultiSampleAntiAliasing = Get_Lower_MSAA_Mode(MultiSampleAntiAliasing);
+		}
 
-		if (FAILED(hrBack) || FAILED(hrDepth)) {
-			// IF we fail then disable MSAA entirely.
-			// External code needs to retrieve the configured MSAA mode after device creation
-			WWDEBUG_SAY(("Requested MSAA Mode Not Supported"));
-			MultiSampleAntiAliasing = D3DMULTISAMPLE_NONE;
+		if (MultiSampleAntiAliasing != requestedMode) {
+			WWDEBUG_SAY(("Requested MSAA mode %u is unsupported; using %u",
+				(unsigned)requestedMode,
+				(unsigned)MultiSampleAntiAliasing));
 		}
 	}
 
@@ -1839,7 +1961,8 @@ bool DX8Wrapper::Find_Color_And_Z_Mode(int resx,int resy,int bitdepth,D3DFORMAT 
 	}
 
 	if (bitdepth==32 && *set_colorbuffer == D3DFMT_X8R8G8B8 && D3DInterface->CheckDeviceType(0,D3DDEVTYPE_HAL,*set_colorbuffer,D3DFMT_A8R8G8B8, TRUE) == D3D_OK)
-	{	//promote 32-bit modes to include destination alpha when supported
+	{
+		//promote 32-bit modes to include destination alpha when supported
 		*set_backbuffer = D3DFMT_A8R8G8B8;
 	}
 
@@ -2010,16 +2133,7 @@ void DX8Wrapper::Begin_Scene()
 {
 	DX8_THREAD_ASSERT();
 
-#if ENABLE_EMBEDDED_BROWSER
-	DX8WebBrowser::Update();
-#endif
-
 	DX8CALL(BeginScene());
-
-	// GeneralsX @build BenderAI 10/02/2026 - Embedded browser Windows-only
-#ifdef _WIN32
-	DX8WebBrowser::Update();
-#endif
 }
 
 void DX8Wrapper::End_Scene(bool flip_frames)
@@ -2034,20 +2148,17 @@ void DX8Wrapper::End_Scene(bool flip_frames)
 	}
 	DX8CALL(EndScene());
 
-	// GeneralsX @build BenderAI 10/02/2026 - Embedded browser Windows-only
-#ifdef _WIN32
-	DX8WebBrowser::Render(0);
-#endif
-
 	if (flip_frames) {
 		DX8_Assert();
 		HRESULT hr;
 		{
 			WWPROFILE("DX8Device::Present()");
+			GeneralsX::Diagnostics::PerfStats::ScopedTimer perfPresentTimer(GeneralsX::Diagnostics::PerfStats::addPresentUs);
 			hr=_Get_D3D_Device8()->Present(nullptr, nullptr, nullptr, nullptr);
 		}
 
 		DX8_RECORD_DX8_CALLS();
+		GeneralsX::Diagnostics::PerfStats::addDx8DrawCalls(FrameStatistics.draw_calls);
 
 		if (SUCCEEDED(hr)) {
 #ifdef EXTENDED_STATS
@@ -2153,24 +2264,27 @@ void DX8Wrapper::Clear(bool clear_color, bool clear_z_stencil, const Vector3 &co
 								_PresentParameters.AutoDepthStencilFormat == D3DFMT_D24S8 ||
 								_PresentParameters.AutoDepthStencilFormat == D3DFMT_D24X4S4);*/
 	bool has_stencil=false;
-	IDirect3DSurface8* depthbuffer;
-
-	_Get_D3D_Device8()->GetDepthStencilSurface(&depthbuffer);
-	DX8_RECORD_DX8_CALLS();
-
-	if (depthbuffer)
+	// GeneralsX @performance Mr. Meeseeks 24/12/2026 Only query depth-stencil surface descriptor when clearing depth/stencil.
+	if (clear_z_stencil)
 	{
-		D3DSURFACE_DESC desc;
-		depthbuffer->GetDesc(&desc);
-		has_stencil=
-		(
-			desc.Format==D3DFMT_D15S1 ||
-			desc.Format==D3DFMT_D24S8 ||
-			desc.Format==D3DFMT_D24X4S4
-		);
+		IDirect3DSurface8* depthbuffer = nullptr;
+		_Get_D3D_Device8()->GetDepthStencilSurface(&depthbuffer);
+		DX8_RECORD_DX8_CALLS();
 
-		// release ref
-		depthbuffer->Release();
+		if (depthbuffer)
+		{
+			D3DSURFACE_DESC desc;
+			depthbuffer->GetDesc(&desc);
+			has_stencil=
+			(
+				desc.Format==D3DFMT_D15S1 ||
+				desc.Format==D3DFMT_D24S8 ||
+				desc.Format==D3DFMT_D24X4S4
+			);
+
+			// release ref
+			depthbuffer->Release();
+		}
 	}
 
 	DWORD flags = 0;
@@ -2308,13 +2422,8 @@ void DX8Wrapper::Draw_Sorting_IB_VB(
 		VertexFormatXYZNDUV2* src = static_cast<SortingVertexBufferClass*>(render_state.vertex_buffers[0])->VertexBuffer;
 		VertexFormatXYZNDUV2* dest= lock.Get_Formatted_Vertex_Array();
 		src += render_state.vba_offset + render_state.index_base_offset + min_vertex_index;
-		unsigned  size = dyn_vb_access.FVF_Info().Get_FVF_Size()*vertex_count/sizeof(unsigned);
-		unsigned *dest_u =(unsigned*) dest;
-		unsigned *src_u = (unsigned*) src;
-
-		for (unsigned i=0;i<size;++i) {
-			*dest_u++=*src_u++;
-		}
+		// GeneralsX @performance Mr. Meeseeks 25/12/2026 Replace manual 4-byte copy loop with memcpy.
+		memcpy(dest, src, static_cast<size_t>(dyn_vb_access.FVF_Info().Get_FVF_Size()) * vertex_count);
 	}
 
 	DX8CALL(SetStreamSource(
@@ -2392,58 +2501,16 @@ void DX8Wrapper::Draw(
 	// Debug feature to disable triangle drawing...
 	if (!_Is_Triangle_Draw_Enabled()) return;
 
-#ifdef MESH_RENDER_SNAPSHOT_ENABLED
+#ifdef DEBUG_LOGGING
 	if (WW3D::Is_Snapshot_Activated()) {
 		DWORD passes=0;		// GeneralsX @build BenderAI 10/02/2026 - Use DWORD (32-bit) instead of unsigned long (platform-dependent)
 		SNAPSHOT_SAY(("ValidateDevice:"));
 		HRESULT res=D3DDevice->ValidateDevice(&passes);
-		switch (res) {
-		case D3D_OK:
-			SNAPSHOT_SAY(("OK"));
-			break;
-
-		case D3DERR_CONFLICTINGTEXTUREFILTER:
-			SNAPSHOT_SAY(("D3DERR_CONFLICTINGTEXTUREFILTER"));
-			break;
-		case D3DERR_CONFLICTINGTEXTUREPALETTE:
-			SNAPSHOT_SAY(("D3DERR_CONFLICTINGTEXTUREPALETTE"));
-			break;
-		case D3DERR_DEVICELOST:
-			SNAPSHOT_SAY(("D3DERR_DEVICELOST"));
-			break;
-		case D3DERR_TOOMANYOPERATIONS:
-			SNAPSHOT_SAY(("D3DERR_TOOMANYOPERATIONS"));
-			break;
-		case D3DERR_UNSUPPORTEDALPHAARG:
-			SNAPSHOT_SAY(("D3DERR_UNSUPPORTEDALPHAARG"));
-			break;
-		case D3DERR_UNSUPPORTEDALPHAOPERATION:
-			SNAPSHOT_SAY(("D3DERR_UNSUPPORTEDALPHAOPERATION"));
-			break;
-		case D3DERR_UNSUPPORTEDCOLORARG:
-			SNAPSHOT_SAY(("D3DERR_UNSUPPORTEDCOLORARG"));
-			break;
-		case D3DERR_UNSUPPORTEDCOLOROPERATION:
-			SNAPSHOT_SAY(("D3DERR_UNSUPPORTEDCOLOROPERATION"));
-			break;
-		case D3DERR_UNSUPPORTEDFACTORVALUE:
-			SNAPSHOT_SAY(("D3DERR_UNSUPPORTEDFACTORVALUE"));
-			break;
-		case D3DERR_UNSUPPORTEDTEXTUREFILTER:
-			SNAPSHOT_SAY(("D3DERR_UNSUPPORTEDTEXTUREFILTER"));
-			break;
-		case D3DERR_WRONGTEXTUREFORMAT:
-			SNAPSHOT_SAY(("D3DERR_WRONGTEXTUREFORMAT"));
-			break;
-		default:
-			SNAPSHOT_SAY(("UNKNOWN Error"));
-			break;
-		}
+		SNAPSHOT_SAY(("%s",Get_DX8_Error_Code_Name(res)));
 	}
-#endif	// MESH_RENDER_SNAPSHOT_ENABLED
-
 
 	SNAPSHOT_SAY(("DX8 - draw %d polygons (%d vertices)",polygon_count,vertex_count));
+#endif
 
 	if (vertex_count<3) {
 		min_vertex_index=0;
@@ -2563,6 +2630,198 @@ void DX8Wrapper::Draw_Strip(
 	Draw(D3DPT_TRIANGLESTRIP,start_index,polygon_count,min_vertex_index,vertex_count);
 }
 
+// GeneralsX @performance Mr. Meeseeks 26/12/2026 Wave 6.1 hardware rigid mesh instancing
+bool DX8Wrapper::Supports_Gpu_Instancing()
+{
+	return IsInitted && D3DDevice != nullptr && GeneralsX::Graphics::supportsGpuInstancing(D3DDevice);
+}
+
+bool DX8Wrapper::Draw_Instanced(
+	unsigned primitive_type,
+	unsigned short start_index,
+	unsigned short polygon_count,
+	unsigned short min_vertex_index,
+	unsigned short vertex_count,
+	const Matrix3D *transforms,
+	unsigned int instance_count)
+{
+	static_assert(sizeof(Matrix3D) == sizeof(GeneralsX::Graphics::RigidInstanceMatrix),
+		"Matrix3D must match RigidInstanceMatrix layout (3x4 float rows)");
+	if (!transforms || instance_count == 0u || !Supports_Gpu_Instancing()) return false;
+	if (DrawPolygonLowBoundLimit && DrawPolygonLowBoundLimit >= polygon_count) return true;
+
+	DX8_THREAD_ASSERT();
+	Apply_Render_State_Changes();
+
+	if (!_Is_Triangle_Draw_Enabled()) return true;
+
+	if (render_state.vertex_buffer_types[0] != BUFFER_TYPE_DX8 &&
+		render_state.vertex_buffer_types[0] != BUFFER_TYPE_DYNAMIC_DX8)
+	{
+		return false;
+	}
+	if (render_state.index_buffer_type != BUFFER_TYPE_DX8 &&
+		render_state.index_buffer_type != BUFFER_TYPE_DYNAMIC_DX8)
+	{
+		return false;
+	}
+
+	if (vertex_count < 3) {
+		min_vertex_index = 0;
+		switch (render_state.vertex_buffer_types[0]) {
+		case BUFFER_TYPE_DX8:
+			vertex_count = render_state.vertex_buffers[0]->Get_Vertex_Count() - render_state.index_base_offset - render_state.vba_offset - min_vertex_index;
+			break;
+		case BUFFER_TYPE_DYNAMIC_DX8:
+			vertex_count = render_state.vba_count;
+			break;
+		}
+	}
+
+	const bool ok = GeneralsX::Graphics::drawIndexedInstanced(
+		D3DDevice,
+		primitive_type,
+		min_vertex_index,
+		vertex_count,
+		start_index + render_state.iba_offset,
+		polygon_count,
+		reinterpret_cast<const GeneralsX::Graphics::RigidInstanceMatrix *>(transforms),
+		instance_count);
+	if (ok) {
+		DX8_RECORD_RENDER(polygon_count * instance_count, vertex_count * instance_count, render_state.shader);
+		DX8_RECORD_DRAW_CALLS();
+	}
+	return ok;
+}
+
+bool DX8Wrapper::Draw_Triangles_Instanced(
+	unsigned short start_index,
+	unsigned short polygon_count,
+	unsigned short min_vertex_index,
+	unsigned short vertex_count,
+	const Matrix3D *transforms,
+	unsigned int instance_count)
+{
+	return Draw_Instanced(D3DPT_TRIANGLELIST, start_index, polygon_count, min_vertex_index, vertex_count, transforms, instance_count);
+}
+
+bool DX8Wrapper::Draw_Strip_Instanced(
+	unsigned short start_index,
+	unsigned short polygon_count,
+	unsigned short min_vertex_index,
+	unsigned short vertex_count,
+	const Matrix3D *transforms,
+	unsigned int instance_count)
+{
+	return Draw_Instanced(D3DPT_TRIANGLESTRIP, start_index, polygon_count, min_vertex_index, vertex_count, transforms, instance_count);
+}
+
+// GeneralsX @performance Mr. Meeseeks 26/12/2026 Wave 6.3 GPU billboard particle expansion
+bool DX8Wrapper::Supports_Gpu_Billboard_Instancing()
+{
+	return IsInitted && D3DDevice != nullptr && GeneralsX::Graphics::supportsGpuBillboardInstancing(D3DDevice);
+}
+
+unsigned int DX8Wrapper::Draw_Billboards_Instanced(
+	const GeneralsX::Graphics::BillboardInstance *billboards,
+	unsigned int count)
+{
+	if (!billboards || count == 0u || !Supports_Gpu_Billboard_Instancing()) return 0u;
+
+	DX8_THREAD_ASSERT();
+	Apply_Render_State_Changes();
+
+	if (!_Is_Triangle_Draw_Enabled()) return count;
+
+	constexpr unsigned int kMaxBillboardsPerDraw = 4096u;
+	unsigned int offset = 0u;
+	while (offset < count)
+	{
+		const unsigned int chunk = (count - offset > kMaxBillboardsPerDraw)
+			? kMaxBillboardsPerDraw
+			: (count - offset);
+		if (!GeneralsX::Graphics::drawBillboardsInstanced(D3DDevice, billboards + offset, chunk))
+		{
+			return offset;
+		}
+		DX8_RECORD_RENDER(2u * chunk, 4u * chunk, render_state.shader);
+		DX8_RECORD_DRAW_CALLS();
+		offset += chunk;
+	}
+	return offset;
+}
+
+// GeneralsX @bugfix Mr. Meeseeks 26/12/2026 Recover rejected billboard suffixes via DrawPrimitiveUP (safe while DynamicVB is locked).
+void DX8Wrapper::Draw_Billboards_Fallback(
+	const GeneralsX::Graphics::BillboardInstance *billboards,
+	unsigned int count)
+{
+	if (!billboards || count == 0u || !IsInitted || D3DDevice == nullptr) return;
+
+	DX8_THREAD_ASSERT();
+	Apply_Render_State_Changes();
+
+	if (!_Is_Triangle_Draw_Enabled()) return;
+
+	struct BillboardFallbackVertex
+	{
+		float x, y, z;
+		unsigned int diffuse;
+		float u, v;
+	};
+	constexpr unsigned int kMaxFallbackBillboards = 1024u;
+	static std::vector<BillboardFallbackVertex> s_fallbackVerts;
+
+	DWORD prevShader = 0u;
+	D3DDevice->GetVertexShader(&prevShader);
+	D3DDevice->SetVertexShader(D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1);
+
+	unsigned int offset = 0u;
+	while (offset < count)
+	{
+		const unsigned int chunk = (count - offset > kMaxFallbackBillboards)
+			? kMaxFallbackBillboards
+			: (count - offset);
+		s_fallbackVerts.resize(static_cast<size_t>(chunk) * 6u);
+		BillboardFallbackVertex *dst = s_fallbackVerts.data();
+		for (unsigned int i = 0u; i < chunk; ++i)
+		{
+			const GeneralsX::Graphics::BillboardInstance &b = billboards[offset + i];
+			const float cx = b.center[0];
+			const float cy = b.center[1];
+			const float cz = b.center[2];
+			const float ax = b.axes[0];
+			const float ay = b.axes[1];
+			const float bx = b.axes[2];
+			const float by = b.axes[3];
+			const float u0 = b.uvRect[0];
+			const float v0 = b.uvRect[1];
+			const float u1 = b.uvRect[2];
+			const float v1 = b.uvRect[3];
+			const unsigned int col = b.color;
+
+			// Exact same corner/UV winding as GPU billboard vertex shaders.
+			dst[0] = { cx - ax + bx, cy - ay + by, cz, col, u0, v0 }; // (-1, +1)
+			dst[1] = { cx - ax - bx, cy - ay - by, cz, col, u0, v1 }; // (-1, -1)
+			dst[2] = { cx + ax - bx, cy + ay - by, cz, col, u1, v1 }; // (+1, -1)
+			dst[3] = { cx + ax - bx, cy + ay - by, cz, col, u1, v1 }; // (+1, -1)
+			dst[4] = { cx + ax + bx, cy + ay + by, cz, col, u1, v0 }; // (+1, +1)
+			dst[5] = { cx - ax + bx, cy - ay + by, cz, col, u0, v0 }; // (-1, +1)
+			dst += 6;
+		}
+		D3DDevice->DrawPrimitiveUP(D3DPT_TRIANGLELIST, chunk * 2u, s_fallbackVerts.data(), sizeof(BillboardFallbackVertex));
+		DX8_RECORD_RENDER(2u * chunk, 6u * chunk, render_state.shader);
+		DX8_RECORD_DRAW_CALLS();
+		offset += chunk;
+	}
+
+	if (prevShader != 0u)
+	{
+		D3DDevice->SetVertexShader(prevShader);
+	}
+	render_state_changed |= VERTEX_BUFFER_CHANGED | INDEX_BUFFER_CHANGED;
+}
+
 // ----------------------------------------------------------------------------
 //
 //
@@ -2616,7 +2875,7 @@ void DX8Wrapper::Apply_Render_State_Changes()
 			if (render_state_changed&mask) {
 				SNAPSHOT_SAY(("DX8 - apply light %d",index));
 				if (render_state.LightEnable[index]) {
-#ifdef MESH_RENDER_SNAPSHOT_ENABLED
+#if defined(DEBUG_CRASHING) || defined(DEBUG_LOGGING)
 					if ( WW3D::Is_Snapshot_Activated() ) {
 						D3DLIGHT8 * light = &(render_state.Lights[index]);
 						static const char * _light_types[] = { "Unknown", "Point","Spot", "Directional" };
@@ -2657,7 +2916,8 @@ void DX8Wrapper::Apply_Render_State_Changes()
 		SNAPSHOT_SAY(("DX8 - apply vb change"));
 		for (i=0;i<MAX_VERTEX_STREAMS;++i) {
 			if (render_state.vertex_buffers[i]) {
-				switch (render_state.vertex_buffer_types[i]) {//->Type()) {
+				switch (render_state.vertex_buffer_types[i]) {
+					//->Type()) {
 				case BUFFER_TYPE_DX8:
 				case BUFFER_TYPE_DYNAMIC_DX8:
 					DX8CALL(SetStreamSource(
@@ -2688,7 +2948,8 @@ void DX8Wrapper::Apply_Render_State_Changes()
 	if (render_state_changed&INDEX_BUFFER_CHANGED) {
 		SNAPSHOT_SAY(("DX8 - apply ib change"));
 		if (render_state.index_buffer) {
-			switch (render_state.index_buffer_type) {//->Type()) {
+			switch (render_state.index_buffer_type) {
+				//->Type()) {
 			case BUFFER_TYPE_DX8:
 			case BUFFER_TYPE_DYNAMIC_DX8:
 				DX8CALL(SetIndices(
@@ -3008,8 +3269,15 @@ IDirect3DTexture8 * DX8Wrapper::_Create_DX8_ZTexture
 	}
 
 	DX8_ErrorCode(ret);
+	if (FAILED(ret))
+	{
+		return nullptr;
+	}
 
-	texture->AddRef(); // don't release this texture
+	// GeneralsX @bugfix fbraz 27/11/2026 Remove spurious AddRef() on newly created D3DPOOL_DEFAULT ZTexture.
+	// CreateTexture already returns RefCount == 1; bumping to 2 prevented Release_Textures() from freeing
+	// the underlying D3D9 depth-stencil resource during Reset_Device(), causing IDirect3DDevice9::Reset()
+	// to fail with D3DERR_INVALIDCALL and leaving the device lost.
 
 	// Just return the texture, no reduction
 	// allowed for render targets.
@@ -3300,21 +3568,7 @@ IDirect3DSurface8 * DX8Wrapper::_Create_DX8_Surface(const char *filename_)
 }
 
 
-/***********************************************************************************************
- * DX8Wrapper::_Update_Texture -- Copies a texture from system memory to video memory          *
- *                                                                                             *
- *                                                                                             *
- *                                                                                             *
- *                                                                                             *
- * INPUT:                                                                                      *
- *                                                                                             *
- * OUTPUT:                                                                                     *
- *                                                                                             *
- * WARNINGS:                                                                                   *
- *                                                                                             *
- * HISTORY:                                                                                    *
- *   4/26/2001  hy : Created.                                                                  *
- *=============================================================================================*/
+// Copies a texture from system memory to video memory.
 void DX8Wrapper::_Update_Texture(TextureClass *system, TextureClass *video)
 {
 	WWASSERT(system);
@@ -3392,10 +3646,10 @@ void DX8Wrapper::Set_Light(unsigned index,const LightClass &light)
 	dlight.Ambient.a=1.0f;
 
 	temp=light.Get_Position();
-	dlight.Position=*(D3DVECTOR*) &temp;
+	dlight.Position=To_D3DVECTOR(temp);
 
 	light.Get_Spot_Direction(temp);
-	dlight.Direction=*(D3DVECTOR*) &temp;
+	dlight.Direction=To_D3DVECTOR(temp);
 
 	dlight.Range=light.Get_Attenuation_Range();
 	dlight.Falloff=light.Get_Spot_Exponent();
@@ -3447,9 +3701,8 @@ void DX8Wrapper::Set_Light_Environment(LightEnvironmentClass* light_env)
 			::ZeroMemory(&light, sizeof(D3DLIGHT8));
 
 			light.Type=D3DLIGHT_DIRECTIONAL;
-			(Vector3&)light.Diffuse=light_env->Get_Light_Diffuse(l);
-			Vector3 dir=-light_env->Get_Light_Direction(l);
-			light.Direction=(const D3DVECTOR&)(dir);
+			light.Diffuse=To_D3DCOLORVALUE(light_env->Get_Light_Diffuse(l),0.0f);
+			light.Direction=To_D3DVECTOR(-light_env->Get_Light_Direction(l));
 
 			// (gth) TODO: put specular into LightEnvironment?  Much work to be done on lights :-)'
 			if (l==0) {
@@ -3458,9 +3711,9 @@ void DX8Wrapper::Set_Light_Environment(LightEnvironmentClass* light_env)
 
 			if (light_env->isPointLight(l)) {
 				light.Type = D3DLIGHT_POINT;
-				(Vector3&)light.Diffuse=light_env->getPointDiffuse(l);
-				(Vector3&)light.Ambient=light_env->getPointAmbient(l);
-				light.Position = (const D3DVECTOR&)light_env->getPointCenter(l);
+				light.Diffuse=To_D3DCOLORVALUE(light_env->getPointDiffuse(l),0.0f);
+				light.Ambient=To_D3DCOLORVALUE(light_env->getPointAmbient(l),0.0f);
+				light.Position=To_D3DVECTOR(light_env->getPointCenter(l));
 				light.Range = light_env->getPointOrad(l);
 
 				// Inverse linear light 1/(1+D)
@@ -3566,7 +3819,7 @@ DX8Wrapper::Create_Render_Target (int width, int height, WW3DFormat format)
 	if (height > 0 && height < width) {
 		poweroftwosize = height;
 	}
-	poweroftwosize = ::Find_POT (poweroftwosize);
+	poweroftwosize = std::bit_ceil(static_cast<unsigned int>(poweroftwosize));
 
 	if (poweroftwosize>dx8caps.MaxTextureWidth) {
 		poweroftwosize=dx8caps.MaxTextureWidth;
@@ -3611,23 +3864,36 @@ void DX8Wrapper::Create_Render_Target
 	DX8_Assert();
 	DX8_RECORD_DX8_CALLS();
 
-	// Use the current display format if format isn't specified
+	// GeneralsX @bugfix fbraz3 10/10/2026 Query display mode and device depth format when format isn't specified
 	if (format==WW3D_FORMAT_UNKNOWN)
 	{
-		*target=nullptr;
-		*depth_buffer=nullptr;
-		return;
-/*		D3DDISPLAYMODE mode;
+		D3DDISPLAYMODE mode;
 		DX8CALL(GetDisplayMode(&mode));
-		format=D3DFormat_To_WW3DFormat(mode.Format);*/
+		format=D3DFormat_To_WW3DFormat(mode.Format);
+	}
+	if (zformat==WW3D_ZFORMAT_UNKNOWN)
+	{
+		zformat = D3DFormat_To_WW3DZFormat(_PresentParameters.AutoDepthStencilFormat);
 	}
 
-	// If render target format isn't supported return null
-	if (!Get_Current_Caps()->Support_Render_To_Texture_Format(format) ||
-		 !Get_Current_Caps()->Support_Depth_Stencil_Format(zformat))
+	// GeneralsX @bugfix Mr. Meeseeks 12/10/2026 If render target color format isn't supported return null
+	if (!Get_Current_Caps()->Support_Render_To_Texture_Format(format))
 	{
-		WWDEBUG_SAY(("DX8Wrapper - Render target with depth format is not supported"));
+		WWDEBUG_SAY(("DX8Wrapper - Render target format is not supported"));
+		*target = nullptr;
+		if (depth_buffer != nullptr) *depth_buffer = nullptr;
 		return;
+	}
+
+	bool can_create_depth = (depth_buffer != nullptr && Get_Current_Caps()->Support_Depth_Stencil_Format(zformat));
+	if (depth_buffer != nullptr && !can_create_depth)
+	{
+		// Fallback to D16 if the current auto depth-stencil format cannot be textured
+		if (Get_Current_Caps()->Support_Depth_Stencil_Format(WW3D_ZFORMAT_D16))
+		{
+			zformat = WW3D_ZFORMAT_D16;
+			can_create_depth = true;
+		}
 	}
 
 	//	Note: We're going to force the width and height to be powers of two and equal
@@ -3637,7 +3903,7 @@ void DX8Wrapper::Create_Render_Target
 	{
 		poweroftwosize = height;
 	}
-	poweroftwosize = ::Find_POT (poweroftwosize);
+	poweroftwosize = std::bit_ceil(static_cast<unsigned int>(poweroftwosize));
 
 	if (poweroftwosize>dx8caps.MaxTextureWidth)
 	{
@@ -3664,18 +3930,34 @@ void DX8Wrapper::Create_Render_Target
 
 	*target=tex;
 
-	// attempt to create the depth stencil buffer
-	*depth_buffer=NEW_REF
-	(
-		ZTextureClass,
-		(
-			width,
-			height,
-			zformat,
-			MIP_LEVELS_1,
-			TextureClass::POOL_DEFAULT
-		)
-	);
+	// GeneralsX @bugfix Mr. Meeseeks 12/10/2026 Attempt to create depth stencil buffer only if depth texturing is supported
+	if (depth_buffer != nullptr)
+	{
+		if (can_create_depth)
+		{
+			ZTextureClass* ztex=NEW_REF
+			(
+				ZTextureClass,
+				(
+					width,
+					height,
+					zformat,
+					MIP_LEVELS_1,
+					TextureClass::POOL_DEFAULT
+				)
+			);
+			if (ztex->Peek_D3D_Base_Texture() == nullptr)
+			{
+				WWDEBUG_SAY(("DX8Wrapper - Depth stencil target creation failed!"));
+				REF_PTR_RELEASE(ztex);
+			}
+			*depth_buffer = ztex;
+		}
+		else
+		{
+			*depth_buffer = nullptr;
+		}
+	}
 }
 
 /*!
@@ -3689,21 +3971,30 @@ void DX8Wrapper::Set_Render_Target_With_Z
 )
 {
 	WWASSERT(texture!=nullptr);
+	if (!texture) return;
 	IDirect3DSurface8 * d3d_surf = texture->Get_D3D_Surface_Level();
 	WWASSERT(d3d_surf != nullptr);
+	if (!d3d_surf) return;
 
 	IDirect3DSurface8* d3d_zbuf=nullptr;
 	if (ztexture!=nullptr)
 	{
-
 		d3d_zbuf=ztexture->Get_D3D_Surface_Level();
-		WWASSERT(d3d_zbuf!=nullptr);
-		Set_Render_Target(d3d_surf,d3d_zbuf);
-		d3d_zbuf->Release();
+		if (d3d_zbuf!=nullptr)
+		{
+			Set_Render_Target(d3d_surf,d3d_zbuf);
+			d3d_zbuf->Release();
+		}
+		else
+		{
+			// GeneralsX @bugfix fbraz3 10/10/2026 Do not attach mismatched default backbuffer depth buffer to custom offscreen RT
+			Set_Render_Target(d3d_surf,false);
+		}
 	}
 	else
 	{
-		Set_Render_Target(d3d_surf,true);
+		// GeneralsX @bugfix fbraz3 10/10/2026 Do not attach mismatched default backbuffer depth buffer to custom offscreen RT
+		Set_Render_Target(d3d_surf,false);
 	}
 	d3d_surf->Release();
 
@@ -3956,16 +4247,22 @@ void DX8Wrapper::Set_Render_Target
 		if (CurrentRenderTarget != nullptr)
 		{
 			CurrentRenderTarget->AddRef ();
-			CurrentDepthBuffer->AddRef();
+			if (CurrentDepthBuffer != nullptr)
+			{
+				CurrentDepthBuffer->AddRef();
+			}
 
 			//
 			//	Switch render targets
 			//
 			DX8CALL(SetRenderTarget (CurrentRenderTarget, CurrentDepthBuffer));
 		}
+		IsRenderToTexture = true;
 	}
-
-	IsRenderToTexture=true;
+	else
+	{
+		IsRenderToTexture = false;
+	}
 }
 
 
@@ -4017,9 +4314,9 @@ unsigned int DX8Wrapper::Get_Free_Texture_RAM()
 // Contrast - controls the difference between the maximum and the minimum of the curve
 void DX8Wrapper::Set_Gamma(float gamma,float bright,float contrast,bool calibrate,bool uselimit)
 {
-	gamma=Bound(gamma,0.6f,6.0f);
-	bright=Bound(bright,-0.5f,0.5f);
-	contrast=Bound(contrast,0.5f,2.0f);
+	gamma=std::clamp(gamma,0.6f,6.0f);
+	bright=std::clamp(bright,-0.5f,0.5f);
+	contrast=std::clamp(contrast,0.5f,2.0f);
 	float oo_gamma=1.0f/gamma;
 
 	DX8_Assert();
@@ -4042,10 +4339,10 @@ void DX8Wrapper::Set_Gamma(float gamma,float bright,float contrast,bool calibrat
 		float in,out;
 		in=i/256.0f;
 		float x=in-limit;
-		x=Bound(x,0.0f,1.0f);
+		x=std::clamp(x,0.0f,1.0f);
 		x=powf(x,oo_gamma);
 		out=contrast*x+bright;
-		out=Bound(out,0.0f,1.0f);
+		out=std::clamp(out,0.0f,1.0f);
 		ramp.red[i]=(WORD) (out*65535);
 		ramp.green[i]=(WORD) (out*65535);
 		ramp.blue[i]=(WORD) (out*65535);
@@ -4452,7 +4749,7 @@ void DX8Wrapper::Get_DX8_Render_State_Value_Name(StringClass& name, D3DRENDERSTA
 	case D3DRS_PATCHSEGMENTS:
 	case D3DRS_POINTSIZE_MAX:
 	case D3DRS_TWEENFACTOR:
-		name.Format("%f",*(float*)&value);
+		name.Format("%f",std::bit_cast<float>(value));
 		break;
 
 	case D3DRS_ZBIAS:
@@ -4557,7 +4854,7 @@ void DX8Wrapper::Get_DX8_Texture_Stage_State_Value_Name(StringClass& name, D3DTE
 	case D3DTSS_BUMPENVMAT11:
 	case D3DTSS_BUMPENVLSCALE:
 	case D3DTSS_BUMPENVLOFFSET:
-		name.Format("%f",*(float*)&value);
+		name.Format("%f",std::bit_cast<float>(value));
 		break;
 
 	case D3DTSS_TEXCOORDINDEX:

@@ -182,6 +182,15 @@ void OverlordContain::exitObjectViaDoor(Object* exitObj, ExitDoorType exitDoor)
 	TransportContain::exitObjectViaDoor(exitObj, exitDoor);
 }
 
+// GeneralsX @bugfix UnicodeApocalypse 12/09/2026 Without this, exit/evacuate silently no-ops.
+ExitInterface* OverlordContain::getContainExitInterface()
+{
+	if( getRedirectedContain() == nullptr )
+		return OpenContain::getContainExitInterface();
+
+	return getRedirectedContain()->getContainExitInterface();
+}
+
 //-------------------------------------------------------------------------------------------------
 // ------------------------------------------------------------------------------------------------
 void OverlordContain::createPayload()
@@ -507,6 +516,16 @@ Bool OverlordContain::isValidContainerFor(const Object* obj, Bool checkCapacity)
 		return TransportContain::isValidContainerFor( obj, checkCapacity );
 
 	return getRedirectedContain()->isValidContainerFor( obj, checkCapacity );
+}
+
+//-------------------------------------------------------------------------------------------------
+// TheSuperHackers @info Passengers ride inside the redirected contain (Battle Bunker), so they are contained by it and not by the Overlord.
+Bool OverlordContain::isContained( const Object *obj ) const
+{
+	if( getRedirectedContain() == nullptr )
+		return TransportContain::isContained( obj );
+
+	return getRedirectedContain()->isContained( obj );
 }
 
 //-------------------------------------------------------------------------------------------------

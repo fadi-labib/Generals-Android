@@ -44,6 +44,10 @@
 
 #include "PreRTS.h"	// This must go first in EVERY cpp file in the GameEngine
 
+#include <Utility/algorithm_adapter.h>
+
+#ifndef DISABLE_GAMEMEMORY
+
 // SYSTEM INCLUDES
 
 // USER INCLUDES
@@ -184,7 +188,7 @@ DECLARE_PERF_TIMER(MemoryPoolInitFilling)
 		Int used, peak, waste, peakwaste;
 		UsedNPeak() : used(0), peak(0), waste(0), peakwaste(0) { }
 	};
-	typedef std::map< const char*, UsedNPeak, std::less<const char*> > UsedNPeakMap;
+	typedef std::map< const char*, UsedNPeak, std::less<const char*>/**/> UsedNPeakMap;
 	static UsedNPeakMap TheUsedNPeakMap;
 	static Int doingIntenseDMA = 0;
 #endif
@@ -199,8 +203,11 @@ static Bool theMainInitFlag = false;
 // PRIVATE PROTOTYPES
 // ----------------------------------------------------------------------------
 
-/// @todo srj -- make this work for 8
-#define MEM_BOUND_ALIGNMENT 4
+#define MEM_BOUND_ALIGNMENT 8
+static_assert((MEM_BOUND_ALIGNMENT & (MEM_BOUND_ALIGNMENT-1)) == 0, "MEM_BOUND_ALIGNMENT must be a power of two");
+#ifdef MEMORYPOOL_BOUNDINGWALL
+static_assert(WALLSIZE % MEM_BOUND_ALIGNMENT == 0, "WALLSIZE must keep user data aligned");
+#endif
 
 static Int roundUpMemBound(Int i);
 static void *sysAllocateDoNotZero(Int numBytes);
@@ -210,7 +217,12 @@ static void memset32(void* ptr, Int value, Int bytesToFill);
 static void doStackDumpOutput(const char* m);
 static void doStackDump(void **stacktrace, int size);
 #endif
-static void preMainInitMemoryManager();
+static NOINLINE void preMainInitMemoryManagerImpl();
+static inline void preMainInitMemoryManager()
+{
+	if (TheDynamicMemoryAllocator == nullptr)
+		preMainInitMemoryManagerImpl();
+}
 
 // ----------------------------------------------------------------------------
 // PRIVATE FUNCTIONS
@@ -236,6 +248,7 @@ static void* sysAllocateDoNotZero(Int numBytes)
 	void* p = ::GlobalAlloc(GMEM_FIXED, numBytes);
 	if (!p)
 		throw ERROR_OUT_OF_MEMORY;
+	DEBUG_ASSERTCRASH(((size_t)p & (MEM_BOUND_ALIGNMENT-1)) == 0, ("system allocation is not %d byte aligned", MEM_BOUND_ALIGNMENT));
 #ifdef MEMORYPOOL_DEBUG
 	{
 		USE_PERF_TIMER(MemoryPoolDebugging)
@@ -302,7 +315,7 @@ static void doStackDumpOutput(const char* m)
 	const char *PREPEND = "STACKTRACE";
 	if (*m == 0)
 	{
-		DEBUG_LOG((m));
+		DEBUG_LOG(("%s", m));
 	}
 	else
 	{
@@ -461,6 +474,15 @@ public:
 #endif
 
 };
+
+// GeneralsX @bugfix 09/03/2026 Round user-data offset up to 16-byte boundary for 64-bit SSE/NEON alignment
+#ifdef MEMORYPOOL_BOUNDINGWALL
+static const Int SINGLEBLOCK_USERDATA_OFFSET = (sizeof(MemoryPoolSingleBlock) + WALLSIZE + 15) & ~15;
+#else
+static const Int SINGLEBLOCK_USERDATA_OFFSET = (sizeof(MemoryPoolSingleBlock) + 15) & ~15;
+#endif
+static_assert(SINGLEBLOCK_USERDATA_OFFSET % MEM_BOUND_ALIGNMENT == 0, "SINGLEBLOCK_USERDATA_OFFSET must keep user data aligned");
+
 // ----------------------------------------------------------------------------
 class MemoryPoolBlob
 {
@@ -531,17 +553,7 @@ inline void **BlockCheckpointInfo::getStacktraceInfo() { return m_stacktrace; }
 */
 inline void* MemoryPoolSingleBlock::getUserDataNoDbg()
 {
-	// GeneralsX @bugfix 09/03/2026
-	// Round header size up to 16-byte boundary so user data is always 16-byte aligned.
-	// Third-party code (e.g. openal-soft DeviceBase) may use SSE movaps which requires
-	// 16-byte alignment. sizeof(MemoryPoolSingleBlock) == 24 (3 ptrs, MPSB_DLINK), so
-	// the raw offset would be only 8-byte aligned; rounding to 32 fixes this.
-	static constexpr size_t kHeaderSize = (sizeof(MemoryPoolSingleBlock) + 15) & ~size_t(15);
-	char* p = ((char*)this) + kHeaderSize;
-	#ifdef MEMORYPOOL_BOUNDINGWALL
-	p += WALLSIZE;
-	#endif
-	return (void*)p;
+	return ((char*)this) + SINGLEBLOCK_USERDATA_OFFSET;
 }
 
 /**
@@ -553,6 +565,7 @@ inline void* MemoryPoolSingleBlock::getUserData()
 	// yes, verify the block in this case for plain debug mode (not intense-verify mode)
 	#ifdef MEMORYPOOL_DEBUG
 	debugVerifyBlock();
+	DEBUG_ASSERTCRASH(((size_t)getUserDataNoDbg() & (MEM_BOUND_ALIGNMENT-1)) == 0, ("user data is not %d byte aligned", MEM_BOUND_ALIGNMENT));
 	#endif
 	return getUserDataNoDbg();
 }
@@ -563,16 +576,9 @@ inline void* MemoryPoolSingleBlock::getUserData()
 */
 inline /*static*/ Int MemoryPoolSingleBlock::calcRawBlockSize(Int logicalSize)
 {
-	// GeneralsX @bugfix 09/03/2026
-	// Use the 16-byte-rounded header size (same as getUserDataNoDbg / recoverBlockFromUserData).
-	// Round the total up to a multiple of 16 so that every block in a blob array starts at a
-	// 16-byte aligned address (malloc/sysAllocate guarantees 16-byte alignment for the first
-	// block). This ensures user data returned by getUserData() is always 16-byte aligned, which
-	// is required by SSE movaps used in third-party libraries (e.g. openal-soft DeviceBase).
-	static constexpr size_t kHeaderSize = (sizeof(MemoryPoolSingleBlock) + 15) & ~size_t(15);
-	Int s = ::roundUpMemBound(logicalSize) + (Int)kHeaderSize;
+	Int s = ::roundUpMemBound(logicalSize) + SINGLEBLOCK_USERDATA_OFFSET;
 	#ifdef MEMORYPOOL_BOUNDINGWALL
-	s += WALLSIZE*2;
+	s += WALLSIZE;
 	#endif
 	// Round total block stride up to 16-byte boundary.
 	s = (s + 15) & ~15;
@@ -790,7 +796,7 @@ Bool BlockCheckpointInfo::shouldBeInReport(Int flags, Int startCheckpoint, Int e
 	#ifdef MEMORYPOOL_STACKTRACE
 			if (flags & REPORT_CP_STACKTRACE)
 			{
-				::doStackDump(bi->m_stacktrace, min(MEMORYPOOL_STACKTRACE_SIZE, theStackTraceDepth ));
+				::doStackDump(bi->m_stacktrace, std::min(theStackTraceDepth, MEMORYPOOL_STACKTRACE_SIZE ));
 			}
 	#endif
 		}
@@ -882,7 +888,7 @@ void MemoryPoolSingleBlock::initBlock(Int logicalSize, MemoryPoolBlob *owningBlo
 	if (theStackTraceDepth > 0 && (!TheGlobalData || TheGlobalData->m_checkForLeaks))
 	{
 		memset(m_stacktrace, 0, MEMORYPOOL_STACKTRACE_SIZE_BYTES);
-		::FillStackAddresses(m_stacktrace, min(MEMORYPOOL_STACKTRACE_SIZE, theStackTraceDepth), MEMORYPOOL_STACKTRACE_SKIP_SIZE);
+		::FillStackAddresses(m_stacktrace, std::min(theStackTraceDepth, MEMORYPOOL_STACKTRACE_SIZE), MEMORYPOOL_STACKTRACE_SKIP_SIZE);
 	}
 	else
 	{
@@ -918,12 +924,7 @@ void MemoryPoolSingleBlock::initBlock(Int logicalSize, MemoryPoolBlob *owningBlo
 	DEBUG_ASSERTCRASH(pUserData, ("null pUserData"));
 	if (!pUserData)
 		return nullptr;
-	static constexpr size_t kHeaderSize = (sizeof(MemoryPoolSingleBlock) + 15) & ~size_t(15);
-	char* p = ((char*)pUserData) - kHeaderSize;
-	#ifdef MEMORYPOOL_BOUNDINGWALL
-	p -= WALLSIZE;
-	#endif
-	MemoryPoolSingleBlock *block = (MemoryPoolSingleBlock *)p;
+	MemoryPoolSingleBlock *block = (MemoryPoolSingleBlock *)(((char*)pUserData) - SINGLEBLOCK_USERDATA_OFFSET);
 // yes, verify the block in this case for plain debug mode (not intense-verify mode)
 #ifdef MEMORYPOOL_DEBUG
 	block->debugVerifyBlock();
@@ -1033,7 +1034,7 @@ Int MemoryPoolSingleBlock::debugSingleBlockReportLeak(const char* owner)
 
 	#ifdef MEMORYPOOL_SINGLEBLOCK_GETS_STACKTRACE
 	if (!TheGlobalData || TheGlobalData->m_checkForLeaks)
-		::doStackDump(m_stacktrace, min(MEMORYPOOL_STACKTRACE_SIZE, theStackTraceDepth));
+		::doStackDump(m_stacktrace, std::min(theStackTraceDepth, MEMORYPOOL_STACKTRACE_SIZE));
 	#endif
 
 	return 1;
@@ -1054,13 +1055,13 @@ void MemoryPoolSingleBlock::debugVerifyBlock()
 	DEBUG_ASSERTCRASH(m_debugLiteralTagString != nullptr, ("bad tagstring"));
 	/// @todo Put this check back in after the AI memory usage is under control (MSB)
 	//DEBUG_ASSERTCRASH(m_logicalSize>0 && m_logicalSize < 0x00ffffff, ("unlikely value for m_logicalSize"));
-	DEBUG_ASSERTCRASH(m_nextBlock == nullptr
-		|| memcmp(&m_nextBlock->m_owningBlob, &s_initFillerValue, sizeof(s_initFillerValue)) == 0
-		|| m_nextBlock->m_owningBlob == m_owningBlob, ("owning blob mismatch..."));
+	DEBUG_ASSERTCRASH(m_nextBlock == nullptr ||
+		memcmp(&m_nextBlock->m_owningBlob, &s_initFillerValue, sizeof(s_initFillerValue)) == 0 ||
+		m_nextBlock->m_owningBlob == m_owningBlob, ("owning blob mismatch..."));
 #ifdef MPSB_DLINK
-	DEBUG_ASSERTCRASH(m_prevBlock == nullptr
-		|| memcmp(&m_prevBlock->m_owningBlob, &s_initFillerValue, sizeof(s_initFillerValue)) == 0
-		|| m_prevBlock->m_owningBlob == m_owningBlob, ("owning blob mismatch..."));
+	DEBUG_ASSERTCRASH(m_prevBlock == nullptr ||
+		memcmp(&m_prevBlock->m_owningBlob, &s_initFillerValue, sizeof(s_initFillerValue)) == 0 ||
+		m_prevBlock->m_owningBlob == m_owningBlob, ("owning blob mismatch..."));
 #endif
 	debugCheckUnderrun();
 	debugCheckOverrun();
@@ -1451,7 +1452,7 @@ BlockCheckpointInfo *Checkpointable::debugAddCheckpointInfo(
 		if (theStackTraceDepth > 0 && !TheGlobalData || TheGlobalData->m_checkForLeaks)
 		{
 			memset(stacktrace, 0, MEMORYPOOL_STACKTRACE_SIZE_BYTES);
-			::FillStackAddresses(stacktrace, min(MEMORYPOOL_STACKTRACE_SIZE, theStackTraceDepth), MEMORYPOOL_STACKTRACE_SKIP_SIZE);
+			::FillStackAddresses(stacktrace, std::min(theStackTraceDepth, MEMORYPOOL_STACKTRACE_SIZE), MEMORYPOOL_STACKTRACE_SKIP_SIZE);
 		}
 		else
 		{
@@ -1536,7 +1537,7 @@ void MemoryPool::init(MemoryPoolFactory *factory, const char *poolName, Int allo
 {
 	m_factory = factory;
 	m_poolName = poolName;
-	m_allocationSize = ::roundUpMemBound(allocationSize);	// round up to four-byte boundary
+	m_allocationSize = ::roundUpMemBound(allocationSize);
 	m_initialAllocationCount = initialAllocationCount;
 	m_overflowAllocationCount = overflowAllocationCount;
 	m_usedBlocksInPool = 0;
@@ -1572,7 +1573,7 @@ MemoryPool::~MemoryPool()
 */
 MemoryPoolBlob* MemoryPool::createBlob(Int allocationCount)
 {
-	DEBUG_ASSERTCRASH(allocationCount > 0 && allocationCount%MEM_BOUND_ALIGNMENT==0, ("bad allocationCount (must be >0 and evenly divisible by %d)",MEM_BOUND_ALIGNMENT));
+	DEBUG_ASSERTCRASH(allocationCount > 0 && allocationCount%4==0, ("bad allocationCount (must be >0 and evenly divisible by 4)"));
 
 	MemoryPoolBlob* blob = new (::sysAllocateDoNotZero(sizeof(MemoryPoolBlob))) MemoryPoolBlob;	// will throw on failure
 
@@ -2057,7 +2058,7 @@ void DynamicMemoryAllocator::init(MemoryPoolFactory *factory, Int numSubPools, c
 	m_numPools = numSubPools;
 	if (m_numPools > MAX_DYNAMICMEMORYALLOCATOR_SUBPOOLS)
 		m_numPools = MAX_DYNAMICMEMORYALLOCATOR_SUBPOOLS;
-	m_usedBlocksInDma = 0;
+	m_usedBlocksInDma.store(0, std::memory_order_relaxed);
 	for (Int i = 0; i < m_numPools; i++)
 	{
 		DEBUG_ASSERTCRASH(i == 0 || pParms[i].allocationSize > pParms[i-1].allocationSize, ("alloc size must increase monotonically for DMA"));
@@ -2071,7 +2072,7 @@ void DynamicMemoryAllocator::init(MemoryPoolFactory *factory, Int numSubPools, c
 */
 DynamicMemoryAllocator::~DynamicMemoryAllocator()
 {
-	DEBUG_ASSERTCRASH(m_usedBlocksInDma == 0, ("destroying a nonempty dma"));
+	DEBUG_ASSERTCRASH(m_usedBlocksInDma.load(std::memory_order_relaxed) == 0, ("destroying a nonempty dma"));
 
 	/// @todo this may cause double-destruction of the subpools -- test & fix
 	for (Int i = 0; i < m_numPools; i++)
@@ -2177,7 +2178,10 @@ void DynamicMemoryAllocator::debugIgnoreLeaksForThisBlock(void* pBlockPtr)
 */
 void *DynamicMemoryAllocator::allocateBytesDoNotZeroImplementation(Int numBytes DECLARE_LITERALSTRING_ARG2)
 {
+// GeneralsX @performance Mr. Meeseeks 25/12/2026 Avoid nested double-locking on pooled DMA allocations in release builds.
+#if defined(MEMORYPOOL_DEBUG) || defined(MEMORYPOOL_CHECKPOINTING) || defined(MEMORYPOOL_CHECK_BLOCK_OWNERSHIP)
 	ScopedCriticalSection scopedCriticalSection(TheDmaCriticalSection);
+#endif
 
 	void *result = nullptr;
 
@@ -2209,6 +2213,9 @@ void *DynamicMemoryAllocator::allocateBytesDoNotZeroImplementation(Int numBytes 
 	}
 	else
 	{
+#if !(defined(MEMORYPOOL_DEBUG) || defined(MEMORYPOOL_CHECKPOINTING) || defined(MEMORYPOOL_CHECK_BLOCK_OWNERSHIP))
+		ScopedCriticalSection scopedCriticalSection(TheDmaCriticalSection);
+#endif
 		// too big for our pools -- just go right to the metal.
 		MemoryPoolSingleBlock *block = MemoryPoolSingleBlock::rawAllocateSingleBlock(&m_rawBlocks, numBytes, m_factory PASS_LITERALSTRING_ARG2);
 
@@ -2251,8 +2258,8 @@ void *DynamicMemoryAllocator::allocateBytesDoNotZeroImplementation(Int numBytes 
 }
 #endif // MEMORYPOOL_DEBUG
 
-	++m_usedBlocksInDma;
-	DEBUG_ASSERTCRASH(m_usedBlocksInDma >= 0, ("negative count for m_usedBlocksInDma"));
+	m_usedBlocksInDma.fetch_add(1, std::memory_order_relaxed);
+	DEBUG_ASSERTCRASH(m_usedBlocksInDma.load(std::memory_order_relaxed) >= 0, ("negative count for m_usedBlocksInDma"));
 #ifdef MEMORYPOOL_DEBUG
 	#ifdef USE_FILLER_VALUE
 	{
@@ -2264,7 +2271,7 @@ void *DynamicMemoryAllocator::allocateBytesDoNotZeroImplementation(Int numBytes 
 
 #if defined(RTS_DEBUG)
   // check alignment
-  if (unsigned(result)&3)
+  if ((size_t)result & (MEM_BOUND_ALIGNMENT-1))
     throw ERROR_OUT_OF_MEMORY;
 #endif
 
@@ -2288,12 +2295,14 @@ void *DynamicMemoryAllocator::allocateBytesImplementation(Int numBytes DECLARE_L
 /**
 	free a chunk-o-bytes allocated by this dma. it's ok to pass null.
 */
-void DynamicMemoryAllocator::freeBytes(void* pBlockPtr)
+void DynamicMemoryAllocator::freeBytes(void* pBlockPtr) noexcept
 {
 	if (!pBlockPtr)
 		return;
 
+#if defined(MEMORYPOOL_DEBUG) || defined(MEMORYPOOL_CHECKPOINTING) || defined(MEMORYPOOL_CHECK_BLOCK_OWNERSHIP)
 	ScopedCriticalSection scopedCriticalSection(TheDmaCriticalSection);
+#endif
 
 #ifdef MEMORYPOOL_CHECK_BLOCK_OWNERSHIP
 	DEBUG_ASSERTCRASH(debugIsBlockInDma(pBlockPtr), ("block is not in this dma"));
@@ -2355,13 +2364,18 @@ void DynamicMemoryAllocator::freeBytes(void* pBlockPtr)
 		block->debugMarkBlockAsFree();
 #endif
 
-		block->removeBlockFromList(&m_rawBlocks);
+		{
+#if !(defined(MEMORYPOOL_DEBUG) || defined(MEMORYPOOL_CHECKPOINTING) || defined(MEMORYPOOL_CHECK_BLOCK_OWNERSHIP))
+			ScopedCriticalSection scopedCriticalSection(TheDmaCriticalSection);
+#endif
+			block->removeBlockFromList(&m_rawBlocks);
+		}
 
 		::sysFree((void *)block);
 
 	}
-	--m_usedBlocksInDma;
-	DEBUG_ASSERTCRASH(m_usedBlocksInDma >= 0, ("negative count for m_usedBlocksInDma"));
+	m_usedBlocksInDma.fetch_sub(1, std::memory_order_relaxed);
+	DEBUG_ASSERTCRASH(m_usedBlocksInDma.load(std::memory_order_relaxed) >= 0, ("negative count for m_usedBlocksInDma"));
 
 #ifdef INTENSE_DMA_BOOKKEEPING
 	if (isMemoryManagerOfficiallyInited() && doingIntenseDMA == 0)
@@ -2404,7 +2418,7 @@ void DynamicMemoryAllocator::reset()
 	while (m_rawBlocks)
 		freeBytes(m_rawBlocks->getUserData());
 
-	m_usedBlocksInDma = 0;
+	m_usedBlocksInDma.store(0, std::memory_order_relaxed);
 }
 
 //-----------------------------------------------------------------------------
@@ -2667,7 +2681,7 @@ MemoryPool *MemoryPoolFactory::createMemoryPool(const char *poolName, Int alloca
 	MemoryPool *pool = findMemoryPool(poolName);
 	if (pool)
 	{
-		DEBUG_ASSERTCRASH(allocationSize == pool->getAllocationSize(), ("pool size mismatch"));
+		DEBUG_ASSERTCRASH(::roundUpMemBound(allocationSize) == pool->getAllocationSize(), ("pool size mismatch"));
 		return pool;
 	}
 
@@ -3252,12 +3266,52 @@ void MemoryPoolFactory::debugMemoryReport(Int flags, Int startCheckpoint, Int en
 // GLOBAL FUNCTIONS
 //-----------------------------------------------------------------------------
 
+// GeneralsX @bugfix fbraz 14/12/2026 Use system malloc/free for global operator new/delete when GAMEMEMORY_SYSTEM_NEW_OPERATORS is defined (e.g. MapEditorEngine shared library loaded by Qt on macOS/Linux).
+#if defined(DEBUG_CRASHING) && !defined(GAMEMEMORY_SYSTEM_NEW_OPERATORS)
 static int theLinkTester = 0;
+void verifyLinkTester()
+{
+	char* linktest;
+
+	theLinkTester = 0;
+
+	linktest = new char;
+	delete linktest;
+
+	linktest = new char[8];
+	delete [] linktest;
+
+	linktest = new char('\0');
+	delete linktest;
+
+#ifdef MEMORYPOOL_OVERRIDE_MALLOC
+	linktest = (char*)malloc(1);
+	free(linktest);
+
+	linktest = (char*)calloc(1,1);
+	free(linktest);
+#endif
+
+#ifdef MEMORYPOOL_OVERRIDE_MALLOC
+	if (theLinkTester != 10)
+#else
+	if (theLinkTester != 6)
+#endif
+	{
+		DEBUG_CRASH(("Wrong operator new/delete linked in! Fix this..."));
+	}
+}
+#define VERIFY_LINK_TESTER() verifyLinkTester()
+#define LINK_TESTER_INCREMENT() ++theLinkTester
+#else
+#define VERIFY_LINK_TESTER()
+#define LINK_TESTER_INCREMENT()
+#endif
 
 //-----------------------------------------------------------------------------
 void* STLSpecialAlloc::allocate(size_t __n)
 {
-	++theLinkTester;
+	LINK_TESTER_INCREMENT();
 	preMainInitMemoryManager();
 	DEBUG_ASSERTCRASH(TheDynamicMemoryAllocator != nullptr, ("must init memory manager before calling global operator new"));
 	return TheDynamicMemoryAllocator->allocateBytes(__n, "STL_");
@@ -3266,43 +3320,23 @@ void* STLSpecialAlloc::allocate(size_t __n)
 //-----------------------------------------------------------------------------
 void STLSpecialAlloc::deallocate(void* __p, size_t)
 {
-	++theLinkTester;
-	preMainInitMemoryManager();
+	LINK_TESTER_INCREMENT();
 	DEBUG_ASSERTCRASH(TheDynamicMemoryAllocator != nullptr, ("must init memory manager before calling global operator new"));
 	TheDynamicMemoryAllocator->freeBytes(__p);
 }
 
-// GeneralsX @build FadiLabib 06/07/2026 Android shared-libc++ allocator reconciliation.
-//
-// The engine overrides the *global* operator new/delete to route every allocation
-// through TheDynamicMemoryAllocator (the game pool). On Windows/Linux/macOS this is
-// safe even with a shared libc++, because those dynamic loaders use a single flat
-// symbol namespace: the game's strong operator new/delete interpose libc++'s, so the
-// C++ runtime and the game share ONE allocator.
-//
-// Android's bionic linker does NOT do that. Symbol resolution is per-DSO: libc++_shared.so
-// resolves operator new/delete to its OWN internal (bionic malloc/free) definitions and
-// never looks them up in libmain.so. So under ANDROID_STL=c++_shared a std::string /
-// std::filesystem buffer allocated by libmain (game pool) but grown/freed inside
-// libc++_shared.so is passed to bionic je_free() -> SIGSEGV (observed crashing in
-// std::__ndk1::basic_string::append <- std::filesystem::path::operator/= <-
-// GlobalData::BuildUserDataPathFromRegistry). There is no way to make bionic route
-// libc++_shared's internal frees back into the game pool.
-//
-// The only consistent choice on Android is to make libmain's global operator new/delete
-// use the SAME allocator libc++_shared uses: bionic malloc/free. The game pool is still
-// used by MemoryPoolObject subclasses and direct DynamicMemoryAllocator calls (those are
-// self-contained and never cross into libc++). Only the global channel changes here.
+// GeneralsX @bugfix Mr. Meeseeks 25/12/2026 Prevent ThinLTO/dead-strip from exporting operator new without operator delete (breaks dyld interposition with external dylibs like libprotobuf).
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(GAMEMEMORY_SYSTEM_NEW_OPERATORS)
+#define GAMEMEMORY_EXPORT_ALLOC __attribute__((used, visibility("default")))
+#else
+#define GAMEMEMORY_EXPORT_ALLOC
+#endif
+
+// GeneralsX @build FadiLabib 06/07/2026 Android shared-libc++ allocator reconciliation:
+// bionic uses per-DSO symbol resolution, so libc++_shared.so cannot interpose into libmain.so.
+// Use calloc(1, size) / free(p) on Android to share bionic's allocator while preserving zero-init.
 #ifdef __ANDROID__
 	#include <cstdlib>
-	// GeneralsX @android FadiLabib 07/07/2026 - Use calloc (zero-initialized) not malloc.
-	// The desktop/iOS global new routes through DynamicMemoryAllocator::allocateBytes, which
-	// memset()s the block to 0 (see allocateBytesImplementation). The ZH codebase pervasively
-	// relies on `new` returning zeroed storage (many ctors leave members uninitialized and
-	// assume 0). Bionic malloc returns dirty memory, so on Android those members held stale
-	// heap bytes (e.g. reused INI-string data) -> garbage pointers -> SIGSEGV cascades during
-	// GameEngine::init / shell-map object creation (Pathfinder::reset, Object/Player power).
-	// calloc keeps the same bionic allocator (::free stays valid) while restoring zero-init.
 	#define GX_GLOBAL_ALLOC(size) (::calloc(1, (size)))
 	#define GX_GLOBAL_FREE(p)     (::free(p))
 #else
@@ -3310,14 +3344,51 @@ void STLSpecialAlloc::deallocate(void* __p, size_t)
 	#define GX_GLOBAL_FREE(p)     (TheDynamicMemoryAllocator->freeBytes(p))
 #endif
 
+#ifdef GAMEMEMORY_SYSTEM_NEW_OPERATORS
+void *operator new(size_t size)
+{
+	void *p = ::calloc(1, size ? size : 1);
+	if (!p)
+		throw std::bad_alloc();
+	return p;
+}
+
+void *operator new[](size_t size)
+{
+	void *p = ::calloc(1, size ? size : 1);
+	if (!p)
+		throw std::bad_alloc();
+	return p;
+}
+
+void operator delete(void *p) noexcept
+{
+	::free(p);
+}
+
+void operator delete(void *p, size_t) noexcept
+{
+	::free(p);
+}
+
+void operator delete[](void *p) noexcept
+{
+	::free(p);
+}
+
+void operator delete[](void *p, size_t) noexcept
+{
+	::free(p);
+}
+#else // !GAMEMEMORY_SYSTEM_NEW_OPERATORS
 //-----------------------------------------------------------------------------
 /**
 	overload for global operator new; send requests to TheDynamicMemoryAllocator
 	(or bionic malloc on Android — see note above).
 */
-void *operator new(size_t size)
+GAMEMEMORY_EXPORT_ALLOC void *operator new(size_t size)
 {
-	++theLinkTester;
+	LINK_TESTER_INCREMENT();
 	preMainInitMemoryManager();
 	DEBUG_ASSERTCRASH(TheDynamicMemoryAllocator != nullptr, ("must init memory manager before calling global operator new"));
 	return GX_GLOBAL_ALLOC(size);
@@ -3327,9 +3398,9 @@ void *operator new(size_t size)
 /**
 	overload for global operator new[]; send requests to TheDynamicMemoryAllocator.
 */
-void *operator new[](size_t size)
+GAMEMEMORY_EXPORT_ALLOC void *operator new[](size_t size)
 {
-	++theLinkTester;
+	LINK_TESTER_INCREMENT();
 	preMainInitMemoryManager();
 	DEBUG_ASSERTCRASH(TheDynamicMemoryAllocator != nullptr, ("must init memory manager before calling global operator new"));
 	return GX_GLOBAL_ALLOC(size);
@@ -3339,10 +3410,20 @@ void *operator new[](size_t size)
 /**
 	overload for global operator delete; send requests to TheDynamicMemoryAllocator.
 */
-void operator delete(void *p)
+GAMEMEMORY_EXPORT_ALLOC void operator delete(void *p)
 {
-	++theLinkTester;
-	preMainInitMemoryManager();
+	LINK_TESTER_INCREMENT();
+	if (p == nullptr)
+		return;
+	DEBUG_ASSERTCRASH(TheDynamicMemoryAllocator != nullptr, ("must init memory manager before calling global operator delete"));
+	GX_GLOBAL_FREE(p);
+}
+
+GAMEMEMORY_EXPORT_ALLOC void operator delete(void *p, size_t)
+{
+	LINK_TESTER_INCREMENT();
+	if (p == nullptr)
+		return;
 	DEBUG_ASSERTCRASH(TheDynamicMemoryAllocator != nullptr, ("must init memory manager before calling global operator delete"));
 	GX_GLOBAL_FREE(p);
 }
@@ -3351,34 +3432,24 @@ void operator delete(void *p)
 /**
 	overload for global operator delete[]; send requests to TheDynamicMemoryAllocator.
 */
-void operator delete[](void *p)
+GAMEMEMORY_EXPORT_ALLOC void operator delete[](void *p)
 {
-	++theLinkTester;
-	preMainInitMemoryManager();
+	LINK_TESTER_INCREMENT();
+	if (p == nullptr)
+		return;
 	DEBUG_ASSERTCRASH(TheDynamicMemoryAllocator != nullptr, ("must init memory manager before calling global operator delete"));
 	GX_GLOBAL_FREE(p);
 }
 
-//-----------------------------------------------------------------------------
-// GeneralsX @build FadiLabib 06/07/2026 C++14 sized operator delete. Under
-// ANDROID_STL=c++_shared, libc++_shared.so calls the sized delete(void*, size_t);
-// if the game does not define it, the shared libc++'s OWN sized delete runs. These
-// must free through the same allocator as global operator new (bionic on Android).
-void operator delete(void *p, size_t) noexcept
+GAMEMEMORY_EXPORT_ALLOC void operator delete[](void *p, size_t)
 {
-	++theLinkTester;
-	preMainInitMemoryManager();
+	LINK_TESTER_INCREMENT();
+	if (p == nullptr)
+		return;
 	DEBUG_ASSERTCRASH(TheDynamicMemoryAllocator != nullptr, ("must init memory manager before calling global operator delete"));
 	GX_GLOBAL_FREE(p);
 }
-
-void operator delete[](void *p, size_t) noexcept
-{
-	++theLinkTester;
-	preMainInitMemoryManager();
-	DEBUG_ASSERTCRASH(TheDynamicMemoryAllocator != nullptr, ("must init memory manager before calling global operator delete"));
-	GX_GLOBAL_FREE(p);
-}
+#endif // GAMEMEMORY_SYSTEM_NEW_OPERATORS
 
 //-----------------------------------------------------------------------------
 /**
@@ -3386,7 +3457,11 @@ void operator delete[](void *p, size_t) noexcept
 */
 void* operator new(size_t size, const char * fname, int)
 {
-	++theLinkTester;
+#ifdef GAMEMEMORY_SYSTEM_NEW_OPERATORS
+	(void)fname;
+	return ::operator new(size);
+#else
+	LINK_TESTER_INCREMENT();
 	preMainInitMemoryManager();
 	DEBUG_ASSERTCRASH(TheDynamicMemoryAllocator != nullptr, ("must init memory manager before calling global operator new"));
 #ifdef __ANDROID__
@@ -3395,6 +3470,7 @@ void* operator new(size_t size, const char * fname, int)
 	return TheDynamicMemoryAllocator->allocateBytesImplementation(size, fname);
 #else
 	return TheDynamicMemoryAllocator->allocateBytesImplementation(size);
+#endif
 #endif
 }
 
@@ -3404,10 +3480,15 @@ void* operator new(size_t size, const char * fname, int)
 */
 void operator delete(void * p, const char *, int)
 {
-	++theLinkTester;
-	preMainInitMemoryManager();
+#ifdef GAMEMEMORY_SYSTEM_NEW_OPERATORS
+	::operator delete(p);
+#else
+	LINK_TESTER_INCREMENT();
+	if (p == nullptr)
+		return;
 	DEBUG_ASSERTCRASH(TheDynamicMemoryAllocator != nullptr, ("must init memory manager before calling global operator delete"));
 	GX_GLOBAL_FREE(p);
+#endif
 }
 
 //-----------------------------------------------------------------------------
@@ -3416,7 +3497,11 @@ void operator delete(void * p, const char *, int)
 */
 void* operator new[](size_t size, const char * fname, int)
 {
-	++theLinkTester;
+#ifdef GAMEMEMORY_SYSTEM_NEW_OPERATORS
+	(void)fname;
+	return ::operator new[](size);
+#else
+	LINK_TESTER_INCREMENT();
 	preMainInitMemoryManager();
 	DEBUG_ASSERTCRASH(TheDynamicMemoryAllocator != nullptr, ("must init memory manager before calling global operator new"));
 #ifdef __ANDROID__
@@ -3426,6 +3511,7 @@ void* operator new[](size_t size, const char * fname, int)
 #else
 	return TheDynamicMemoryAllocator->allocateBytesImplementation(size);
 #endif
+#endif
 }
 
 //-----------------------------------------------------------------------------
@@ -3434,10 +3520,15 @@ void* operator new[](size_t size, const char * fname, int)
 */
 void operator delete[](void * p, const char *, int)
 {
-	++theLinkTester;
-	preMainInitMemoryManager();
+#ifdef GAMEMEMORY_SYSTEM_NEW_OPERATORS
+	::operator delete[](p);
+#else
+	LINK_TESTER_INCREMENT();
+	if (p == nullptr)
+		return;
 	DEBUG_ASSERTCRASH(TheDynamicMemoryAllocator != nullptr, ("must init memory manager before calling global operator delete"));
 	GX_GLOBAL_FREE(p);
+#endif
 }
 
 //-----------------------------------------------------------------------------
@@ -3451,7 +3542,7 @@ void operator delete[](void * p, const char *, int)
 #include <new>
 #include <cstdlib>
 
-void *operator new(size_t size, std::align_val_t alignment)
+GAMEMEMORY_EXPORT_ALLOC void *operator new(size_t size, std::align_val_t alignment)
 {
 	void *p = nullptr;
 	if (::posix_memalign(&p, static_cast<size_t>(alignment), size) != 0)
@@ -3459,7 +3550,7 @@ void *operator new(size_t size, std::align_val_t alignment)
 	return p;
 }
 
-void *operator new[](size_t size, std::align_val_t alignment)
+GAMEMEMORY_EXPORT_ALLOC void *operator new[](size_t size, std::align_val_t alignment)
 {
 	void *p = nullptr;
 	if (::posix_memalign(&p, static_cast<size_t>(alignment), size) != 0)
@@ -3467,22 +3558,22 @@ void *operator new[](size_t size, std::align_val_t alignment)
 	return p;
 }
 
-void operator delete(void *p, std::align_val_t) noexcept
+GAMEMEMORY_EXPORT_ALLOC void operator delete(void *p, std::align_val_t) noexcept
 {
 	::free(p);
 }
 
-void operator delete[](void *p, std::align_val_t) noexcept
+GAMEMEMORY_EXPORT_ALLOC void operator delete[](void *p, std::align_val_t) noexcept
 {
 	::free(p);
 }
 
-void operator delete(void *p, size_t, std::align_val_t) noexcept
+GAMEMEMORY_EXPORT_ALLOC void operator delete(void *p, size_t, std::align_val_t) noexcept
 {
 	::free(p);
 }
 
-void operator delete[](void *p, size_t, std::align_val_t) noexcept
+GAMEMEMORY_EXPORT_ALLOC void operator delete[](void *p, size_t, std::align_val_t) noexcept
 {
 	::free(p);
 }
@@ -3492,7 +3583,7 @@ void operator delete[](void *p, size_t, std::align_val_t) noexcept
 #ifdef MEMORYPOOL_OVERRIDE_MALLOC
 void *calloc(size_t a, size_t b)
 {
-	++theLinkTester;
+	LINK_TESTER_INCREMENT();
 	preMainInitMemoryManager();
 	DEBUG_ASSERTCRASH(TheDynamicMemoryAllocator != nullptr, ("must init memory manager"));
 	return TheDynamicMemoryAllocator->allocateBytes(a * b, "calloc");
@@ -3503,8 +3594,9 @@ void *calloc(size_t a, size_t b)
 #ifdef MEMORYPOOL_OVERRIDE_MALLOC
 void  free(void * p)
 {
-	++theLinkTester;
-	preMainInitMemoryManager();
+	LINK_TESTER_INCREMENT();
+	if (p == nullptr)
+		return;
 	DEBUG_ASSERTCRASH(TheDynamicMemoryAllocator != nullptr, ("must init memory manager"));
 	TheDynamicMemoryAllocator->freeBytes(p);
 }
@@ -3514,7 +3606,7 @@ void  free(void * p)
 #ifdef MEMORYPOOL_OVERRIDE_MALLOC
 void *malloc(size_t a)
 {
-	++theLinkTester;
+	LINK_TESTER_INCREMENT();
 	preMainInitMemoryManager();
 	DEBUG_ASSERTCRASH(TheDynamicMemoryAllocator != nullptr, ("must init memory manager"));
 	return TheDynamicMemoryAllocator->allocateBytesDoNotZero(a, "malloc");
@@ -3547,7 +3639,7 @@ void initMemoryManager()
 		userMemoryManagerInitPools();
 		thePreMainInitFlag = false;
 
-		DEBUG_INIT(DEBUG_FLAGS_DEFAULT);
+		GAME_DEBUG_INIT(DEBUG_FLAGS_DEFAULT);
 		DEBUG_LOG(("*** Initialized the Memory Manager"));
 	}
 	else
@@ -3562,35 +3654,7 @@ void initMemoryManager()
 		}
 	}
 
-	char* linktest;
-
-	theLinkTester = 0;
-
-	linktest = new char;
-	delete linktest;
-
-	linktest = new char[8];
-	delete [] linktest;
-
-	linktest = new char('\0');
-	delete linktest;
-
-#ifdef MEMORYPOOL_OVERRIDE_MALLOC
-	linktest = (char*)malloc(1);
-	free(linktest);
-
-	linktest = (char*)calloc(1,1);
-	free(linktest);
-#endif
-
-#ifdef MEMORYPOOL_OVERRIDE_MALLOC
-	if (theLinkTester != 10)
-#else
-	if (theLinkTester != 6)
-#endif
-	{
-		DEBUG_CRASH(("Wrong operator new/delete linked in! Fix this..."));
-	}
+	VERIFY_LINK_TESTER();
 
 	theMainInitFlag = true;
 
@@ -3608,11 +3672,13 @@ Bool isMemoryManagerOfficiallyInited()
 	This is only called if memory is allocated prior to the normal call to initMemoryManager
 	(generally via a static C++ ctor).
 */
-static void preMainInitMemoryManager()
+#if defined(_MSC_VER) && _MSC_VER < 1300
+#pragma auto_inline(off)
+#endif
+static NOINLINE void preMainInitMemoryManagerImpl()
 {
 	if (TheMemoryPoolFactory == nullptr)
 	{
-
 		Int numSubPools;
 		const PoolInitRec *pParms;
 		userMemoryManagerGetDmaParms(&numSubPools, &pParms);
@@ -3623,10 +3689,13 @@ static void preMainInitMemoryManager()
 		userMemoryManagerInitPools();
 		thePreMainInitFlag = true;
 
-		DEBUG_INIT(DEBUG_FLAGS_DEFAULT);
+		GAME_DEBUG_INIT(DEBUG_FLAGS_DEFAULT);
 		DEBUG_LOG(("*** Initialized the Memory Manager prior to main!"));
 	}
 }
+#if defined(_MSC_VER) && _MSC_VER < 1300
+#pragma auto_inline(on)
+#endif
 
 //-----------------------------------------------------------------------------
 /**
@@ -3676,10 +3745,10 @@ void shutdownMemoryManager()
 //-----------------------------------------------------------------------------
 void* createW3DMemPool(const char *poolName, int allocationSize)
 {
-	++theLinkTester;
+	LINK_TESTER_INCREMENT();
 	preMainInitMemoryManager();
 	MemoryPool* pool = TheMemoryPoolFactory->createMemoryPool(poolName, allocationSize, 0, 0);
-	DEBUG_ASSERTCRASH(pool && pool->getAllocationSize() == allocationSize, ("bad w3d pool"));
+	DEBUG_ASSERTCRASH(pool && pool->getAllocationSize() == ::roundUpMemBound(allocationSize), ("bad w3d pool"));
 	return pool;
 }
 
@@ -3687,7 +3756,7 @@ void* createW3DMemPool(const char *poolName, int allocationSize)
 void* allocateFromW3DMemPool(void* pool, int allocationSize)
 {
 	DEBUG_ASSERTCRASH(pool, ("pool is null"));
-	DEBUG_ASSERTCRASH(pool && ((MemoryPool*)pool)->getAllocationSize() == allocationSize, ("bad w3d pool size %s",((MemoryPool*)pool)->getPoolName()));
+	DEBUG_ASSERTCRASH(pool && ((MemoryPool*)pool)->getAllocationSize() == ::roundUpMemBound(allocationSize), ("bad w3d pool size %s",((MemoryPool*)pool)->getPoolName()));
 	return ((MemoryPool*)pool)->allocateBlock("allocateFromW3DMemPool");
 }
 
@@ -3695,7 +3764,7 @@ void* allocateFromW3DMemPool(void* pool, int allocationSize)
 void* allocateFromW3DMemPool(void* pool, int allocationSize, const char* msg, int unused)
 {
 	DEBUG_ASSERTCRASH(pool, ("pool is null"));
-	DEBUG_ASSERTCRASH(pool && ((MemoryPool*)pool)->getAllocationSize() == allocationSize, ("bad w3d pool size %s",((MemoryPool*)pool)->getPoolName()));
+	DEBUG_ASSERTCRASH(pool && ((MemoryPool*)pool)->getAllocationSize() == ::roundUpMemBound(allocationSize), ("bad w3d pool size %s",((MemoryPool*)pool)->getPoolName()));
 	return ((MemoryPool*)pool)->allocateBlock(msg);
 }
 
@@ -3705,3 +3774,5 @@ void freeFromW3DMemPool(void* pool, void* p)
 	DEBUG_ASSERTCRASH(pool, ("pool is null"));
 	((MemoryPool*)pool)->freeBlock(p);
 }
+
+#endif // DISABLE_GAMEMEMORY

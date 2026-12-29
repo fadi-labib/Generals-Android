@@ -105,10 +105,7 @@ protected:
 	Int m_numMaxVisibleCellsY;				///<maximum number of shroud cells that can be visible
 	Real m_cellWidth;						///<spacing between adjacent cells
 	Real m_cellHeight;						///<spacing between adjacent cells
-	Byte *m_shroudData;						///<holds amount of shroud per cell.
-	IDirect3DSurface8 *m_pSrcTexture;		///<stores sysmem copy of visible shroud.
-	void *m_srcTextureData;					///<pointer to shroud data
-	UnsignedInt m_srcTexturePitch;			///<width (in bytes) of shroud data buffer.
+	UnsignedShort *m_shroudData;			///<sysmem copy of visible shroud.
 	TextureClass *m_pDstTexture;			///<stores vidmem copy of visible shroud.
 	Int m_dstTextureWidth;					///<dimensions of m_pDstTexture
 	Int m_dstTextureHeight;					///<dimensions of m_pDstTexture
@@ -117,6 +114,13 @@ protected:
 	Real m_drawOriginY;
 	Bool m_drawFogOfWar;					///<switch to draw alternate fog style instead of solid black
 	Bool m_clearDstTexture;				///<flag indicating we must clear video memory destination texture
+	Bool m_shroudDirty;					///<flag indicating sysmem shroud data changed since last texture upload
+	Int m_dirtyMinX;					///<inclusive dirty cell bounds for partial uploads
+	Int m_dirtyMinY;
+	Int m_dirtyMaxX;
+	Int m_dirtyMaxY;
+	void markDirtyCell(Int x, Int y);
+	void markAllDirty();
 	W3DShroudLevel m_boderShroudLevel;			///<color used to clear the shroud border
 	W3DShroudLevel *m_finalFogData;			///<copy of logical shroud in an easier to access array.
 	W3DShroudLevel *m_currentFogData;		///<copy of intermediate logical shroud while it's interpolated.

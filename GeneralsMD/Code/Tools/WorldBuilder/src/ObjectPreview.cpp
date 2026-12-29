@@ -19,9 +19,9 @@
 // ObjectPreview.cpp : implementation file
 //
 
-#include <rinfo.h>
-#include <camera.h>
-#include <light.h>
+#include <WW3D2/rinfo.h>
+#include <WW3D2/camera.h>
+#include <WW3D2/light.h>
 
 #include "StdAfx.h"
 #include "resource.h"
@@ -47,6 +47,7 @@
 
 #include "W3DDevice/GameClient/W3DAssetManager.h"
 #include "WW3D2/dx8wrapper.h"
+#include "WW3D2/Renderer.h"
 #include "WWLib/TARGA.h"
 
 /////////////////////////////////////////////////////////////////////////////
@@ -124,7 +125,7 @@ static UnsignedByte * saveSurface(IDirect3DSurface8 *surface)
 	targ.Header.Height=height;
 	targ.Header.PixelDepth=24;
 	targ.Header.ImageType=TGA_TRUECOLOR;
-	targ.SetImage(image);
+	targ.SetImage(image, sizeof(image));
 	targ.YFlip();
 
 	targ.Save("ObjectPreview.tga",TGAF_IMAGE,false);
@@ -218,7 +219,7 @@ static UnsignedByte * generatePreview( const ThingTemplate *tt )
 			}
 
 			// Set the render target
-			DX8Wrapper::Set_Render_Target_With_Z(objectTexture);
+			Renderer::Set_Render_Target_With_Z(objectTexture);
 
 			// create the camera
 			Bool orthoCamera = false;
@@ -234,29 +235,34 @@ static UnsignedByte * generatePreview( const ThingTemplate *tt )
 			if (orthoCamera)
 				camera->Set_Projection_Type( CameraClass::ORTHO );
 
+			UnsignedByte *data = nullptr;
 			// Clear the backbuffer
-			WW3D::Begin_Render(true,true,Vector3(0.5f,0.5f,0.5f));
-			//WW3D::Begin_Render(true,true,Vector3(1.0f,1.0f,1.0f));
+			WW3DErrorType renderResult = WW3D::Begin_Render(true,true,Vector3(0.5f,0.5f,0.5f));
+			if (renderResult == WW3D_ERROR_OK)
+			{
+				RenderInfoClass rinfo(*camera);
+				LightEnvironmentClass lightEnv;
+				rinfo.light_environment = &lightEnv;
+				lightEnv.Reset(Vector3(0.0f, 0.0f, 0.0f), Vector3(1.0f, 1.0f, 1.0f));
 
-			RenderInfoClass rinfo(*camera);
-			LightEnvironmentClass lightEnv;
-			rinfo.light_environment = &lightEnv;
-			lightEnv.Reset(Vector3(0.0f, 0.0f, 0.0f), Vector3(1.0f, 1.0f, 1.0f));
+				WW3D::Render(*model, rinfo);
 
-			WW3D::Render(*model, rinfo);
-
-			WW3D::End_Render(false);
+				WW3D::End_Render(false);
+			}
 
 			// Change the rendertarget back to the main backbuffer
-			DX8Wrapper::Set_Render_Target((IDirect3DSurface8 *)nullptr);
+			Renderer::Set_Default_Render_Target();
 
-			SurfaceClass *surface = objectTexture->Get_Surface_Level();
-			UnsignedByte *data = saveSurface(surface->Peek_D3D_Surface());
-
-			REF_PTR_RELEASE(surface);
+			if (renderResult == WW3D_ERROR_OK)
+			{
+				SurfaceClass *surface = objectTexture->Get_Surface_Level();
+				data = saveSurface(surface->Peek_D3D_Surface());
+				REF_PTR_RELEASE(surface);
+			}
 
 			REF_PTR_RELEASE(objectTexture);
 			REF_PTR_RELEASE(camera);
+			model->Release_Ref();
 			return data;
 		}
 	}

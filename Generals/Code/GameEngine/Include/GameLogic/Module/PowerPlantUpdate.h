@@ -29,6 +29,8 @@
 
 #pragma once
 
+#include "Common/SimulationValue.h"
+
 // USER INCLUDES //////////////////////////////////////////////////////////////////////////////////
 #include "GameLogic/Module/UpdateModule.h"
 
@@ -49,13 +51,13 @@ public:
 		{
 
 			{ "RodsExtendTime", INI::parseDurationUnsignedInt, nullptr, offsetof( PowerPlantUpdateModuleData, m_rodsExtendTime ) },
-			{ 0, 0, 0, 0 }
+			{ nullptr, nullptr, nullptr, 0 }
 		};
     p.add(dataFieldParse);
 
 	}
 
-  UnsignedInt m_rodsExtendTime;  ///< in frames, time it takes the rods to be built
+  SimulationFrameValue<UnsignedInt> m_rodsExtendTime;  ///< in frames, time it takes the rods to be built
 
 };
 

@@ -12,6 +12,7 @@ Scripts for Linux native and Docker-based builds:
 - `docker-configure-linux.sh` - Configure CMake for Linux build
 - `docker-build-linux-zh.sh` - Build GeneralsXZH (Zero Hour) for Linux
 - `docker-build-linux-generals.sh` - Build GeneralsX (base game) for Linux
+- `docker-build-linux-worldbuilder.sh` - Build WorldBuilderX (MapEditor + MapEditorEngine) for Linux
 - `docker-build-mingw-zh.sh` - Cross-compile Windows .exe via MinGW in Docker
 - `build-linux-appimage-zh.sh` - Package GeneralsXZH as AppImage (portable single-file Linux distribution)
 - `bundle-linux-zh.sh` - Bundle compiled binaries
@@ -23,14 +24,20 @@ Scripts for Linux native and Docker-based builds:
 - `build-macos-generals.sh` - Configure + build GeneralsX
 - `bundle-macos-zh.sh` - Bundle app
 - `bundle-macos-generals.sh` - Bundle app
+- `bundle-macos-worldbuilder.sh` - Bundle self-signed WorldBuilderX.app into `macos-arm64-WorldBuilderX.zip`
 - `deploy-macos-zh.sh` - Deploy binaries
 - `deploy-macos-generals.sh` - Deploy binaries
 - `run-macos-zh.sh` - Launch the game
 
-#### `build/windows/` - Windows Build (Pending)
-Reserved for modern Windows toolchain (VS2022 + SDL3 + DXVK + OpenAL)
+#### `build/windows/` - Windows x64 Build
+- `build-windows-zh.ps1` - Configure and build `GeneralsXZH.exe` (`win64` preset)
+- `build-windows-generals.ps1` - Configure and build `GeneralsX.exe` (`win64` preset)
+- `deploy-windows-zh.ps1` - Stage `GeneralsXZH.exe`, vcpkg DLLs, SDL3 DLLs, `generalsx.big`, and fonts
+- `deploy-windows-generals.ps1` - Stage `GeneralsX.exe` runtime bundle
 
 ### `env/` - Environment Setup
+
+- `setup-assets.sh` - Find the Steam copy of the game on Linux, copy the game data to `~/GeneralsX/GeneralsZH` and `~/GeneralsX/Generals`, and validate the result. `--from <dir>` takes a folder instead of searching Steam, `--validate` only checks an existing setup, `--dry-run` shows the plan without writing.
 
 #### `env/docker/` - Docker Configuration
 - `docker-build-images.sh` - Build pre-configured Docker images (Linux + MinGW)
@@ -57,6 +64,8 @@ Utilities for large-scale code refactoring and fixes:
 - `unify_move_files.py` - Move files between Generals/GeneralsMD/Core with CMakeLists.txt updates
 
 ### `qa/` - Quality Assurance & Testing
+
+- `test_setup_assets.sh` - Test suite for `env/setup-assets.sh` (builds fake Steam libraries in a temporary folder, needs no game data)
 
 #### `qa/smoke/` - Smoke Tests
 - `docker-smoke-test-zh.sh` - Quick startup validation (expects crash, checks init output)
@@ -173,7 +182,7 @@ Scripts support customization:
 
 ```bash
 # Custom Docker image base
-export DOCKER_IMAGE="ubuntu:24.04"
+export DOCKER_IMAGE="ubuntu:26.04"
 ./scripts/build/linux/docker-build-linux-zh.sh
 
 # Flatpak PoC: inject newer libxcb/X11 libs from an external directory

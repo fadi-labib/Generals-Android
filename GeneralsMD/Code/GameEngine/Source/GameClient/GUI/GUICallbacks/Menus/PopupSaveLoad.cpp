@@ -56,6 +56,7 @@
 #include "GameClient/GameText.h"
 #include "GameClient/GameWindowManager.h"
 #include "GameClient/GUICallbacks.h"
+#include "GameClient/SaveLoadFeedback.h"
 #include "GameClient/Shell.h"
 #include "GameLogic/GameLogic.h"
 #include "GameClient/GameWindowTransitions.h"
@@ -103,10 +104,6 @@ static void updateMenuActions()
 	// for loading only, disable the save button, otherwise enable it
 	GameWindow *saveButton = TheWindowManager->winGetWindowFromId( nullptr, buttonSaveKey );
 	DEBUG_ASSERTCRASH( saveButton, ("SaveLoadMenuInit: Unable to find save button") );
-	if( currentLayoutType == SLLT_LOAD_ONLY )
-		saveButton->winEnable( FALSE );
-	else
-		saveButton->winEnable( TRUE );
 
 	// get the games listbox
 	//GameWindow *listboxGames = TheWindowManager->winGetWindowFromId( nullptr, NAMEKEY( "PopupSaveLoad.wnd:ListboxGames" ) );
@@ -116,6 +113,11 @@ static void updateMenuActions()
 	GadgetListBoxGetSelected( listboxGames, &selected );
 	AvailableGameInfo *selectedGameInfo;
 	selectedGameInfo = (AvailableGameInfo *)GadgetListBoxGetItemData( listboxGames, selected );
+	// GeneralsX @feature Captain97r 12/12/2026 Other profiles can be loaded or deleted, but never overwritten.
+	const Bool canSave = !selectedGameInfo ||
+		(selectedGameInfo->saveGameInfo.simulationRate == getSimulationRate() &&
+		 TheGameState->isInSaveDirectory(selectedGameInfo->filename));
+	saveButton->winEnable(currentLayoutType != SLLT_LOAD_ONLY && canSave);
 	GameWindow *buttonLoad = TheWindowManager->winGetWindowFromId( nullptr, buttonLoadKey );
 	buttonLoad->winEnable( selectedGameInfo != nullptr );
 	GameWindow *buttonDelete = TheWindowManager->winGetWindowFromId( nullptr, buttonDeleteKey );
@@ -397,8 +399,12 @@ static void doLoadGame()
 	if( selectedGameInfo == nullptr )
 		return;
 
+	AsciiString filename = selectedGameInfo->filename;
+	SaveCode result = SC_INVALID;
+
 	// when loading a game we also close the quit/esc menu for the user when in-game
-	if( TheShell->isShellActive() == FALSE )
+	// GeneralsX @bugfix fbraz 22/07/2026 Use isPopup to correctly identify if the load menu was invoked from the in-game popup menu or the main menu shell. TheShell->isShellActive() might have already been mutated to FALSE by a prior call to closeSaveMenu().
+	if( isPopup )
 	{
 		destroyQuitMenu();
 //		ToggleQuitMenu();
@@ -417,7 +423,11 @@ static void doLoadGame()
 	// loose these allocated user data pointers attached as listbox item data when the
 	// engine resets
 	//
-	if (TheGameState->loadGame( *selectedGameInfo ) != SC_OK)
+	// GeneralsX @bugfix Captain97r 12/12/2026 Only the pause menu has a live game speed to preserve.
+	result = TheGameState->loadGame( *selectedGameInfo, isPopup );
+
+	presentLoadResult( result, filename );
+	if (result != SC_OK)
 	{
 		if (TheGameLogic->isInGame())
 			TheGameLogic->clearGameData( FALSE );
@@ -462,12 +472,7 @@ static void setEditDescription( GameWindow *editControl )
 												TheCampaignManager->getCurrentMissionNumber() + 1 );
 	else
 	{
-		const char *mapName = TheGlobalData->m_mapName.reverseFind( '\\' );
-
-		if( mapName )
-			defaultDesc.format( L"%S", mapName + 1 );
-		else
-			defaultDesc.format( L"%S", TheGlobalData->m_mapName.str() );
+		defaultDesc.format( L"%S", getFileName( TheGlobalData->m_mapName.str() ) );
 
 		//Keep the extension out of the descriptive name.
 		if( (defaultDesc.getLength() >= 4)  &&  (defaultDesc.getCharAt(defaultDesc.getLength()-4) == '.') )
@@ -714,11 +719,9 @@ WindowMsgHandledType SaveLoadMenuSystem( GameWindow *window, UnsignedInt msg,
 					AvailableGameInfo *selectedGameInfo;
 					selectedGameInfo = (AvailableGameInfo *)GadgetListBoxGetItemData( listboxGames, selected );
 
-					// construct path to filename
-					AsciiString filepath = TheGameState->getFilePathInSaveDirectory(selectedGameInfo->filename);
-
-					// delete the file
-					DeleteFile( filepath.str() );
+					// GeneralsX @feature Captain97r 12/12/2026 The entry identifies its exact slot in Save or 60HzSave.
+					if (selectedGameInfo)
+						DeleteFile(selectedGameInfo->filename.str());
 
 					// repopulate the listbox
 					TheGameState->populateSaveGameListbox( listboxGames, currentLayoutType );
@@ -790,7 +793,7 @@ WindowMsgHandledType SaveLoadMenuSystem( GameWindow *window, UnsignedInt msg,
 					// save the game
 					AsciiString filename;
 					filename = selectedGameInfo->filename;
-					TheGameState->saveGame( filename, selectedGameInfo->saveGameInfo.description, fileType );
+					presentSaveResult( TheGameState->saveGame( filename, selectedGameInfo->saveGameInfo.description, fileType ) );
 
 /*
 					// set the description text entry field to default value
@@ -854,7 +857,7 @@ WindowMsgHandledType SaveLoadMenuSystem( GameWindow *window, UnsignedInt msg,
 				AsciiString filename;
 				if( selectedGameInfo )
 					filename = selectedGameInfo->filename;
-				TheGameState->saveGame( filename, desc, fileType );
+				presentSaveResult( TheGameState->saveGame( filename, desc, fileType ) );
 
 			}
 			else if( controlID == buttonSaveDescCancel )

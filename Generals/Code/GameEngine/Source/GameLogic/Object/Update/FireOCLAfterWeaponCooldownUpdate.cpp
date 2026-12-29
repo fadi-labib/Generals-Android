@@ -51,6 +51,8 @@
 #include "GameLogic/Module/AIUpdate.h"
 #include "GameLogic/Module/BodyModule.h"
 
+#include <Utility/algorithm_adapter.h>
+
 
 //-------------------------------------------------------------------------------------------------
 FireOCLAfterWeaponCooldownUpdateModuleData::FireOCLAfterWeaponCooldownUpdateModuleData()
@@ -58,7 +60,8 @@ FireOCLAfterWeaponCooldownUpdateModuleData::FireOCLAfterWeaponCooldownUpdateModu
 	m_weaponSlot						= PRIMARY_WEAPON;
 	m_minShotsRequired			= 1;
 	m_oclLifetimePerSecond	= 1000;
-	m_oclMaxFrames					= 1000;
+	// GeneralsX @feature Captain97r 26/11/2026 Preserve the maximum lifetime of objects created after the weapon cools down.
+	m_oclMaxFrames					= logicFramesFromBaseFrames(1000);
 	m_ocl										= nullptr;
 }
 
@@ -195,7 +198,7 @@ void FireOCLAfterWeaponCooldownUpdate::fireOCL()
 	Real seconds = (now - m_startFrame) * SECONDS_PER_LOGICFRAME_REAL;
 	seconds *= data->m_oclLifetimePerSecond * 0.001f;
 	UnsignedInt oclFrames = (UnsignedInt)(seconds * LOGICFRAMES_PER_SECOND);
-	oclFrames = MIN( oclFrames, data->m_oclMaxFrames );
+	oclFrames = std::min<UnsignedInt>(data->m_oclMaxFrames, oclFrames);
 
 	ObjectCreationList::create( data->m_ocl, obj, obj, oclFrames );
 

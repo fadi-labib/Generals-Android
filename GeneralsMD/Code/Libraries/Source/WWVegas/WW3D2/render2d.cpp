@@ -34,19 +34,19 @@
  *                                                                                             *
  * 06/26/02 KM Matrix name change to avoid MAX conflicts                                       *
  * 08/05/02 KM Texture class redesign
- *---------------------------------------------------------------------------------------------*
- * Functions:                                                                                  *
  * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - */
 
-#include "always.h"
+#include "WWLib/always.h"
 #include "render2d.h"
-#include "mutex.h"
+#include <cstring>
+#include "WWLib/mutex.h"
 #include "ww3d.h"
+#include "Renderer.h"
 #include "font3d.h"
-#include "rect.h"
+#include "WWMath/rect.h"
 #include "texture.h"
-#include "matrix4.h"
-#include "matrix3d.h"
+#include "WWMath/matrix4.h"
+#include "WWMath/matrix3d.h"
 #include "dx8wrapper.h"
 #include "dx8indexbuffer.h"
 #include "dx8vertexbuffer.h"
@@ -54,8 +54,8 @@
 #include "vertmaterial.h"
 #include "dx8fvf.h"
 #include "dx8caps.h"
-#include "wwprofile.h"
-#include "wwmemlog.h"
+#include "WWDebug/wwprofile.h"
+#include "WWDebug/wwmemlog.h"
 #include "assetmgr.h"
 
 RectClass							Render2DClass::ScreenResolution( 0,0,0,0 );
@@ -203,7 +203,8 @@ void	  Render2DClass::Update_Bias()
 
 	BiasedCoordinateOffset = CoordinateOffset;
 
-	if ( WW3D::Is_Screen_UV_Biased() ) {	// Global bais setting
+	if ( WW3D::Is_Screen_UV_Biased() ) {
+		// Global bais setting
 		Vector2 bais_add( -0.5f ,-0.5f );	// offset by -0.5,-0.5 in pixels
 
 		// Convert from pixels to (-1,1)-(1,-1) units
@@ -228,11 +229,12 @@ Vector2 Render2DClass::Convert_Vert( const Vector2 & v )
 	out.Y = (out.Y - 1.0f) * (Get_Screen_Resolution().Height() * -0.5f);
 
 	// Round to nearest pixel
-	out.X = WWMath::Floor( out.X + 0.5f );
-	out.Y = WWMath::Floor( out.Y + 0.5f );
+	out.X = WWMath::Floorf( out.X + 0.5f );
+	out.Y = WWMath::Floorf( out.Y + 0.5f );
 
 	// Bias
-	if ( WW3D::Is_Screen_UV_Biased() ) {	// Global bais setting
+	if ( WW3D::Is_Screen_UV_Biased() ) {
+		// Global bais setting
 		out.X -= 0.5f;
 		out.Y -= 0.5f;
 	}
@@ -609,11 +611,16 @@ void Render2DClass::Render()
 	}
 
 	// save the view and projection matrices since we're nuking them
-	Matrix4x4 view,proj;
+	// GeneralsX @performance Mr. Meeseeks 24/12/2026 Avoid redundant 3D<->2D transform changes when matrices are already identity.
+	Matrix4x4 world,view,proj;
 	Matrix4x4 identity(true);
 
-	DX8Wrapper::Get_Transform(D3DTS_VIEW,view);
-	DX8Wrapper::Get_Transform(D3DTS_PROJECTION,proj);
+	Renderer::Get_Transform(RenderTransform_World,world);
+	Renderer::Get_Transform(RenderTransform_View,view);
+	Renderer::Get_Transform(RenderTransform_Projection,proj);
+	const bool worldIsIdentity = (std::memcmp(&world, &identity, sizeof(Matrix4x4)) == 0);
+	const bool viewIsIdentity = (std::memcmp(&view, &identity, sizeof(Matrix4x4)) == 0);
+	const bool projIsIdentity = (std::memcmp(&proj, &identity, sizeof(Matrix4x4)) == 0);
 
 	//
 	//	Configure the viewport for entire screen
@@ -621,38 +628,45 @@ void Render2DClass::Render()
 	int width, height, bits;
 	bool windowed;
 	WW3D::Get_Device_Resolution( width, height, bits, windowed );
-	D3DVIEWPORT8 vp = { 0 };
-	vp.X			= 0;
-	vp.Y			= 0;
-	vp.Width		= width;
-	vp.Height	= height;
-	vp.MinZ		= 0;
-	vp.MaxZ		= 1;
-	DX8Wrapper::Set_Viewport(&vp);
-	DX8Wrapper::Set_Texture(0,Texture);
+	RenderViewport vp;
+	vp.x			= 0;
+	vp.y			= 0;
+	vp.width		= width;
+	vp.height	= height;
+	vp.min_z		= 0;
+	vp.max_z		= 1;
+	Renderer::Set_Viewport(vp);
+	Renderer::Set_Texture(0,Texture);
 
 	VertexMaterialClass *vm=VertexMaterialClass::Get_Preset(VertexMaterialClass::PRELIT_DIFFUSE);
-	DX8Wrapper::Set_Material(vm);
+	Renderer::Set_Material(vm);
 	REF_PTR_RELEASE(vm);
 
-	DX8Wrapper::Set_World_Identity();
-	DX8Wrapper::Set_View_Identity();
-	DX8Wrapper::Set_Transform(D3DTS_PROJECTION,identity);
+	if (!worldIsIdentity)
+		Renderer::Set_World_Identity();
+	if (!viewIsIdentity)
+		Renderer::Set_View_Identity();
+	if (!projIsIdentity)
+		Renderer::Set_Transform(RenderTransform_Projection,identity);
 
 	DynamicVBAccessClass vb(BUFFER_TYPE_DYNAMIC_DX8,dynamic_fvf_type,Vertices.Count());
 	{
 		DynamicVBAccessClass::WriteLockClass Lock(&vb);
 		const FVFInfoClass &fi=vb.FVF_Info();
+		// GeneralsX @performance Mr. Meeseeks 26/12/2026 Hoist FVF offsets/stride and memcpy index buffer
+		const unsigned int locOffset = fi.Get_Location_Offset();
+		const unsigned int diffOffset = fi.Get_Diffuse_Offset();
+		const unsigned int texOffset = fi.Get_Tex_Offset(0);
+		const unsigned int fvfSize = fi.Get_FVF_Size();
+		const int vertCount = Vertices.Count();
 		unsigned char *va=(unsigned char*)Lock.Get_Formatted_Vertex_Array();
-		int i;
 
-		for (i=0; i<Vertices.Count(); i++)
+		for (int i=0; i<vertCount; i++)
 		{
-			Vector3 temp(Vertices[i].X,Vertices[i].Y,ZValue);
-			*(Vector3*)(va+fi.Get_Location_Offset())=temp;
-			*(unsigned int*)(va+fi.Get_Diffuse_Offset())=Colors[i];
-			*(Vector2*)(va+fi.Get_Tex_Offset(0))=UVCoordinates[i];
-			va+=fi.Get_FVF_Size();
+			*(Vector3*)(va+locOffset)=Vector3(Vertices[i].X,Vertices[i].Y,ZValue);
+			*(unsigned int*)(va+diffOffset)=Colors[i];
+			*(Vector2*)(va+texOffset)=UVCoordinates[i];
+			va+=fvfSize;
 		}
 	}
 
@@ -660,19 +674,24 @@ void Render2DClass::Render()
 	{
 		DynamicIBAccessClass::WriteLockClass Lock(&ib);
 		unsigned short *mem=Lock.Get_Index_Array();
-		for (int i=0; i<Indices.Count(); i++)
-			mem[i]=Indices[i];
+		const int indexCount = Indices.Count();
+		if (indexCount > 0)
+		{
+			std::memcpy(mem, &Indices[0], static_cast<size_t>(indexCount) * sizeof(unsigned short));
+		}
 	}
 
-	DX8Wrapper::Set_Vertex_Buffer(vb);
-	DX8Wrapper::Set_Index_Buffer(ib,0);
+	Renderer::Set_Vertex_Buffer(vb);
+	Renderer::Set_Index_Buffer(ib,0);
 
 	if (IsGrayScale)
-	{	//special case added to draw grayscale non-alpha blended images.
-		DX8Wrapper::Set_Shader(ShaderClass::_PresetOpaqueShader);
-		DX8Wrapper::Apply_Render_State_Changes();	//force update of all regular W3D states.
-		if (DX8Wrapper::Get_Current_Caps()->Support_Dot3())
-		{	//Override W3D states with customizations for grayscale
+	{
+		//special case added to draw grayscale non-alpha blended images.
+		Renderer::Set_Shader(ShaderClass::_PresetOpaqueShader);
+		Renderer::Apply_Render_State_Changes();	//force update of all regular W3D states.
+		if (Renderer::Supports_Dot3())
+		{
+			//Override W3D states with customizations for grayscale
 			DX8Wrapper::Set_DX8_Render_State(D3DRS_TEXTUREFACTOR, 0x80A5CA8E);
 			DX8Wrapper::Set_DX8_Texture_Stage_State( 0, D3DTSS_COLORARG0, D3DTA_TFACTOR | D3DTA_ALPHAREPLICATE);
 			DX8Wrapper::Set_DX8_Texture_Stage_State( 0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
@@ -684,7 +703,8 @@ void Render2DClass::Render()
 			DX8Wrapper::Set_DX8_Texture_Stage_State( 1, D3DTSS_COLOROP, D3DTOP_DOTPRODUCT3);
 		}
 		else
-		{	//doesn't have DOT3 blend mode so fake it another way.
+		{
+			//doesn't have DOT3 blend mode so fake it another way.
 			DX8Wrapper::Set_DX8_Render_State(D3DRS_TEXTUREFACTOR, 0x60606060);
 			DX8Wrapper::Set_DX8_Texture_Stage_State( 0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
 			DX8Wrapper::Set_DX8_Texture_Stage_State( 0, D3DTSS_COLORARG2, D3DTA_TFACTOR);
@@ -695,11 +715,13 @@ void Render2DClass::Render()
 		}
 	}
 	else
-		DX8Wrapper::Set_Shader(Shader);
-	DX8Wrapper::Draw_Triangles(0,Indices.Count()/3,0,Vertices.Count());
+		Renderer::Set_Shader(Shader);
+	Renderer::Draw_Triangles(0,Indices.Count()/3,0,Vertices.Count());
 
-	DX8Wrapper::Set_Transform(D3DTS_VIEW,view);
-	DX8Wrapper::Set_Transform(D3DTS_PROJECTION,proj);
+	if (!viewIsIdentity)
+		Renderer::Set_Transform(RenderTransform_View,view);
+	if (!projIsIdentity)
+		Renderer::Set_Transform(RenderTransform_Projection,proj);
 	if (IsGrayScale)
 		ShaderClass::Invalidate();	//force both stages to be reset.
 

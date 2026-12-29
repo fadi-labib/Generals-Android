@@ -31,6 +31,7 @@
 
 #define DEFINE_PARTICLE_SYSTEM_NAMES
 
+#include "Common/FramePacer.h"
 #include "Common/GameState.h"
 #include "Common/INI.h"
 #include "Common/PerfTimer.h"
@@ -50,6 +51,7 @@
 #include "GameLogic/Object.h"
 #include "GameLogic/TerrainLogic.h"
 
+#include <Utility/algorithm_adapter.h>
 
 //------------------------------------------------------------------------------ Performance Timers
 //#include "Common/PerfMetrics.h"
@@ -60,6 +62,16 @@
 
 // the singleton
 ParticleSystemManager *TheParticleSystemManager = nullptr;
+
+static const LookupListRec GroundAlignmentLookup[] =
+{
+	{ "Billboard",	ParticleSystemInfo::PARTICLE_ALIGNMENT_BILLBOARD },
+	{ "Flat",				ParticleSystemInfo::PARTICLE_ALIGNMENT_XYPLANAR },
+	{ "Conforming",	ParticleSystemInfo::PARTICLE_ALIGNMENT_CONFORMING },
+	{ "No",					ParticleSystemInfo::PARTICLE_ALIGNMENT_BILLBOARD }, // TheSuperHackers @info Legacy value
+	{ "Yes",				ParticleSystemInfo::PARTICLE_ALIGNMENT_XYPLANAR }, // TheSuperHackers @info Legacy value
+	{ nullptr, 0 }
+};
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 ///////////////////////////////////////////////////////////////////////////////////////////////////
@@ -193,11 +205,40 @@ void ParticleInfo::xfer( Xfer *xfer )
 }
 
 // ------------------------------------------------------------------------------------------------
+/** Validate alpha key frames */
+// ------------------------------------------------------------------------------------------------
+template <typename KeyframeType>
+static void validateAlphaKeyframes(KeyframeType *keys, Int keysSize)
+{
+	for (Int i = 1; i < keysSize; ++i)
+	{
+		UnsignedInt &prevFrame = keys[i - 1].frame;
+		UnsignedInt &currFrame = keys[i].frame;
+
+		// The key frames behind the first one end the sequence with frame zero.
+		if (currFrame == 0)
+			break;
+
+		if (currFrame <= prevFrame)
+		{
+			DEBUG_LOG(("validateAlphaKeyframes - Alpha%d is on frame %u and does not follow frame %u. It is moved to frame %u",
+				i + 1, currFrame, prevFrame, prevFrame + 1));
+
+			currFrame = prevFrame + 1;
+		}
+	}
+}
+
+// ------------------------------------------------------------------------------------------------
 /** Load post process */
 // ------------------------------------------------------------------------------------------------
 void ParticleInfo::loadPostProcess()
 {
-
+	// TheSuperHackers @bugfix A key frame that does not come after its predecessor has no interval to
+	// ramp over. Its infinite rate would remain in the alpha, because the alpha reaches its key frame
+	// values without being set to them. Such a key frame is therefore moved to the frame after its
+	// predecessor. The color key frames are not validated, to keep their original look.
+	validateAlphaKeyframes(m_alphaKey, ARRAY_SIZE(m_alphaKey));
 }
 
 /** Load post process */
@@ -231,9 +272,8 @@ void Particle::computeAlphaRate()
 		return;
 	}
 
-	Real delta = m_alphaKey[ m_alphaTargetKey ].value - m_alphaKey[ m_alphaTargetKey-1 ].value;
 	UnsignedInt time = m_alphaKey[ m_alphaTargetKey ].frame - m_alphaKey[ m_alphaTargetKey-1 ].frame;
-
+	Real delta = m_alphaKey[ m_alphaTargetKey ].value - m_alphaKey[ m_alphaTargetKey-1 ].value;
 	m_alphaRate = delta/time;
 }
 
@@ -282,7 +322,6 @@ Particle::Particle( ParticleSystem *system, const ParticleInfo *info )
 #endif
 	m_angleZ = info->m_angleZ;
 
-	m_lastPos.zero();
 	m_windRandomness = info->m_windRandomness;
 	m_particleUpTowardsEmitter = info->m_particleUpTowardsEmitter;
 	m_emitterPos = info->m_emitterPos;
@@ -311,21 +350,47 @@ Particle::Particle( ParticleSystem *system, const ParticleInfo *info )
 		m_alphaKey[i] = info->m_alphaKey[i];
 
 	m_alpha = m_alphaKey[0].value;
+#if PRESERVE_RETAIL_PARTICLES
+	// The original implementation ramps towards the second key frame from the creation frame, which reaches its value one
+	// frame early, or runs past it until its frame is reached if the first key frame starts later.
 	m_alphaTargetKey = 1;
 	computeAlphaRate();
+#else
+	// TheSuperHackers @tweak The first key frame holds its value until its frame has passed, and is therefore the first
+	// key frame to advance to.
+	m_alphaTargetKey = 0;
+	m_alphaRate = 0.0f;
+#endif
 
 	// set up colors
 	for( i=0; i<MAX_KEYFRAMES; i++ )
 		m_colorKey[i] = info->m_colorKey[i];
 
 	m_color = m_colorKey[0].color;
+#if PRESERVE_RETAIL_PARTICLES
+	// The original implementation ramps towards the second key frame from the creation frame and therefore runs past its
+	// color. Unlike the alpha, the color is not overwritten with the key frame value, so this offset remains for the rest
+	// of the life of the particle. This can cause visual glitches, such as greenish flames from Dragon Tanks
+	// and Inferno Cannons.
 	m_colorTargetKey = 1;
 	computeColorRate();
+#else
+	// TheSuperHackers @tweak The first key frame holds its color until its frame has passed, like the alpha does, so that
+	// every key frame interval ends exactly on its key frame.
+	m_colorTargetKey = 0;
+	m_colorRate.red = 0.0f;
+	m_colorRate.green = 0.0f;
+	m_colorRate.blue = 0.0f;
+#endif
 
 	m_colorScale = info->m_colorScale;
 
 	m_inSystemList = m_inOverallList = FALSE;
 	m_systemPrev = m_systemNext = m_overallPrev = m_overallNext = nullptr;
+
+	m_xferSystemUnderControl = false;
+	m_xferSystemUnderControlID = INVALID_PARTICLE_SYSTEM_ID;
+	m_systemUnderControl = nullptr;
 
 	// add this particle to the global list, retaining particle creation order
 	TheParticleSystemManager->addParticle(this, system->getPriority() );
@@ -345,7 +410,7 @@ Particle::~Particle()
 	m_system->removeParticle( this );
 
 	// if this particle was controlling another particle system, destroy that system
-	if (m_systemUnderControl)
+	if (!m_xferSystemUnderControl && m_systemUnderControl)
 	{
 		m_systemUnderControl->detachControlParticle( this );
 		m_systemUnderControl->destroy();
@@ -373,6 +438,16 @@ void Particle::applyForce( const Coord3D *force )
 // ------------------------------------------------------------------------------------------------
 Bool Particle::update()
 {
+	// monitor lifetime
+	if (m_lifetimeLeft && --m_lifetimeLeft == 0)
+		return false;
+
+	DEBUG_ASSERTCRASH( m_lifetimeLeft, ( "A particle has an infinite lifetime..." ));
+
+	// TheSuperHackers @info The logic update changes the velocity and the rates, and the render update only
+	// integrates them, because a rate that stays constant over a logic frame splits into any number of render
+	// steps without changing the result.
+
 	// integrate acceleration into velocity
 	m_vel.x += m_accel.x;
 	m_vel.y += m_accel.y;
@@ -382,84 +457,70 @@ Bool Particle::update()
 	m_vel.y *= m_velDamping;
 	m_vel.z *= m_velDamping;
 
-	// integrate velocity into position
-	const Coord3D *driftVel = m_system->getDriftVelocity();
-	m_pos.x += m_vel.x + driftVel->x;
-	m_pos.y += m_vel.y + driftVel->y;
-	m_pos.z += m_vel.z + driftVel->z;
+	// reset the acceleration for accumulation next frame
+	m_accel.x = 0.0f;
+	m_accel.y = 0.0f;
+	m_accel.z = 0.0f;
 
-	// integrate the wind (if specified) into position
-	ParticleSystemInfo::WindMotion windMotion = m_system->getWindMotion();
+	const UnsignedInt frameCount = getElapsedFrames();
 
-	// see if we should even do anything
-	if( windMotion != ParticleSystemInfo::WIND_MOTION_NOT_USED )
-		doWindMotion();
+	// TheSuperHackers @info Skip the rest of the logic update on the creation frame. No render update has
+	// integrated this particle yet, so its rates must stay at their initial values for this frame, and testing
+	// it for invisibility would delete a particle that the later render update is about to fade in.
+	if (frameCount == 0)
+	{
+		return true;
+	}
 
-	// update orientation
-#if PARTICLE_USE_XY_ROTATION
-	m_angleX += m_angularRateX;
-	m_angleY += m_angularRateY;
-#endif
-	m_angleZ += m_angularRateZ;
 #if PARTICLE_USE_XY_ROTATION
 	m_angularRateX *= m_angularDamping;
 	m_angularRateY *= m_angularDamping;
 #endif
 	m_angularRateZ *= m_angularDamping;
 
-	if (m_particleUpTowardsEmitter) {
-		// adjust the up position back towards the particle
-		static const Coord2D upVec = { 0.0f, 1.0f };
-		Coord2D emitterDir;
-		emitterDir.x = m_pos.x - m_emitterPos.x;
-		emitterDir.y = m_pos.y - m_emitterPos.y;
-		m_angleZ = (angleBetween(&upVec, &emitterDir) + PI);
-	}
-
-	// update size
-	m_size += m_sizeRate;
 	m_sizeRate *= m_sizeRateDamping;
+
+	// TheSuperHackers @info A key frame is passed in the logic frame after its frame, because the render update after
+	// this logic update applies the next rate. This ends every key frame interval exactly on its key frame, so the alpha
+	// reaches its key frame values without being set to them. Only the key frames behind the first one end the sequence
+	// with frame zero.
 
 	//
 	// Update alpha (if used)
 	//
-
 	if (m_system->getShaderType() != ParticleSystemInfo::ADDITIVE)
 	{
-		m_alpha += m_alphaRate;
-
-		if (m_alphaTargetKey < MAX_KEYFRAMES && m_alphaKey[ m_alphaTargetKey ].frame)
+#if PRESERVE_RETAIL_PARTICLES
+		// The first key frame interval starts on the creation frame and therefore arrives at its key frame early.
+		// On the key frame, the alpha is set to the key frame value and held for that frame.
+		if (m_alphaTargetKey == 1 && frameCount == m_alphaKey[ 1 ].frame)
 		{
-			if (TheGameClient->getFrame() - m_createTimestamp >= m_alphaKey[ m_alphaTargetKey ].frame)
+			m_alpha = m_alphaKey[ 1 ].value;
+			m_alphaRate = 0.0f;
+		}
+#endif
+
+		if ((m_alphaTargetKey < MAX_KEYFRAMES && m_alphaKey[ m_alphaTargetKey ].frame != 0) || m_alphaTargetKey == 0)
+		{
+			if (frameCount > m_alphaKey[ m_alphaTargetKey ].frame)
 			{
-				m_alpha = m_alphaKey[ m_alphaTargetKey ].value;
 				m_alphaTargetKey++;
 				computeAlphaRate();
 			}
 		}
 		else
+		{
 			m_alphaRate = 0.0f;
-
-		if (m_alpha < 0.0f)
-			m_alpha = 0.0f;
-		else if (m_alpha > 1.0f)
-			m_alpha = 1.0f;
+		}
 	}
-
 
 	//
 	// Update color
 	//
-	m_color.red += m_colorRate.red;
-	m_color.green += m_colorRate.green;
-	m_color.blue += m_colorRate.blue;
-
-	if (m_colorTargetKey < MAX_KEYFRAMES && m_colorKey[ m_colorTargetKey ].frame)
+	if ((m_colorTargetKey < MAX_KEYFRAMES && m_colorKey[ m_colorTargetKey ].frame != 0) || m_colorTargetKey == 0)
 	{
-		if (TheGameClient->getFrame() - m_createTimestamp >= m_colorKey[ m_colorTargetKey ].frame)
+		if (frameCount > m_colorKey[ m_colorTargetKey ].frame)
 		{
-			// can't set, because of colorscale
-			// m_color = m_colorKey[ m_colorTargetKey ].color;
 			m_colorTargetKey++;
 			computeColorRate();
 		}
@@ -471,48 +532,75 @@ Bool Particle::update()
 		m_colorRate.blue = 0.0f;
 	}
 
-	/// @todo Rethink this - at least its name
-	m_color.red += m_colorScale;
-	m_color.green += m_colorScale;
-	m_color.blue += m_colorScale;
-
-	if (m_color.red < 0.0f)
-		m_color.red = 0.0f;
-	else if (m_color.red > 1.0f)
-		m_color.red = 1.0f;
-
-	if (m_color.red < 0.0f)
-		m_color.green = 0.0f;
-	else if (m_color.green > 1.0f)
-		m_color.green = 1.0f;
-
-	if (m_color.blue < 0.0f)
-		m_color.blue = 0.0f;
-	else if (m_color.blue > 1.0f)
-		m_color.blue = 1.0f;
-
-
-	// reset the acceleration for accumulation next frame
-	m_accel.x = 0.0f;
-	m_accel.y = 0.0f;
-	m_accel.z = 0.0f;
-
-	// monitor lifetime
-	if (m_lifetimeLeft && --m_lifetimeLeft == 0)
-		return false;
-
-	DEBUG_ASSERTCRASH( m_lifetimeLeft, ( "A particle has an infinite lifetime..." ));
-
 	// if we've gone totally invisible, destroy ourselves
 	if (isInvisible())
 		return false;
+
 	return true;
+}
+
+// ------------------------------------------------------------------------------------------------
+void Particle::draw(Real timeScale)
+{
+	// integrate velocity into position
+	const Coord3D *driftVel = m_system->getDriftVelocity();
+	m_pos.x += (m_vel.x + driftVel->x) * timeScale;
+	m_pos.y += (m_vel.y + driftVel->y) * timeScale;
+	m_pos.z += (m_vel.z + driftVel->z) * timeScale;
+
+	// integrate the wind (if specified) into position
+	ParticleSystemInfo::WindMotion windMotion = m_system->getWindMotion();
+
+	// see if we should even do anything
+	if( windMotion != ParticleSystemInfo::WIND_MOTION_NOT_USED )
+		doWindMotion(timeScale);
+
+	// update orientation
+#if PARTICLE_USE_XY_ROTATION
+	m_angleX += m_angularRateX * timeScale;
+	m_angleY += m_angularRateY * timeScale;
+#endif
+	m_angleZ += m_angularRateZ * timeScale;
+
+	if (m_particleUpTowardsEmitter)
+	{
+		// adjust the up position back towards the particle
+		static const Coord2D upVec = { 0.0f, 1.0f };
+		Coord2D emitterDir;
+		emitterDir.x = m_pos.x - m_emitterPos.x;
+		emitterDir.y = m_pos.y - m_emitterPos.y;
+		m_angleZ = (angleBetween(&upVec, &emitterDir) + PI);
+	}
+
+	// update size
+	m_size += m_sizeRate * timeScale;
+
+	//
+	// Update alpha (if used)
+	//
+	if (m_system->getShaderType() != ParticleSystemInfo::ADDITIVE)
+	{
+		m_alpha += m_alphaRate * timeScale;
+		m_alpha = std::clamp(m_alpha, 0.0f, 1.0f);
+	}
+
+	//
+	// Update color
+	//
+	m_color += m_colorRate * timeScale;
+
+	/// @todo Rethink this - at least its name
+	m_color += m_colorScale * timeScale;
+
+	m_color.red = std::clamp(m_color.red, 0.0f, 1.0f);
+	m_color.green = std::clamp(m_color.green, 0.0f, 1.0f);
+	m_color.blue = std::clamp(m_color.blue, 0.0f, 1.0f);
 }
 
 // ------------------------------------------------------------------------------------------------
 /** Do wind motion as specified by the particle system template, if present */
 // ------------------------------------------------------------------------------------------------
-void Particle::doWindMotion()
+void Particle::doWindMotion(Real timeScale)
 {
 
 	// get the angle of the wind
@@ -576,7 +664,7 @@ void Particle::doWindMotion()
 	Real distFromWind = v.length();
 	if( distFromWind < noForceDistance )
 	{
-		Real windForceStrength = 2.0f * m_windRandomness;
+		Real windForceStrength = 2.0f * m_windRandomness * timeScale;
 
 		// only apply force if still within the circle of influence
 		if( distFromWind > fullForceDistance )
@@ -600,6 +688,14 @@ ParticlePriorityType Particle::getPriority()
 }
 
 // ------------------------------------------------------------------------------------------------
+UnsignedInt Particle::getElapsedFrames() const
+{
+	// GeneralsX @feature Codex 22/11/2026 Particle INIs specify keyframes on the authored 30 Hz clock.
+	const UnsignedInt ticksPerParticleFrame = LOGICFRAMES_PER_SECOND / BaseFps;
+	return TheGameClient->getFrame() / ticksPerParticleFrame - m_createTimestamp / ticksPerParticleFrame;
+}
+
+// ------------------------------------------------------------------------------------------------
 /** Return true if this particle is invisible */
 // ------------------------------------------------------------------------------------------------
 Bool Particle::isInvisible()
@@ -607,20 +703,23 @@ Bool Particle::isInvisible()
 	switch (m_system->getShaderType())
 	{
 		case ParticleSystemInfo::ADDITIVE:
-			// if color is black, this particle is invisible
-
 			// check that we're not in the process of going to another color
-			if (m_colorKey[ m_colorTargetKey ].frame == 0)
+			if (m_colorTargetKey >= MAX_KEYFRAMES || m_colorKey[ m_colorTargetKey ].frame == 0)
 			{
+				// if color is black, this particle is invisible
 				if (m_color.red < 0.01f && m_color.green < 0.01f && m_color.blue < 0.01f)
 					return true;
 			}
 			return false;
 
 		case ParticleSystemInfo::ALPHA:
-			// if alpha is zero, this particle is invisible
-			if (m_alpha < 0.01f)
-				return true;
+			// TheSuperHackers @fix Check that we're not in the process of going to another alpha.
+			if (m_alphaTargetKey >= MAX_KEYFRAMES || m_alphaKey[ m_alphaTargetKey ].frame == 0)
+			{
+				// if alpha is zero, this particle is invisible
+				if (m_alpha < 0.01f)
+					return true;
+			}
 			return false;
 
 		case ParticleSystemInfo::ALPHA_TEST:
@@ -628,11 +727,10 @@ Bool Particle::isInvisible()
 			return false;
 
 		case ParticleSystemInfo::MULTIPLY:
-			// if color is white, this particle is invisible
-
 			// check that we're not in the process of going to another color
-			if (m_colorKey[ m_colorTargetKey ].frame == 0)
+			if (m_colorTargetKey >= MAX_KEYFRAMES || m_colorKey[ m_colorTargetKey ].frame == 0)
 			{
+				// if color is white, this particle is invisible
 				if (m_color.red > 0.99f && m_color.green > 0.99f && m_color.blue > 0.99f)
 					return true;
 			}
@@ -654,13 +752,19 @@ void Particle::crc( Xfer *xfer )
 // ------------------------------------------------------------------------------------------------
 /** Xfer method
 	* Version Info:
-	* 1: Initial version */
+	* 1: Initial version
+	* 2: TheSuperHackers @tweak Removed unused m_lastPos
+	*/
 // ------------------------------------------------------------------------------------------------
 void Particle::xfer( Xfer *xfer )
 {
 
 	// version
+#if RETAIL_COMPATIBLE_XFER_SAVE
 	XferVersion currentVersion = 1;
+#else
+	XferVersion currentVersion = 2;
+#endif
 	XferVersion version = currentVersion;
 	xfer->xferVersion( &version, currentVersion );
 
@@ -674,7 +778,11 @@ void Particle::xfer( Xfer *xfer )
 	xfer->xferCoord3D( &m_accel );
 
 	// last position
-	xfer->xferCoord3D( &m_lastPos );
+	if (version <= 1)
+	{
+		Coord3D m_lastPos = {0};
+		xfer->xferCoord3D( &m_lastPos );
+	}
 
 	// lifetime left
 	xfer->xferUnsignedInt( &m_lifetimeLeft );
@@ -705,9 +813,23 @@ void Particle::xfer( Xfer *xfer )
 	xfer->xferDrawableID( &drawableID );	//saving for backwards compatibility when we supported drawables.
 
 	// system under control as an id
-	ParticleSystemID systemUnderControlID = m_systemUnderControl ? m_systemUnderControl->getSystemID() : INVALID_PARTICLE_SYSTEM_ID;
-	xfer->xferUser( &systemUnderControlID, sizeof( ParticleSystemID ) );
+	if (xfer->getXferMode() == XFER_SAVE)
+	{
+		ParticleSystemID systemUnderControlID = INVALID_PARTICLE_SYSTEM_ID;
+		if (m_systemUnderControl && !m_systemUnderControl->isDestroyed() && m_systemUnderControl->isSaveable())
+			systemUnderControlID = m_systemUnderControl->getSystemID();
 
+		xfer->xferUser(&systemUnderControlID, sizeof(systemUnderControlID));
+	}
+	else
+	{
+		ParticleSystemID systemUnderControlID;
+		xfer->xferUser(&systemUnderControlID, sizeof(systemUnderControlID));
+
+		m_systemUnderControl = nullptr;
+		m_xferSystemUnderControlID = systemUnderControlID;
+		m_xferSystemUnderControl = true;
+	}
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -719,27 +841,31 @@ void Particle::loadPostProcess()
 	// call base class post process
 	ParticleInfo::loadPostProcess();
 
-	// tidy up the m_systemUnderControl pointer
-	if( m_systemUnderControlID != INVALID_PARTICLE_SYSTEM_ID )
+	// use the ID to set the m_systemUnderControl pointer
+	if( m_xferSystemUnderControlID != INVALID_PARTICLE_SYSTEM_ID )
 	{
-		ParticleSystem *system;
-
 		// find system
-		system = TheParticleSystemManager->findParticleSystem( m_systemUnderControlID );
+		ParticleSystem *system = TheParticleSystemManager->findParticleSystem( m_xferSystemUnderControlID );
 
-		// set us as the control particle for this system
-		system->setControlParticle( this );
-		controlParticleSystem( system );
+		m_xferSystemUnderControl = false;
+		m_xferSystemUnderControlID = INVALID_PARTICLE_SYSTEM_ID;
+		m_systemUnderControl = system;
 
 		// sanity
-		if( m_systemUnderControlID == INVALID_PARTICLE_SYSTEM_ID )
+		if( system != nullptr )
 		{
-
-			DEBUG_CRASH(( "Particle::loadPostProcess - Unable to find system under control pointer" ));
-			throw SC_INVALID_DATA;
-
+			// set us as the control particle for this system
+			system->setControlParticle(this);
 		}
-
+		else
+		{
+			DEBUG_CRASH(("Particle::loadPostProcess - Unable to find system under control pointer"));
+		}
+	}
+	else
+	{
+		m_xferSystemUnderControl = false;
+		m_systemUnderControl = nullptr;
 	}
 
 }
@@ -752,7 +878,7 @@ void Particle::loadPostProcess()
 ParticleSystemInfo::ParticleSystemInfo()
 {
 	m_priority = PARTICLE_PRIORITY_LOWEST;
-	m_isGroundAligned = false;
+	m_particleAlignment = PARTICLE_ALIGNMENT_BILLBOARD;
 	m_isEmitAboveGroundOnly = false;
 	m_isParticleUpTowardsEmitter = false;
 
@@ -776,7 +902,7 @@ ParticleSystemInfo::ParticleSystemInfo()
 	m_windMotionEndAngleMax = TWO_PI;
 	m_windMotionEndAngle = m_windMotionEndAngleMin;
 	m_windMotionMovingToEndAngle = TRUE;
-	m_volumeParticleDepth = DEFAULT_VOLUME_PARTICLE_DEPTH;
+	m_volumeParticleDepth = INVALID_VOLUME_PARTICLE_DEPTH;
 
 }
 
@@ -808,14 +934,20 @@ void ParticleSystemInfo::crc( Xfer *xfer )
 // ------------------------------------------------------------------------------------------------
 /** Xfer method
 	* Version Info:
-	* 1: Initial version */
+	* 1: Initial version
+	* 2: TheSuperHackers @refactor Serialize particle alignment as an enum instead of a boolean.
+	*/
 // ------------------------------------------------------------------------------------------------
 void ParticleSystemInfo::xfer( Xfer *xfer )
 {
 	Int i;
 
 	// version
+#if RETAIL_COMPATIBLE_XFER_SAVE
 	XferVersion currentVersion = 1;
+#else
+	XferVersion currentVersion = 2;
+#endif
 	XferVersion version = currentVersion;
 	xfer->xferVersion( &version, currentVersion );
 
@@ -1001,8 +1133,19 @@ void ParticleSystemInfo::xfer( Xfer *xfer )
 	// is emission volume hollow
 	xfer->xferBool( &m_isEmissionVolumeHollow );
 
-	// is ground aligned
-	xfer->xferBool( &m_isGroundAligned );
+	// particle alignment
+	if (version <= 1)
+	{
+		// TheSuperHackers @info Preserve save compatibility by mapping all non-billboard alignments to ground-aligned particles.
+		Bool groundAligned = m_particleAlignment > PARTICLE_ALIGNMENT_BILLBOARD;
+		xfer->xferBool( &groundAligned );
+		if (xfer->getXferMode() == XFER_LOAD)
+			m_particleAlignment = groundAligned ? PARTICLE_ALIGNMENT_XYPLANAR : PARTICLE_ALIGNMENT_BILLBOARD;
+	}
+	else
+	{
+		xfer->xferUser( &m_particleAlignment, sizeof( ParticleAlignmentType ) );
+	}
 
 	// emit above ground only
 	xfer->xferBool( &m_isEmitAboveGroundOnly );
@@ -1053,7 +1196,39 @@ void ParticleSystemInfo::xfer( Xfer *xfer )
 // ------------------------------------------------------------------------------------------------
 void ParticleSystemInfo::loadPostProcess()
 {
+	validate();
+}
 
+// ------------------------------------------------------------------------------------------------
+void ParticleSystemInfo::validate()
+{
+	// TheSuperHackers @info Initialize all volume particles that lack ini configuration to the optimum depth of 6
+	// In retail, volume particle depth was not configurable through ini and was hard coded to a particle depth of 6
+	if (m_particleType == ParticleSystemInfo::VOLUME_PARTICLE)
+	{
+		if (m_volumeParticleDepth == INVALID_VOLUME_PARTICLE_DEPTH)
+			m_volumeParticleDepth = OPTIMUM_VOLUME_PARTICLE_DEPTH;
+	}
+	else
+	{
+		m_volumeParticleDepth = DEFAULT_VOLUME_PARTICLE_DEPTH;
+	}
+
+#if PRESERVE_RETAIL_PARTICLES
+	// TheSuperHackers @info Hack to allow isUsingSmudge() functionality with retail smudge particles
+	// The retail data template for smudge particles is not correctly configured with the smudge particle type
+	if (m_particleType != ParticleSystemInfo::SMUDGE && m_particleTypeName.startsWithNoCase("SMUDGE."))
+	{
+		m_particleType = ParticleSystemInfo::SMUDGE;
+	}
+#endif
+
+	validateAlphaKeyframes(m_alphaKey, ARRAY_SIZE(m_alphaKey));
+
+#if !ENABLE_TERRAIN_CONFORMING_PARTICLES
+	if (m_particleAlignment == PARTICLE_ALIGNMENT_CONFORMING)
+		m_particleAlignment = PARTICLE_ALIGNMENT_XYPLANAR;
+#endif
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
@@ -1095,7 +1270,7 @@ ParticleSystem::ParticleSystem( const ParticleSystemTemplate *sysTemplate,
 
 
 	///@todo: further formalize this parameter with an UnsignedInt field in the editor
-	m_volumeParticleDepth = DEFAULT_VOLUME_PARTICLE_DEPTH;
+	m_volumeParticleDepth = sysTemplate->m_volumeParticleDepth;
 
 
 	m_driftVelocity = sysTemplate->m_driftVelocity;
@@ -1143,7 +1318,7 @@ ParticleSystem::ParticleSystem( const ParticleSystemTemplate *sysTemplate,
 	else
 		m_isForever = true;
 
-	m_accumulatedSizeBonus = 0;
+	m_accumulatedSizeBonus = 0.0f;
 
 	m_velDamping = sysTemplate->m_velDamping;
 
@@ -1168,7 +1343,7 @@ ParticleSystem::ParticleSystem( const ParticleSystemTemplate *sysTemplate,
 	m_emissionVolume = sysTemplate->m_emissionVolume;
 
 	m_isEmissionVolumeHollow = sysTemplate->m_isEmissionVolumeHollow;
-	m_isGroundAligned = sysTemplate->m_isGroundAligned;
+	m_particleAlignment = sysTemplate->m_particleAlignment;
 	m_isEmitAboveGroundOnly = sysTemplate->m_isEmitAboveGroundOnly;
 	m_isParticleUpTowardsEmitter = sysTemplate->m_isParticleUpTowardsEmitter;
 
@@ -1395,9 +1570,15 @@ void ParticleSystem::rotateLocalTransformZ( Real z )
 void ParticleSystem::attachToDrawable( const Drawable *draw )
 {
 	if (draw)
+	{
+		DEBUG_ASSERTCRASH( m_attachedToObjectID == INVALID_ID, ( "ParticleSystem is already attached to an Object" ) );
 		m_attachedToDrawableID = draw->getID();
+		m_attachedToObjectID = INVALID_ID;
+	}
 	else
+	{
 		m_attachedToDrawableID = INVALID_DRAWABLE_ID;
+	}
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -1406,9 +1587,15 @@ void ParticleSystem::attachToDrawable( const Drawable *draw )
 void ParticleSystem::attachToObject( const Object *obj )
 {
 	if (obj)
+	{
+		DEBUG_ASSERTCRASH( m_attachedToDrawableID == INVALID_ID, ( "ParticleSystem is already attached to a Drawable" ) );
 		m_attachedToObjectID = obj->getID();
+		m_attachedToDrawableID = INVALID_DRAWABLE_ID;
+	}
 	else
+	{
 		m_attachedToObjectID = INVALID_ID;
+	}
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -1518,8 +1705,8 @@ const Coord3D *ParticleSystem::computeParticleVelocity( const Coord3D *pos )
 					up.x = 0.0;
 					up.y = 0.0;
 					up.z = 1.0;
-					perp.crossProduct( &up, &along, &perp );
-					up.crossProduct( &along, &perp, &up );
+					perp.crossProduct( up, along, perp );
+					up.crossProduct( along, perp, up );
 
 					// "speed" is in 'horizontal' plane, and "otherSpeed" is 'vertical'
 					newVel.x = speed * perp.x + otherSpeed * up.x;
@@ -1741,7 +1928,7 @@ Particle *ParticleSystem::createParticle( const ParticleInfo *info,
 
 		//
 		// Check if particle is below priorities we allow for this FPS or if it being skipped because
-		// all particesl are being skipped (excluding special fps independent particles at
+		// all particles are being skipped (excluding special fps independent particles at
 		// getMinDynamicParticleSkipPriority())
 		//
 		if( priority < TheGameLODManager->getMinDynamicParticlePriority() ||
@@ -1749,7 +1936,7 @@ Particle *ParticleSystem::createParticle( const ParticleInfo *info,
 				 TheGameLODManager->isParticleSkipped()) )
 			return nullptr;
 
-		if ( getParticleCount() > 0 && priority == AREA_EFFECT && m_isGroundAligned && TheParticleSystemManager->getFieldParticleCount() > (UnsignedInt)TheGlobalData->m_maxFieldParticleCount )
+		if ( getParticleCount() > 0 && priority == AREA_EFFECT && isFieldParticle() && TheParticleSystemManager->getFieldParticleCount() > (UnsignedInt)TheGlobalData->m_maxFieldParticleCount )
 			return nullptr;
 
 		// ALWAYS_RENDER particles are exempt from all count limits, and are always created, regardless of LOD issues.
@@ -1798,7 +1985,6 @@ const ParticleInfo *ParticleSystem::generateParticleInfo( Int particleNum, Int p
 		// transform particle position to world coordinates
 		Vector3 p, pr;
 
-		Coord3D emissionAdjustment;	// this is the adjustment for inter-frame emission
 		// @todo : This should work, if m_lastPos = m_pos is removed from here but it doesn't.
 		// @todo : Investigate why. jkmcd
 		if (m_isFirstPos) {
@@ -1806,9 +1992,13 @@ const ParticleInfo *ParticleSystem::generateParticleInfo( Int particleNum, Int p
 			m_isFirstPos = false;
 		}
 
-		emissionAdjustment.x = (1 - (INT_TO_REAL(particleNum) / particleCount)) * (m_pos.x - m_lastPos.x);
-		emissionAdjustment.y = (1 - (INT_TO_REAL(particleNum) / particleCount)) * (m_pos.y - m_lastPos.y);
-		emissionAdjustment.z = (1 - (INT_TO_REAL(particleNum) / particleCount)) * (m_pos.z - m_lastPos.z);
+		const Coord3D frameDeltaPos = m_pos - m_lastPos;
+		const Real frameStep = 1 - (INT_TO_REAL(particleNum) / particleCount);
+
+		Coord3D emissionAdjustment;	// this is the adjustment for inter-frame emission
+		emissionAdjustment.x = frameStep * frameDeltaPos.x;
+		emissionAdjustment.y = frameStep * frameDeltaPos.y;
+		emissionAdjustment.z = frameStep * frameDeltaPos.z;
 
 		p.X = info.m_pos.x;
 		p.Y = info.m_pos.y;
@@ -1862,7 +2052,7 @@ const ParticleInfo *ParticleSystem::generateParticleInfo( Int particleNum, Int p
 	info.m_size += m_accumulatedSizeBonus;
 	m_accumulatedSizeBonus += m_startSizeRate.getValue();
 	if( m_accumulatedSizeBonus )
-		m_accumulatedSizeBonus = min( m_accumulatedSizeBonus, (float)MAX_SIZE_BONUS );
+		m_accumulatedSizeBonus = std::min( (float)MAX_SIZE_BONUS, m_accumulatedSizeBonus );
 
 	for( int i=0; i<MAX_KEYFRAMES; i++ )
 	{
@@ -1919,114 +2109,15 @@ Bool ParticleSystem::update( Int localPlayerIndex  )
 	if (m_windMotion != ParticleSystemInfo::WIND_MOTION_NOT_USED )
 		updateWindMotion();
 
-	// if this system is attached to a Drawable/Object, update the current transform
-	// matrix so generated particles' are relative to the parent Drawable's
-	// position and orientation
-	Bool transformSet = false;
-	const Matrix3D *parentXfrm = nullptr;
-	Bool isShrouded = false;
+	//
+	// Update shrouding and drawable/object lifetime for the particle system
+	//
+	VisibilityState visibilityState = updateVisibility(localPlayerIndex);
 
-	if (m_attachedToDrawableID)
-	{
-		Drawable *attachedTo = TheGameClient->findDrawableByID( m_attachedToDrawableID );
-
-		if (attachedTo)
-		{
-			if (attachedTo->getFullyObscuredByShroud())
-				isShrouded = true;
-
-			parentXfrm = attachedTo->getTransformMatrix();
-			m_lastPos = m_pos;
-			m_pos = *attachedTo->getPosition();
-		}
-		else
-		{
-			// Drawable has been destroyed - lose our attachment to it
-			m_attachedToDrawableID = INVALID_DRAWABLE_ID;
-
-			// destroy ourselves
-			destroy();
-		}
-	}
-	else if (m_attachedToObjectID)
-	{
-		Object *objectAttachedTo = TheGameLogic->findObjectByID( m_attachedToObjectID );
-
-		if (objectAttachedTo)
-		{
-			if (!isShrouded)
-				isShrouded = (objectAttachedTo->getShroudedStatus(localPlayerIndex) >= OBJECTSHROUD_FOGGED);
-
-			const Drawable * draw = objectAttachedTo->getDrawable();
-			if ( draw )
-				parentXfrm = draw->getTransformMatrix();
-			else
-				parentXfrm = objectAttachedTo->getTransformMatrix();
-
-			m_lastPos = m_pos;
-			m_pos = *objectAttachedTo->getPosition();
-		}
-		else
-		{
-			// Drawable has been destroyed - lose our attachment to it
-			m_attachedToObjectID = INVALID_ID;
-
-			// destroy ourselves
-			destroy();
-		}
-	}
-
-	if (parentXfrm)
-	{
-		if (m_skipParentXfrm)
-		{
-			//this particle system is already in world space so no need to apply parent xform.
-			m_transform = m_localTransform;
-		}
-		else
-		{
-			// if system has its own local transform, concatenate them
-			if (m_isLocalIdentity == false)
-	#ifdef ALLOW_TEMPORARIES
-				m_transform = (*parentXfrm) * m_localTransform;
-	#else
-				m_transform.mul(*parentXfrm, m_localTransform);
-	#endif
-			else
-				m_transform = *parentXfrm;
-		}
-
-		m_isIdentity = false;
-		transformSet = true;
-	}
-
-
-	if (transformSet == false)
-	{
-		if (m_isLocalIdentity == false)
-		{
-			m_transform = m_localTransform;
-			m_isIdentity = false;
-		}
-		else
-		{
-			m_isIdentity = true;
-		}
-	}
-
-	// if we are controlled by a particle, its position is local origin
-	if (m_controlParticle)
-	{
-		const Coord3D *controlPos = m_controlParticle->getPosition();
-		/// @todo Concatenate this, instead of overriding (MSB)
-		m_transform.Set_X_Translation( controlPos->x );
-		m_transform.Set_Y_Translation( controlPos->y );
-		m_transform.Set_Z_Translation( controlPos->z );
-		m_isIdentity = false;
-		m_lastPos = m_pos;
-		m_pos = *controlPos;
-	}
-
+	//
+	// Update position and rotation of the particle system
+	//
+	updateTransform();
 
 	//
 	// Generate new particles if the system hasn't been 'stopped' or 'destroyed'
@@ -2034,9 +2125,9 @@ Bool ParticleSystem::update( Int localPlayerIndex  )
 	//
 	if (m_isDestroyed == false)
 	{
-		if (m_isForever || (m_isForever == false && m_systemLifetimeLeft > 0))
+		if (m_isForever || m_systemLifetimeLeft > 0)
 		{
-			if (!isShrouded && m_isStopped == false && m_masterSystem == nullptr)
+			if (!visibilityState.isShrouded && m_isStopped == false && m_masterSystem == nullptr)
 			{
 				if (m_burstDelayLeft == 0)
 				{
@@ -2061,9 +2152,9 @@ Bool ParticleSystem::update( Int localPlayerIndex  )
 							if (m_attachedSystemName.isEmpty() == false)
 							{
 								const ParticleSystemTemplate *tmp = TheParticleSystemManager->findTemplate( m_attachedSystemName );
-								if (tmp)
+								ParticleSystem *sys = TheParticleSystemManager->createParticleSystem( tmp, TRUE );
+								if (sys)
 								{
-									ParticleSystem *sys = TheParticleSystemManager->createParticleSystem( tmp, TRUE );
 									sys->setControlParticle( p );
 									p->controlParticleSystem( sys );
 								}
@@ -2125,9 +2216,15 @@ Bool ParticleSystem::update( Int localPlayerIndex  )
 	// If we have been "destroyed", wait for all of our particles to die off,
 	// then destroy ourselves (return false).
 	//
+	// TheSuperHackers @bugfix Mauller 30/08/2026 Delay destruction to prevent finite-lifetime slave particle systems being orphaned.
+	// Orphaned particle systems lack positional data, render at the world origin and do not complete their full lifecycle.
 	if (m_isDestroyed && !m_systemParticlesHead)
-		return false;
+	{
+		if (m_slaveSystem && !m_slaveSystem->isSystemForever())
+			return true;
 
+		return false;
+	}
 
 	// monitor particle system lifetime
 	if (m_isForever == false)
@@ -2142,10 +2239,173 @@ Bool ParticleSystem::update( Int localPlayerIndex  )
 
 		// check if time is up
 		if (m_systemLifetimeLeft == 0)
-			return false;
+		{
+			if (m_slaveSystem && !m_slaveSystem->isSystemForever())
+				m_isDestroyed = true;
+			else
+				return false;
+		}
 	}
 
 	return true;
+}
+
+// ------------------------------------------------------------------------------------------------
+void ParticleSystem::updateTransform()
+{
+	// if this system is attached to a Drawable/Object, update the current transform
+	// matrix so generated particles' are relative to the parent Drawable's
+	// position and orientation, otherwise use the local transform.
+	if (m_attachedToDrawableID)
+	{
+		if (Drawable *attachedTo = TheGameClient->findDrawableByID( m_attachedToDrawableID ))
+		{
+			applyParentTransform( *attachedTo->getTransformMatrix() );
+
+			m_lastPos = m_pos;
+			m_pos = *attachedTo->getPosition();
+		}
+		else
+		{
+			applyLocalTransform();
+		}
+	}
+	else if (m_attachedToObjectID)
+	{
+		if (Object *objectAttachedTo = TheGameLogic->findObjectByID( m_attachedToObjectID ))
+		{
+			if (const Drawable * draw = objectAttachedTo->getDrawable())
+			{
+				applyParentTransform( *draw->getTransformMatrix() );
+			}
+			else
+			{
+				applyParentTransform( *objectAttachedTo->getTransformMatrix() );
+			}
+
+			m_lastPos = m_pos;
+			m_pos = *objectAttachedTo->getPosition();
+		}
+		else
+		{
+			applyLocalTransform();
+		}
+	}
+	else
+	{
+		applyLocalTransform();
+	}
+
+	// if we are controlled by a particle, its position is local origin
+	if (m_controlParticle)
+	{
+		const Coord3D *controlPos = m_controlParticle->getPosition();
+		/// @todo Concatenate this, instead of overriding (MSB)
+		m_transform.Set_X_Translation( controlPos->x );
+		m_transform.Set_Y_Translation( controlPos->y );
+		m_transform.Set_Z_Translation( controlPos->z );
+		m_isIdentity = false;
+		m_lastPos = m_pos;
+		m_pos = *controlPos;
+	}
+}
+
+// ------------------------------------------------------------------------------------------------
+void ParticleSystem::applyParentTransform(const Matrix3D &parentXfrm)
+{
+	if (m_skipParentXfrm)
+	{
+		//this particle system is already in world space so no need to apply parent xform.
+		applyLocalTransform();
+	}
+	else
+	{
+		// if system has its own local transform, concatenate them
+		if (!m_isLocalIdentity)
+		{
+#ifdef ALLOW_TEMPORARIES
+			m_transform = parentXfrm * m_localTransform;
+#else
+			m_transform.mul(parentXfrm, m_localTransform);
+#endif
+		}
+		else
+		{
+			m_transform = parentXfrm;
+		}
+
+		m_isIdentity = false;
+	}
+}
+
+// ------------------------------------------------------------------------------------------------
+void ParticleSystem::applyLocalTransform()
+{
+	if (!m_isLocalIdentity)
+	{
+		m_transform = m_localTransform;
+		m_isIdentity = false;
+	}
+	else
+	{
+		m_isIdentity = true;
+	}
+}
+
+// ------------------------------------------------------------------------------------------------
+ParticleSystem::VisibilityState ParticleSystem::updateVisibility( Int localPlayerIndex )
+{
+	VisibilityState visibilityState;
+
+	if (m_attachedToDrawableID)
+	{
+		if (Drawable *attachedTo = TheGameClient->findDrawableByID( m_attachedToDrawableID ))
+		{
+			visibilityState.isShrouded = attachedTo->getFullyObscuredByShroud();
+		}
+		else
+		{
+			// Drawable has been destroyed - lose our attachment to it
+			m_attachedToDrawableID = INVALID_DRAWABLE_ID;
+
+			// destroy ourselves
+			destroy();
+		}
+	}
+	else if (m_attachedToObjectID)
+	{
+		if (Object *objectAttachedTo = TheGameLogic->findObjectByID( m_attachedToObjectID ))
+		{
+			visibilityState.isShrouded = objectAttachedTo->getShroudedStatus(localPlayerIndex) >= OBJECTSHROUD_FOGGED;
+		}
+		else
+		{
+			// Drawable has been destroyed - lose our attachment to it
+			m_attachedToObjectID = INVALID_ID;
+
+			// destroy ourselves
+			destroy();
+		}
+	}
+
+	return visibilityState;
+}
+
+// ------------------------------------------------------------------------------------------------
+void ParticleSystem::draw(Real timeScale)
+{
+	if (TheGlobalData->m_useFX == FALSE)
+		return;
+
+	if (m_delayLeft != 0)
+		return;
+
+	Particle *p = m_systemParticlesHead;
+	while (p)
+	{
+		p->draw(timeScale);
+		p = p->m_systemNext;
+	}
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -2492,20 +2752,35 @@ void ParticleSystem::xfer( Xfer *xfer )
 	// start timestamp
 	xfer->xferUnsignedInt( &m_startTimestamp );
 
+	// GeneralsX @bugfix fbraz3 28/11/2026 Avoid writing dangling master/slave IDs when the linked system
+	// is destroyed or unsaveable (skipped by ParticleSystemManager::xfer), fixing random save load failures (#239, #329).
+	const Bool detachedFromUnsavedMaster = (xfer->getXferMode() == XFER_SAVE) &&
+		(m_masterSystem != nullptr) &&
+		(m_masterSystem->isDestroyed() || !m_masterSystem->isSaveable());
+
 	// system lifetime left
-	xfer->xferUnsignedInt( &m_systemLifetimeLeft );
+	UnsignedInt systemLifetimeLeft = detachedFromUnsavedMaster ? 0 : m_systemLifetimeLeft;
+	xfer->xferUnsignedInt( &systemLifetimeLeft );
+	if( xfer->getXferMode() == XFER_LOAD )
+		m_systemLifetimeLeft = systemLifetimeLeft;
 
 	// personality store
 	xfer->xferUnsignedInt( &m_personalityStore );
 
 	// is forever
-	xfer->xferBool( &m_isForever );
+	Bool isForever = detachedFromUnsavedMaster ? FALSE : m_isForever;
+	xfer->xferBool( &isForever );
+	if( xfer->getXferMode() == XFER_LOAD )
+		m_isForever = isForever;
 
 	// accumulated size bonus
 	xfer->xferReal( &m_accumulatedSizeBonus );
 
 	// is stopped
-	xfer->xferBool( &m_isStopped );
+	Bool isStopped = detachedFromUnsavedMaster ? TRUE : m_isStopped;
+	xfer->xferBool( &isStopped );
+	if( xfer->getXferMode() == XFER_LOAD )
+		m_isStopped = isStopped;
 
 	// we never save destroyed particle systems so there is no need to consider m_isDestroyed
 	// m_isDestroyed <-- do nothing with me
@@ -2535,10 +2810,25 @@ void ParticleSystem::xfer( Xfer *xfer )
 	xfer->xferBool( &m_isFirstPos );
 
 	// slave system id
-	xfer->xferUser( &m_slaveSystemID, sizeof( ParticleSystemID ) );
+	if( xfer->getXferMode() == XFER_SAVE )
+	{
+		ParticleSystemID slaveSystemID = (m_slaveSystem != nullptr && !m_slaveSystem->isDestroyed() && m_slaveSystem->isSaveable())
+			? m_slaveSystemID
+			: INVALID_PARTICLE_SYSTEM_ID;
+		xfer->xferUser( &slaveSystemID, sizeof( ParticleSystemID ) );
 
-	// master system
-	xfer->xferUser( &m_masterSystemID, sizeof( ParticleSystemID ) );
+		ParticleSystemID masterSystemID = (m_masterSystem != nullptr && !m_masterSystem->isDestroyed() && m_masterSystem->isSaveable())
+			? m_masterSystemID
+			: INVALID_PARTICLE_SYSTEM_ID;
+		xfer->xferUser( &masterSystemID, sizeof( ParticleSystemID ) );
+	}
+	else
+	{
+		xfer->xferUser( &m_slaveSystemID, sizeof( ParticleSystemID ) );
+
+		// master system
+		xfer->xferUser( &m_masterSystemID, sizeof( ParticleSystemID ) );
+	}
 
 	// particle count
 	UnsignedInt particleCount = m_particleCount;
@@ -2612,10 +2902,12 @@ void ParticleSystem::loadPostProcess()
 		// sanity
 		if( m_slaveSystem == nullptr || m_slaveSystem->isDestroyed() == TRUE )
 		{
-
-			DEBUG_CRASH(( "ParticleSystem::loadPostProcess - m_slaveSystem is null or destroyed" ));
-			throw SC_INVALID_DATA;
-
+			// GeneralsX @bugfix fbraz3 28/11/2026 Recover from saves referencing an unsaved/destroyed slave particle system (#239, #329).
+			fprintf( stderr, "[SAVELOAD] ParticleSystem::loadPostProcess: clearing missing/destroyed slave system ID %u on system ID %u\n",
+				static_cast<UnsignedInt>( m_slaveSystemID ), static_cast<UnsignedInt>( m_systemID ) );
+			fflush( stderr );
+			m_slaveSystem = nullptr;
+			m_slaveSystemID = INVALID_PARTICLE_SYSTEM_ID;
 		}
 
 	}
@@ -2639,12 +2931,21 @@ void ParticleSystem::loadPostProcess()
 		// sanity
 		if( m_masterSystem == nullptr || m_masterSystem->isDestroyed() == TRUE )
 		{
-
-			DEBUG_CRASH(( "ParticleSystem::loadPostProcess - m_masterSystem is null or destroyed" ));
-			throw SC_INVALID_DATA;
-
+			// GeneralsX @bugfix fbraz3 28/11/2026 Recover from saves referencing an unsaved/destroyed master particle system (#239, #329).
+			fprintf( stderr, "[SAVELOAD] ParticleSystem::loadPostProcess: detaching orphaned slave system ID %u from missing/destroyed master ID %u\n",
+				static_cast<UnsignedInt>( m_systemID ), static_cast<UnsignedInt>( m_masterSystemID ) );
+			fflush( stderr );
+			m_masterSystem = nullptr;
+			m_masterSystemID = INVALID_PARTICLE_SYSTEM_ID;
+			destroy();
 		}
 
+	}
+
+	if( m_attachedToDrawableID != INVALID_DRAWABLE_ID && m_attachedToObjectID != INVALID_ID )
+	{
+		DEBUG_CRASH(( "ParticleSystem::loadPostProcess - m_attachedToDrawableID and m_attachedToObjectID are both erroneously set" ));
+		throw SC_INVALID_DATA;
 	}
 
 }
@@ -2688,6 +2989,9 @@ const FieldParse ParticleSystemTemplate::m_fieldParseTable[] =
 	{ "StartSizeRate",					INI::parseGameClientRandomVariable,	nullptr,		offsetof( ParticleSystemTemplate, m_startSizeRate ) },
 	{ "SizeRate",								INI::parseGameClientRandomVariable,	nullptr,		offsetof( ParticleSystemTemplate, m_sizeRate ) },
 	{ "SizeRateDamping",				INI::parseGameClientRandomVariable,	nullptr,		offsetof( ParticleSystemTemplate, m_sizeRateDamping ) },
+
+	// TheSuperHackers @feature Volume particle depth is now exposed for configuration
+	{ "VolParticleDepth",				INI::parseUnsignedInt,							nullptr,		offsetof(ParticleSystemTemplate, m_volumeParticleDepth) },
 
 	{ "Alpha1",									ParticleSystemTemplate::parseRandomKeyframe,	nullptr,		offsetof( ParticleSystemTemplate, m_alphaKey[0] ) },
 	{ "Alpha2",									ParticleSystemTemplate::parseRandomKeyframe,	nullptr,		offsetof( ParticleSystemTemplate, m_alphaKey[1] ) },
@@ -2742,7 +3046,8 @@ const FieldParse ParticleSystemTemplate::m_fieldParseTable[] =
 	{ "VolCylinderLength",			INI::parseReal,																nullptr,		offsetof( ParticleSystemTemplate, m_emissionVolume.cylinder.length ) },
 
 	{ "IsHollow",								INI::parseBool,																nullptr,		offsetof( ParticleSystemTemplate, m_isEmissionVolumeHollow ) },
-	{ "IsGroundAligned",				INI::parseBool,																nullptr,		offsetof( ParticleSystemTemplate, m_isGroundAligned ) },
+	{ "GroundAlignment",				INI::parseLookupList,		GroundAlignmentLookup,			offsetof( ParticleSystemTemplate, m_particleAlignment ) },
+	{ "IsGroundAligned",				INI::parseLookupList,		GroundAlignmentLookup,			offsetof( ParticleSystemTemplate, m_particleAlignment ) }, // TheSuperHackers @info Legacy name
 	{ "IsEmitAboveGroundOnly",	INI::parseBool,																nullptr,		offsetof( ParticleSystemTemplate, m_isEmitAboveGroundOnly) },
 	{ "IsParticleUpTowardsEmitter",	INI::parseBool,																nullptr,		offsetof( ParticleSystemTemplate, m_isParticleUpTowardsEmitter) },
 
@@ -2858,6 +3163,12 @@ ParticleSystemTemplate::~ParticleSystemTemplate()
 }
 
 // ------------------------------------------------------------------------------------------------
+void ParticleSystemTemplate::validate()
+{
+	ParticleSystemInfo::validate();
+}
+
+// ------------------------------------------------------------------------------------------------
 /** If returns non-null, it is a slave system for use ... the create slaves parameter
  * tells *this* slave system whether or not it should create any slaves itself
  * automatically during its own constructor */
@@ -2867,9 +3178,7 @@ ParticleSystem *ParticleSystemTemplate::createSlaveSystem( Bool createSlaves ) c
 	if (m_slaveTemplate == nullptr && m_slaveSystemName.isEmpty() == false)
 		m_slaveTemplate = TheParticleSystemManager->findTemplate( m_slaveSystemName );
 
-	ParticleSystem *slave = nullptr;
-	if (m_slaveTemplate)
-		slave = TheParticleSystemManager->createParticleSystem( m_slaveTemplate, createSlaves );
+	ParticleSystem *slave = TheParticleSystemManager->createParticleSystem( m_slaveTemplate, createSlaves );
 
 	return slave;
 }
@@ -2887,8 +3196,8 @@ ParticleSystemManager::ParticleSystemManager()
 
 	m_onScreenParticleCount = 0;
 	m_localPlayerIndex = 0;
+	m_drawnLogicFramePhase = 1.0f;
 
-	m_lastLogicFrameUpdate = 0;
 	m_particleCount = 0;
 	m_fieldParticleCount = 0;
 	m_particleSystemCount = 0;
@@ -2974,7 +3283,8 @@ void ParticleSystemManager::reset()
 
 	m_uniqueSystemID = INVALID_PARTICLE_SYSTEM_ID;
 
-	m_lastLogicFrameUpdate = -1;
+	m_drawnLogicFramePhase = 1.0f;
+
 	// leave templates as-is
 }
 
@@ -2984,18 +3294,17 @@ void ParticleSystemManager::reset()
 //DECLARE_PERF_TIMER(ParticleSystemManager)
 void ParticleSystemManager::update()
 {
-	if (m_lastLogicFrameUpdate == TheGameLogic->getFrame()) {
+	// GeneralsX @feature Codex 22/11/2026 Keep emission, gravity, damping and lifetime on the particle asset clock.
+	if (TheGameClient->getFrame() % (LOGICFRAMES_PER_SECOND / BaseFps) != 0)
 		return;
-	}
 
-	// update the last logic frame.
-	m_lastLogicFrameUpdate = TheGameLogic->getFrame();
+	// TheSuperHackers @tweak Complete the render update of the previous logic frame before the logic update
+	// changes the rates, so that every logic frame integrates exactly one logic time step.
+	completeLogicFrameDrawUpdate();
 
-	//USE_PERF_TIMER(ParticleSystemManager)
 	ParticleSystemListIt it = m_allParticleSystemList.begin();
 	while( it != m_allParticleSystemList.end() )
 	{
-		// TheSuperHackers @info Must increment the list iterator before potential element erasure from the list.
 		ParticleSystem* sys = *it++;
 		DEBUG_ASSERTCRASH(sys != nullptr, ("ParticleSystemManager::update: ParticleSystem is null"));
 		// GeneralsX @bugfix fbraz 04/05/2026 Avoid release crash when a stale null particle system entry is present.
@@ -3031,8 +3340,8 @@ void ParticleSystemManager::update()
 			if (sys->isUsingDrawables())
 				continue;
 
-			// temporary hack that checks if texture name starts with "SMUD" - if so, we can assume it's a smudge type
-			if (/*sys->isUsingSmudge()*/ *((DWORD *)sys->getParticleTypeName().str()) == 0x44554D53)
+			// Handle smudge type particles
+			if (sys->isUsingSmudge())
 			{
 				for (Particle *p = sys->getFirstParticle(); p; p = p->m_systemNext)
 				{
@@ -3052,6 +3361,48 @@ void ParticleSystemManager::update()
 		// GeneralsX @bugfix Bender 01/04/2026 Clear stale smudges when heat effects are disabled.
 		// Without this, previously flagged smudges may persist in later render passes.
 		TheSmudgeManager->reset();
+	}
+}
+
+// ------------------------------------------------------------------------------------------------
+void ParticleSystemManager::draw()
+{
+	// TheSuperHackers @tweak Integrate the part of the logic frame that the render time
+	// has advanced into since the last render update.
+	const UnsignedInt ticksPerParticleFrame = LOGICFRAMES_PER_SECOND / BaseFps;
+	const Real logicFramePhase = ((TheGameClient->getFrame() % ticksPerParticleFrame)
+		+ TheFramePacer->getLogicFramePhase()) / ticksPerParticleFrame;
+	if (logicFramePhase > m_drawnLogicFramePhase)
+	{
+		const Real timeScale = logicFramePhase - m_drawnLogicFramePhase;
+		drawSystems(timeScale);
+		m_drawnLogicFramePhase = logicFramePhase;
+	}
+}
+
+// ------------------------------------------------------------------------------------------------
+void ParticleSystemManager::completeLogicFrameDrawUpdate()
+{
+	const Real timeScale = 1.0f - m_drawnLogicFramePhase;
+	if (timeScale > 0.0f)
+	{
+		drawSystems(timeScale);
+	}
+	m_drawnLogicFramePhase = 0.0f;
+}
+
+// ------------------------------------------------------------------------------------------------
+void ParticleSystemManager::drawSystems(Real timeScale)
+{
+	DEBUG_ASSERTCRASH(timeScale > 0.0f, ("ParticleSystemManager::drawSystems: timeScale %f is not greater than zero", timeScale));
+
+	ParticleSystemListIt it = m_allParticleSystemList.begin();
+	while( it != m_allParticleSystemList.end() )
+	{
+		ParticleSystem* sys = *it++;
+		DEBUG_ASSERTCRASH(sys != nullptr, ("ParticleSystemManager::drawSystems: ParticleSystem is null"));
+
+		sys->draw(timeScale);
 	}
 }
 
