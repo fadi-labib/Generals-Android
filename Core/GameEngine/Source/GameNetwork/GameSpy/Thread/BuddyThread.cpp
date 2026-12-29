@@ -31,7 +31,7 @@
 
 #include "PreRTS.h"	// This must go first in EVERY cpp file in the GameEngine
 
-#if defined(_UNIX) && !defined(__APPLE__)
+#if defined(_UNIX) && !defined(__APPLE__) && !defined(__ANDROID__)
 #include <cxxabi.h>
 #endif
 
@@ -389,7 +389,7 @@ void BuddyThreadClass::Thread_Function()
 	}
 
 	gpDestroy( con );
-#if defined(_UNIX) && !defined(__APPLE__)
+#if defined(_UNIX) && !defined(__APPLE__) && !defined(__ANDROID__)
 	} catch ( abi::__forced_unwind& ) {
 		throw;
 #endif

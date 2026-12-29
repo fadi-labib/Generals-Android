@@ -39,7 +39,7 @@
 #include <cstring>
 #include <dlfcn.h>
 
-#if defined(__linux__)
+#if defined(__linux__) && !defined(__ANDROID__)
 #include <glob.h>
 #endif
 
