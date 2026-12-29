@@ -4,7 +4,9 @@
 #ifndef NGMP_WEBSOCKET_H
 #define NGMP_WEBSOCKET_H
 
+#if defined(SAGE_USE_NGMP)
 #include <curl/curl.h>
+#endif
 
 #pragma push_macro("min")
 #pragma push_macro("max")
@@ -88,7 +90,11 @@ public:
 private:
     void receiveLoop();
 
+#if defined(SAGE_USE_NGMP)
     CURL* m_curl = nullptr;
+#else
+    void* m_curl = nullptr;
+#endif
     std::thread m_recvThread;
     std::atomic<bool> m_running = false;
     GenericMessageCallback m_messageCallback;
