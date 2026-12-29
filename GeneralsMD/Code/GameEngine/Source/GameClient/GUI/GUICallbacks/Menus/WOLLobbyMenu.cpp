@@ -1134,6 +1134,7 @@ void WOLLobbyMenuInit( WindowLayout *layout, void *userData )
 	// Show Menu
 	layout->hide( FALSE );
 
+#if defined(SAGE_USE_NGMP)
 	NGMP_OnlineServices_RoomsInterface* pRoomsInterface = NGMP_OnlineServicesManager::GetInterface<NGMP_OnlineServices_RoomsInterface>();
 	if (pLobbyInterface != nullptr && pRoomsInterface != nullptr)
 	{
@@ -1149,17 +1150,20 @@ void WOLLobbyMenuInit( WindowLayout *layout, void *userData )
 				refreshPlayerList(false);
 			});
 	}
+#endif
 
 	GrabWindowInfo();
 
 	// animate controls
 //	TheShell->registerWithAnimateManager(parent, WIN_ANIMATION_SLIDE_TOP, TRUE);
 	TheShell->showShellMap(TRUE);
+#if defined(SAGE_USE_NGMP)
 	if (TheNGMPGame != nullptr)
 	{
 		TheNGMPGame->reset();
 	}
 	else
+#endif
 	{
 		TheGameSpyGame->reset();
 	}
@@ -1226,6 +1230,7 @@ static void shutdownComplete( WindowLayout *layout )
 //-------------------------------------------------------------------------------------------------
 void WOLLobbyMenuShutdown( WindowLayout *layout, void *userData )
 {
+#if defined(SAGE_USE_NGMP)
 	NGMP_OnlineServices_LobbyInterface* pLobbyInterface = NGMP_OnlineServicesManager::GetInterface<NGMP_OnlineServices_LobbyInterface>();
 	if (pLobbyInterface != nullptr)
 	{
@@ -1242,6 +1247,7 @@ void WOLLobbyMenuShutdown( WindowLayout *layout, void *userData )
 		pRoomsInterface->DeregisterForChatCallback();
 		pRoomsInterface->DeregisterForRosterNeedsRefreshCallback();
 	}
+#endif
 
 	CustomMatchPreferences pref;
 //	GameWindow *slider = TheWindowManager->winGetWindowFromId(parent, sliderChatAdjustID);
