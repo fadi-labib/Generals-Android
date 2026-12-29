@@ -3,6 +3,11 @@
 # stays an executable.
 if(ANDROID)
     add_library(z_generals SHARED)
+    set_target_file_info(z_generals
+        OUTPUT_NAME main
+        DESCRIPTION "Game App"
+        VERSION_HEADERS
+    )
     set_target_properties(z_generals PROPERTIES OUTPUT_NAME "main")
     # GeneralsX @build FadiLabib 06/07/2026 SDL3Main.cpp routes engine stdout/stderr
     # to logcat via __android_log_write; link the NDK log library for it.
