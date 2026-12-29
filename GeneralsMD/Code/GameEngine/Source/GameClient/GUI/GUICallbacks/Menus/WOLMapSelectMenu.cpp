@@ -68,7 +68,9 @@ static NameKeyType buttonMapStartPositionID[MAX_SLOTS] = { NAMEKEY_INVALID,NAMEK
 
 static GameWindow *winMapWindow = nullptr;
 
+#if defined(SAGE_USE_NGMP)
 #include "GameNetwork/GeneralsOnline/NGMP_interfaces.h"
+#endif
 
 static void NullifyControls(void)
 {
@@ -139,14 +141,22 @@ void WOLMapSelectMenuInit( WindowLayout *layout, void *userData )
 	winMapPreviewID = TheNameKeyGenerator->nameToKey( "WOLMapSelectMenu.wnd:WinMapPreview" );
 	winMapPreview = TheWindowManager->winGetWindowFromId(parent, winMapPreviewID);
 
+#if defined(SAGE_USE_NGMP)
 	const MapMetaData *mmd = TheMapCache ? TheMapCache->findMap(TheNGMPGame ? TheNGMPGame->getMap() : AsciiString::TheEmptyString) : nullptr;
+#else
+	const MapMetaData *mmd = TheMapCache && TheGameSpyInfo && TheGameSpyInfo->getCurrentStagingRoom() ? TheMapCache->findMap(TheGameSpyInfo->getCurrentStagingRoom()->getMap()) : nullptr;
+#endif
 	if (mmd)
 	{
 		usesSystemMapDir = mmd->m_isOfficial;
 	}
 
 #if !defined(GENERALS_ONLINE_ALLOW_ALL_SETTINGS_FOR_STATS_MATCHES)
+#if defined(SAGE_USE_NGMP)
 	bool bUseStats = TheNGMPGame ? TheNGMPGame->getUseStats() : false;
+#else
+	bool bUseStats = false;
+#endif
 	//if stats are enabled, only official maps can be used
 	if(bUseStats)
 		usesSystemMapDir = true;
@@ -201,7 +211,11 @@ void WOLMapSelectMenuInit( WindowLayout *layout, void *userData )
 				GadgetListBoxSetListLength(mapList, TheMapCache->size());
 			}
 		}
+#if defined(SAGE_USE_NGMP)
 		populateMapListbox( mapList, usesSystemMapDir, TRUE, TheNGMPGame ? TheNGMPGame->getMap() : getDefaultMap(TRUE) );
+#else
+		populateMapListbox( mapList, usesSystemMapDir, TRUE, getDefaultMap(TRUE) );
+#endif
 	}
 
 }
@@ -421,7 +435,11 @@ WindowMsgHandledType WOLMapSelectMenuSystem( GameWindow *window, UnsignedInt msg
 						GadgetListBoxSetListLength(mapList, TheMapCache->size());
 					}
 				}
+#if defined(SAGE_USE_NGMP)
 				populateMapListbox( mapList, TRUE, TRUE, TheNGMPGame ? TheNGMPGame->getMap() : getDefaultMap(TRUE) );
+#else
+				populateMapListbox( mapList, TRUE, TRUE, getDefaultMap(TRUE) );
+#endif
 				CustomMatchPreferences pref;
 				pref.setUsesSystemMapDir(TRUE);
 				pref.write();
@@ -436,7 +454,11 @@ WindowMsgHandledType WOLMapSelectMenuSystem( GameWindow *window, UnsignedInt msg
 						GadgetListBoxSetListLength(mapList, TheMapCache->size());
 					}
 				}
+#if defined(SAGE_USE_NGMP)
 				populateMapListbox( mapList, FALSE, TRUE, TheNGMPGame ? TheNGMPGame->getMap() : getDefaultMap(TRUE) );
+#else
+				populateMapListbox( mapList, FALSE, TRUE, getDefaultMap(TRUE) );
+#endif
 				CustomMatchPreferences pref;
 				pref.setUsesSystemMapDir(FALSE);
 				pref.write();
@@ -469,10 +491,12 @@ WindowMsgHandledType WOLMapSelectMenuSystem( GameWindow *window, UnsignedInt msg
 					AsciiString strMapName;
 					bool bOfficialMap = false;
 
+#if defined(SAGE_USE_NGMP)
 					if (TheNGMPGame)
 					{
 						TheNGMPGame->setMap(asciiMap);
 					}
+#endif
 					if (TheGameSpyInfo && TheGameSpyInfo->getCurrentStagingRoom())
 					{
 						TheGameSpyInfo->getCurrentStagingRoom()->setMap(asciiMap);
@@ -481,12 +505,14 @@ WindowMsgHandledType WOLMapSelectMenuSystem( GameWindow *window, UnsignedInt msg
 					const MapMetaData *md = TheMapCache ? TheMapCache->findMap(asciiMap) : nullptr;
 					if (md != nullptr && isMapPathMatching(asciiMap.str(), md->m_fileName.str()))
 					{
+#if defined(SAGE_USE_NGMP)
 						if (TheNGMPGame)
 						{
 							TheNGMPGame->getGameSpySlot(0)->setMapAvailability(TRUE);
 							TheNGMPGame->setMapCRC( md->m_CRC );
 							TheNGMPGame->setMapSize( md->m_filesize );
 						}
+#endif
 						if (TheGameSpyInfo && TheGameSpyInfo->getCurrentStagingRoom())
 						{
 							TheGameSpyInfo->getCurrentStagingRoom()->getGameSpySlot(0)->setMapAvailability(TRUE);
@@ -499,12 +525,14 @@ WindowMsgHandledType WOLMapSelectMenuSystem( GameWindow *window, UnsignedInt msg
 						bOfficialMap = md->m_isOfficial;
 					}
 
+#if defined(SAGE_USE_NGMP)
 					if (TheNGMPGame)
 					{
 						TheNGMPGame->adjustSlotsForMap();
 						TheNGMPGame->resetAccepted();
 						TheNGMPGame->resetStartSpots();
 					}
+#endif
 					if (TheGameSpyInfo && TheGameSpyInfo->getCurrentStagingRoom())
 					{
 						TheGameSpyInfo->getCurrentStagingRoom()->adjustSlotsForMap();
@@ -515,6 +543,7 @@ WindowMsgHandledType WOLMapSelectMenuSystem( GameWindow *window, UnsignedInt msg
 					WOLDisplaySlotList();
 					WOLDisplayGameOptions();
 
+#if defined(SAGE_USE_NGMP)
 					// NGMP: Update lobby
 					NGMP_OnlineServices_LobbyInterface* pLobbyInterface = NGMP_OnlineServicesManager::GetInterface<NGMP_OnlineServices_LobbyInterface>();
 					if (pLobbyInterface != nullptr)
@@ -522,6 +551,7 @@ WindowMsgHandledType WOLMapSelectMenuSystem( GameWindow *window, UnsignedInt msg
 						AsciiString mapPathToSend = (TheGameSpyInfo && TheGameSpyInfo->getCurrentStagingRoom()) ? TheGameSpyInfo->getCurrentStagingRoom()->getMap() : (TheNGMPGame ? TheNGMPGame->getMap() : asciiMap);
 						pLobbyInterface->UpdateCurrentLobby_Map(strMapName, mapPathToSend, bOfficialMap, newMaxPlayers);
 					}
+#endif
 
 					if (WOLMapSelectLayout)
 					{

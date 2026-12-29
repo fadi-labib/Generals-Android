@@ -211,6 +211,7 @@ Bool handleLobbySlashCommands(UnicodeString uText)
 	}
 	else if (token == "me" && uText.getLength()>4)
 	{
+#if defined(SAGE_USE_NGMP)
 		UnicodeString msg = UnicodeString(uText.str() + 4); // skip the /me
 		NGMP_OnlineServices_RoomsInterface* pRoomsInterface = NGMP_OnlineServicesManager::GetInterface<NGMP_OnlineServices_RoomsInterface>();
 		if (pRoomsInterface != nullptr)
@@ -218,6 +219,7 @@ Bool handleLobbySlashCommands(UnicodeString uText)
 			pRoomsInterface->SendChatMessageToCurrentRoom(msg, true);
 		}
 		else
+#endif
 		{
 			TheGameSpyInfo->sendChat(UnicodeString(uText.str()+4), TRUE, listboxLobbyPlayers);
 		}
@@ -239,6 +241,7 @@ Bool handleLobbySlashCommands(UnicodeString uText)
 		{
 			GadgetListBoxAddEntryText(listboxLobbyChat, UnicodeString(L"Your new name must be between 3 and 16 characters."), GameMakeColor(255, 0, 0, 255), -1, -1);
 		}
+#if defined(SAGE_USE_NGMP)
 		else
 		{
 			std::shared_ptr<WebSocket> pWS = NGMP_OnlineServicesManager::GetWebSocket();
@@ -247,6 +250,7 @@ Bool handleLobbySlashCommands(UnicodeString uText)
 				pWS->SendData_ChangeName(newName);
 			}
 		}
+#endif
 		
 		return TRUE; // was a slash command
 	}
@@ -1070,11 +1074,13 @@ void NGMP_WOLLobbyMenu_JoinLobbyCallback(EJoinLobbyResult result)
 //-------------------------------------------------------------------------------------------------
 void WOLLobbyMenuInit( WindowLayout *layout, void *userData )
 {
+#if defined(SAGE_USE_NGMP)
 	NGMP_OnlineServices_LobbyInterface* pLobbyInterface = NGMP_OnlineServicesManager::GetInterface<NGMP_OnlineServices_LobbyInterface>();
 	if (pLobbyInterface != nullptr)
 	{
 		pLobbyInterface->LeaveCurrentLobby();
 	}
+#endif
 
 	nextScreen = nullptr;
 	buttonPushed = false;
