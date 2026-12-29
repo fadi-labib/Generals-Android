@@ -431,7 +431,6 @@ Int parseSkirmishReplay(char *args[], int num)
 
 		// Same startup suppression as -replay: no intro/sizzle/shell map, go straight into the game.
 		TheWritableGlobalData->m_playIntro = FALSE;
-		TheWritableGlobalData->m_afterIntro = TRUE;
 		TheWritableGlobalData->m_playSizzle = FALSE;
 		TheWritableGlobalData->m_shellMapOn = FALSE;
 		return 2;
